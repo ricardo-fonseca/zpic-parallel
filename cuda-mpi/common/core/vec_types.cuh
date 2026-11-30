@@ -196,3 +196,105 @@ __GEN_VEC3_UTIL( double3, double )
 
 #undef __GEN_VEC3_UTIL
 
+
+/**
+ * @brief Generates the utility functions for the vec4 types
+ * 
+ * @note
+ * 
+ * It implements the following functions:
+ * 
+ * + operator+=
+ * + operator-=
+ * + operator*=
+ * + operator/=
+ * + operator+
+ * + operator-
+ * + operator* ( v4, v4 ) - multiplies each component
+ * + operator/ ( v4, v4 ) - divides each component
+ * + operator* ( v4, scalar )
+ * + operator* ( scalar, v4 )
+ * + operator==
+ * + operator!=
+ * + operator<<
+ * + to_string()
+ * + dot ( v4, v4 ) - dot product 
+ * + vec4<T> - template for returning vector type from scalar type
+ * 
+ * @note With CUDA 13 or later vec4<double> is double4_16a (double4 is
+ *       deprecated), with earlier versions it is double4
+ */
+
+
+template < class T > struct vec4_class{ 
+    static_assert( sizeof(T) == 0, "Unsupported datatype");
+    using type = void;
+};
+
+template < class T >
+using vec4 = typename vec4_class<T>::type;
+
+#define __GEN_VEC4_UTIL( V, S ) \
+__host__ __device__ inline constexpr \
+V& operator+= ( V& lhs, const V& rhs ) { lhs.x += rhs.x; lhs.y += rhs.y; lhs.z += rhs.z; lhs.w += rhs.w; return lhs; }\
+\
+__host__ __device__ inline constexpr \
+V& operator-= ( V& lhs, const V& rhs ) { lhs.x -= rhs.x; lhs.y -= rhs.y; lhs.z -= rhs.z; lhs.w -= rhs.w; return lhs; }\
+\
+__host__ __device__ inline constexpr \
+V& operator*= ( V& lhs, const V& rhs ) { lhs.x *= rhs.x; lhs.y *= rhs.y; lhs.z *= rhs.z; lhs.w *= rhs.w; return lhs; }\
+\
+__host__ __device__ inline constexpr \
+V& operator/= ( V& lhs, const V& rhs ) { lhs.x /= rhs.x; lhs.y /= rhs.y; lhs.z /= rhs.z; lhs.w /= rhs.w; return lhs; }\
+\
+__host__ __device__ inline constexpr \
+V operator+ ( V lhs, const V& rhs ) { lhs += rhs; return lhs; }\
+\
+__host__ __device__ inline constexpr \
+V operator- ( V lhs, const V& rhs ) { lhs -= rhs; return lhs; }\
+\
+__host__ __device__ inline constexpr \
+V operator* ( V lhs, const V& rhs ) { lhs *= rhs; return lhs; }\
+\
+__host__ __device__ inline constexpr \
+V operator/ ( V lhs, const V& rhs ) { lhs /= rhs; return lhs; }\
+\
+__host__ inline std::ostream& operator<<(std::ostream& os, const V& obj) { \
+    return os << "(" << obj.x << ", " << obj.y << ", " << obj.z << ", " << obj.w << ")"; } \
+\
+__host__ inline std::string to_string( const V& obj ) { \
+    std::ostringstream oss; oss << obj; return oss.str(); \
+} \
+__host__ __device__ inline constexpr \
+bool operator==( const V &lhs, const V &rhs ) { \
+    return lhs.x == rhs.x && lhs.y == rhs.y && lhs.z == rhs.z && lhs.w == rhs.w; } \
+\
+__host__ __device__ inline constexpr \
+bool operator!=( const V &lhs, const V &rhs ) { \
+    return lhs.x != rhs.x || lhs.y != rhs.y || lhs.z != rhs.z || lhs.w != rhs.w; } \
+\
+__host__ __device__ inline constexpr \
+auto dot( const V lhs, const V rhs  ) { return lhs.x*rhs.x + lhs.y*rhs.y + lhs.z*rhs.z + lhs.w*rhs.w; } \
+\
+__host__ __device__ inline constexpr \
+V operator*( V v4, const S& s ) { v4.x *= s; v4.y *= s; v4.z *= s; v4.w *= s; return v4; } \
+\
+__host__ __device__ inline constexpr \
+V operator*( const S& s, V v4 ) { v4.x *= s; v4.y *= s; v4.z *= s; v4.w *= s; return v4; } \
+\
+template <> struct vec4_class<S> { using type = V; };
+
+__GEN_VEC4_UTIL( int4, int )
+__GEN_VEC4_UTIL( uint4, unsigned int )
+__GEN_VEC4_UTIL( float4, float )
+
+#if defined( CUDART_VERSION ) && ( CUDART_VERSION >= 13000 )
+// CUDA 13 deprecates double4 in favor of double4_16a / double4_32a. We use
+// double4_16a, which has the same layout as the previous double4 and as the
+// CPU version (32 bytes, 16 byte alignment). Use vec4<double> to refer to it.
+__GEN_VEC4_UTIL( double4_16a, double )
+#else
+__GEN_VEC4_UTIL( double4, double )
+#endif
+
+#undef __GEN_VEC4_UTIL
