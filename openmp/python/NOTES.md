@@ -35,15 +35,6 @@ The wrapper uses a few read-only accessors in the openmp codes:
 * `species`: `get_dt()`, `get_box()`, `get_dx()`, `get_grid_ntiles()`,
   `get_tile_dims()`, `get_motion()` (em2d, q3d), and a public `dep_phasespace()`
 
-If the codes are regenerated from `mpi/`, `tools/add_accessors.py` adds them
-back (it skips accessors that already exist):
-
-```shell
-python3 tools/add_accessors.py ..
-```
-
-Adding them to the `mpi/` sources would make this unnecessary.
-
 All codes share the same names for the values the wrapper reads directly:
 `simulation::grid_ntiles` (number of tiles) and `species::total_np()`
 (number of particles).
