@@ -166,8 +166,8 @@ class simulation {
     void set_moving_window() {
         emf.set_moving_window();
         current.set_moving_window();
-        for (unsigned i = 0; i < species.size(); i++)
-            species[i]->set_moving_window();
+        for ( auto & sp : species )
+            sp->set_moving_window();
     }
 
     /**
@@ -184,13 +184,18 @@ class simulation {
      * @brief Gets a pointer to a specific species object
      * 
      * @param name                species name
-     * @return species const* 
+     * @return species* (nullptr if not found)
      */
     class species * get_species( const std::string & name ) {
-        unsigned id = 0;
-        for( id = 0; id < species.size(); id++ )
-            if ( (species[id])->name == name ) break;
-        return ( id < species.size() ) ? species[id] : nullptr;
+        auto it = std::find_if( species.begin(), species.end(),
+            [&name]( const auto & s ) { return s->name == name; } );
+        return ( it != species.end() ) ? *it : nullptr;
+    }
+
+    const class species * get_species( const std::string & name ) const {
+        auto it = std::find_if( species.begin(), species.end(),
+            [&name]( const auto & s ) { return s->name == name; } );
+        return ( it != species.end() ) ? *it : nullptr;
     }
 
     /**
@@ -347,12 +352,12 @@ class simulation {
         }
         
         double part_ene = 0;
-        for (unsigned i = 0; i < species.size(); i++) {
-            double kin = species[i]->get_energy();
+        for ( auto & sp : species ) {
+            double kin = sp -> get_energy();
             parallel.reduce( &kin, 1, mpi::sum );
             
             if ( parallel.root() )
-                std::cout << "(*info*) " << species[i]->name << " = " << kin << '\n';
+                std::cout << "(*info*) " << sp->name << " = " << kin << '\n';
 
             part_ene += kin;
         }
