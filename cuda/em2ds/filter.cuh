@@ -1,0 +1,171 @@
+#pragma once
+
+#include <memory>
+
+#include "grid/flat.cuh"
+#include "grid/flat3.cuh"
+#include "grid/fft.cuh"
+
+#include "core/gpu.cuh"
+#include "util/complex.hpp"
+#include "util/error.hpp"
+
+namespace em2ds {
+
+namespace filter {
+
+using complex_t = util::complex64;
+    
+class digital {
+    public:
+    virtual std::unique_ptr<digital> clone() const = 0;
+    virtual void apply( grid::flat<complex_t> & fld )  = 0;
+    virtual void apply( grid::flat3<complex_t> & fld ) = 0;
+    virtual ~digital() = default;
+};
+
+class none : public digital {
+    public:
+    std::unique_ptr<digital> clone() const override {
+        return std::make_unique<none>( *this );
+    }
+
+    void apply( grid::flat<complex_t> & ) override { /* do nothing */ };
+    void apply( grid::flat3<complex_t> & ) override { /* do nothing */ };
+};
+
+namespace kernel {
+
+/**
+ * @brief First kx index to be zeroed by the lowpass filter on a k-space row
+ * 
+ * @note The k-space layout is normal (x = kx, y = ky), so each row
+ *       corresponds to a single ky value, stored in FFT order (see
+ *       grid::fft::k()). The mask depends only on |ky| and kx, so Hermitian
+ *       symmetry of the r2c half-spectrum is preserved.
+ * 
+ * @note Cutoff positions are the same as in the CPU (FFTW) versions.
+ * 
+ * @tparam View     flat_view / flat3_view type
+ * @param view      Grid view (uses grid_dims)
+ * @param iy        Row (ky) index
+ * @param cutoff    Cutoff as a fraction of the Nyquist mode along x and y
+ * @return          kx index from which all modes are zeroed (0 zeroes the
+ *                  whole row, >= grid_dims.x zeroes nothing)
+ */
+template< class View >
+__device__ inline int lowpass_ix0( const View & view, const int iy, const float2 cutoff )
+{
+    static_assert( ! grid::fft::kspace_transposed, "Normal k-space layout expected" );
+
+    const int nkx = view.grid_dims.x;     // nx/2 + 1 (r2c half spectrum)
+    const int nky = view.grid_dims.y;
+
+    // ky mode (FFT order, see grid::fft::k())
+    const int ky  = abs( ( 2 * iy < nky ) ? iy : ( iy - nky ) );
+
+    // Cutoff positions
+    const int kcx = cutoff.x * ( nkx - 1 );
+    const int kcy = cutoff.y * ( nky / 2 );
+
+    // Row above the ky cutoff: zero everything
+    if ( ky > kcy ) return 0;
+
+    // Otherwise zero kx > kcx
+    return kcx + 1;
+}
+
+/**
+ * @brief Lowpass filter kernel for scalar k-space grids
+ * 
+ * @note Launch with one block per ky row
+ */
+__global__
+static void lowpass( grid::flat_view<complex_t> view, float2 const cutoff )
+{
+    const int iy  = blockIdx.x;
+    const int nx  = view.grid_dims.x;
+    const int ix0 = lowpass_ix0( view, iy, cutoff );
+
+    complex_t * __restrict__ data = reinterpret_cast<complex_t *>( view.d_buffer );
+    const int ystride = nx;
+
+    for( int ix = ix0 + int( gpu::block::thread_rank() ); ix < nx; ix += int( gpu::block::num_threads() ) ) {
+        data[ iy * ystride + ix ] = 0;
+    }
+}
+
+/**
+ * @brief Lowpass filter kernel for vector (3 component) k-space grids
+ * 
+ * @note Launch with one block per ky row
+ */
+__global__
+static void lowpass( grid::flat3_view<complex_t> view, float2 const cutoff )
+{
+    const int iy  = blockIdx.x;
+    const int nx  = view.grid_dims.x;
+    const int ix0 = lowpass_ix0( view, iy, cutoff );
+
+    complex_t * __restrict__ x_data = view.x_buffer;
+    complex_t * __restrict__ y_data = view.y_buffer;
+    complex_t * __restrict__ z_data = view.z_buffer;
+
+    const int ystride = nx;
+
+    for( int ix = ix0 + int( gpu::block::thread_rank() ); ix < nx; ix += int( gpu::block::num_threads() ) ) {
+        const auto idx = iy * ystride + ix;
+        x_data[ idx ] = 0;
+        y_data[ idx ] = 0;
+        z_data[ idx ] = 0;
+    }
+}
+
+} // namespace kernel
+
+/**
+ * @brief Sharp (brick-wall) spectral lowpass filter
+ * 
+ * Zeroes all modes with kx > cutoff.x * kx_Nyquist or |ky| > cutoff.y * ky_Nyquist
+ */
+class lowpass : public digital {
+    protected:
+
+    /// @brief Cutoff as a fraction of the Nyquist mode, in [0,1] along each direction
+    const float2 cutoff;
+    
+    public:
+
+    /**
+     * @brief Construct a new lowpass filter
+     * 
+     * @param cutoff    Cutoff as a fraction of the Nyquist mode along x and y,
+     *                  must be in [0,1] (1 keeps all modes)
+     */
+    lowpass( const float2 cutoff ) : cutoff( cutoff ) {
+        if ( cutoff.x < 0.f || cutoff.x > 1.f || cutoff.y < 0.f || cutoff.y > 1.f ) {
+            util::fatal( "filter::lowpass: cutoff values must be in the range [0,1]" );
+        }
+    };
+
+    std::unique_ptr<digital> clone() const override {
+        return std::make_unique<lowpass>( *this );
+    }
+
+
+    void apply( grid::flat<complex_t> & fld ) override {
+        const auto nrows = fld.get_grid_dims().y;
+        if ( nrows > 0 )
+            kernel::lowpass <<< nrows, 256 >>> ( fld.view(), cutoff );
+    }
+    
+    void apply( grid::flat3<complex_t> & fld ) override {
+        const auto nrows = fld.get_grid_dims().y;
+        if ( nrows > 0 )
+            kernel::lowpass <<< nrows, 256 >>> ( fld.view(), cutoff );
+    }
+};
+
+}
+
+} // namespace em2ds
