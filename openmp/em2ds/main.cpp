@@ -590,7 +590,7 @@ void test_mov( ) {
 
     int niter = 200; //200
     for( auto i = 0; i < niter; i ++ ) {
-        std::cout << "i = " << i << ", total particles: " << electrons.np() << '\n';
+        std::cout << "i = " << i << ", total particles: " << electrons.total_np() << '\n';
         electrons.advance();
     }
 

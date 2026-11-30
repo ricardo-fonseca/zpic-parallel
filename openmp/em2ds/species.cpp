@@ -1781,7 +1781,7 @@ void species::save() const {
     };
 
     // Get total number of particles to save
-    uint64_t const np_save = np();
+    uint64_t const np_save = total_np();
 
     // Update metadata entry
     info.np = np_save;

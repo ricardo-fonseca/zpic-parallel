@@ -205,6 +205,8 @@ private:
         if ( tmp )  tmp -> set_periodic( periodic );
     };
 
+public:
+
     /**
      * @brief Deposit 1D phasespace density
      * 
@@ -230,8 +232,6 @@ private:
     void dep_phasespace( float * const d_data,
         phasespace::quantity quant0, float2 range0, unsigned const size0,
         phasespace::quantity quant1, float2 range1, unsigned const size1 ) const;
-
-public:
 
      /// @brief Species name
     const std::string name;
@@ -691,6 +691,48 @@ public:
     auto get_iter() const {
         return iter;
     }
+
+    /**
+     * @brief Get the time step
+     * 
+     * @return double 
+     */
+    double get_dt() const noexcept { return dt; }
+
+    /**
+     * @brief Get the simulation box size
+     * 
+     * @return float2 
+     */
+    float2 get_box() const noexcept { return box; }
+
+    /**
+     * @brief Get the cell size
+     * 
+     * @return float2 
+     */
+    float2 get_dx() const noexcept { return dx; }
+
+    /**
+     * @brief Get the number of tiles (0 before initialize())
+     * 
+     * @return uint2 
+     */
+    uint2 get_grid_ntiles() const noexcept { return particles ? particles -> get_grid_ntiles() : make_uint2( 0, 0 ); }
+
+    /**
+     * @brief Get the tile dimensions (0 before initialize())
+     * 
+     * @return uint2 
+     */
+    uint2 get_tile_dims() const noexcept { return particles ? particles -> get_tile_dims() : make_uint2( 0, 0 ); }
+
+    /**
+     * @brief Get the distance moved by the moving window (0 if not active)
+     * 
+     * @return double 
+     */
+    double get_motion() const noexcept { return mov_window.motion(); }
 
     /**
      * @brief Returns the maximum number of particles per tile

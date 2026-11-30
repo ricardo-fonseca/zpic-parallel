@@ -1,104 +1,114 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required( VERSION 3.20 )
 
-project(zpic LANGUAGES C CXX)
+project( zpic_python LANGUAGES C CXX )
 
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# --------------------------------------------------------------------------- #
+# ZPIC Python wrapper (openmp version)
+#
+# Meant to be built through scikit-build-core, i.e. `pip install .`, see
+# README.md. Each code is described by ../<code>/<code>.cmake, which creates
+# the zpic::<code> static library target from the original sources (no
+# copies or links are needed). Each code becomes the extension module
+# zpic.<code>._core
+# --------------------------------------------------------------------------- #
 
-# --- Find Python + nanobind ---
-if (NOT SKBUILD)
-    message(WARNING
+if ( NOT SKBUILD )
+    message( WARNING
         "This CMakeLists.txt is intended to be built via scikit-build-core "
         "(i.e. `pip install .`). Direct cmake invocation may work but is not the "
-        "supported path.")
+        "supported path." )
 endif()
 
-# Find Python and nanobind
-find_package(Python 3.9 COMPONENTS Interpreter Development.Module REQUIRED)
+# Codes to wrap. em2ds is skipped (with a warning) if FFTW is not found.
+set( ZPIC_CODES "em2d;em2ds;q3d" CACHE STRING "ZPIC codes to wrap" )
 
-# Detect the installed nanobind package and import it into CMake
-# Assume nanobind installed via pip
+# Location of the openmp codes (this file is in openmp/python)
+set( ZPIC_OPENMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.." CACHE PATH "Location of the ZPIC openmp codes" )
+
+# --- Python + nanobind ---
+find_package( Python 3.9 COMPONENTS Interpreter Development.Module REQUIRED )
+
 execute_process(
-  COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
-  OUTPUT_STRIP_TRAILING_WHITESPACE
-  OUTPUT_VARIABLE nanobind_DIR)
-find_package(nanobind CONFIG REQUIRED)
+    COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    OUTPUT_VARIABLE nanobind_DIR )
+find_package( nanobind CONFIG REQUIRED )
 
-# The ZPIC code stays as a separete lib
-add_library(zpic_em2d STATIC 
-  src/em2d/particles.cpp 
-  src/em2d/emf.cpp 
-  src/em2d/laser.cpp 
-  src/em2d/current.cpp 
-  src/em2d/udist.cpp 
-  src/em2d/density.cpp 
-  src/em2d/species.cpp 
-  src/em2d/cathode.cpp 
-  src/em2d/zdf.c
-  src/util.cpp
-)
-target_include_directories(zpic_em2d PUBLIC src/em2d)
-target_compile_options(zpic_em2d PRIVATE -O3)
+# --- One extension module per code ---
+set( ZPIC_BUILT_CODES "" )
 
-# ARM Neon optimizations
-if (CMAKE_SYSTEM_PROCESSOR MATCHES "arm64")
-    target_compile_definitions(zpic_em2d PRIVATE USE_NEON)
-endif()
+foreach( code IN LISTS ZPIC_CODES )
 
-# x86_64 AVX2 optimizations
-if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64")
-    target_compile_definitions(zpic_em2d PRIVATE USE_AVX2)
-    target_compile_options(zpic_em2d PRIVATE -mavx2 -mfma)
-endif()
+    if ( code STREQUAL "em2ds" )
+        # em2ds requires FFTW (single precision)
+        find_path( FFTW_INCLUDE_DIR fftw3.h
+            HINTS ${FFTW_ROOT} $ENV{FFTW_ROOT} /opt/homebrew /usr/local PATH_SUFFIXES include )
+        find_library( FFTW3F_LIBRARY NAMES fftw3f
+            HINTS ${FFTW_ROOT} $ENV{FFTW_ROOT} /opt/homebrew /usr/local PATH_SUFFIXES lib )
+        if ( NOT FFTW_INCLUDE_DIR OR NOT FFTW3F_LIBRARY )
+            message( WARNING "FFTW (single precision) not found, skipping em2ds (set FFTW_ROOT)" )
+            continue()
+        endif()
+    endif()
 
+    include( "${ZPIC_OPENMP_DIR}/${code}/${code}.cmake" )
 
-# Find OpenMP installation - In the future this may be made optional
-find_package(OpenMP REQUIRED)
-target_link_libraries(zpic_em2d PRIVATE OpenMP::OpenMP_CXX)
+    # Raise C++ exceptions instead of aborting on fatal errors, so that errors
+    # (e.g. invalid parameters) do not terminate the Python session
+    target_compile_definitions( zpic_${code} PUBLIC ZPIC_FATAL_THROWS )
 
-set_property(TARGET zpic_em2d PROPERTY POSITION_INDEPENDENT_CODE ON)
+    # Build information
+    string( TOUPPER "${CMAKE_BUILD_TYPE}" _bt )
+    get_target_property( _flags zpic_${code} ZPIC_FLAGS )
+    if ( NOT _flags )
+        set( _flags "" )
+    endif()
+    string( REPLACE ";" " " _flags "${_flags}" )
+    string( STRIP "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_bt}} ${_flags}" ZPIC_COMPILE_OPTIONS )
 
-###
-# Include build information
+    get_target_property( _defs zpic_${code} COMPILE_DEFINITIONS )
+    if ( NOT _defs )
+        set( _defs "" )
+    endif()
+    get_target_property( _idefs zpic_${code} INTERFACE_COMPILE_DEFINITIONS )
+    if ( _idefs )
+        list( APPEND _defs ${_idefs} )
+        list( REMOVE_DUPLICATES _defs )
+    endif()
+    string( REPLACE ";" " " ZPIC_COMPILE_DEFS "${_defs}" )
 
-# Grab target properties
-get_target_property(_zpic_opts zpic_em2d COMPILE_OPTIONS)
-if(NOT _zpic_opts)
-    set(_zpic_opts "")
-endif()
-string(REPLACE ";" " " ZPIC_COMPILE_OPTIONS    "${_zpic_opts}")
+    get_target_property( ZPIC_SIMD zpic_${code} ZPIC_SIMD )
+    set( ZPIC_CODE             "${code}" )
+    set( ZPIC_BUILD_TYPE       "${CMAKE_BUILD_TYPE}" )
+    set( ZPIC_COMPILER_ID      "${CMAKE_CXX_COMPILER_ID}" )
+    set( ZPIC_COMPILER_VERSION "${CMAKE_CXX_COMPILER_VERSION}" )
+    set( ZPIC_CXX_STANDARD     "20" )
 
-# Get target defines. This may be undefined.
-get_target_property(_zpic_defs zpic_em2d COMPILE_DEFINITIONS)
-if(NOT _zpic_defs)
-    set(_zpic_defs "")
-endif()
-string(REPLACE ";" " " ZPIC_COMPILE_DEFS    "${_zpic_defs}")
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/common/build_info.h.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/${code}/build_info.h"
+        @ONLY )
 
-set(ZPIC_BUILD_TYPE            "${CMAKE_BUILD_TYPE}")
-set(ZPIC_COMPILER_ID           "${CMAKE_CXX_COMPILER_ID}")
-set(ZPIC_COMPILER_VERSION      "${CMAKE_CXX_COMPILER_VERSION}")
+    # Extension module zpic.<code>._core
+    nanobind_add_module(
+        ${code}_core                # target name
+        STABLE_ABI                  # stable ABI (Python >= 3.12), ignored otherwise
+        NB_STATIC                   # link nanobind statically into the extension
+        NB_DOMAIN zpic_${code}      # separate type registry: the codes share C++
+                                    # types (e.g. coord::cart) bound differently
+        src/${code}/bindings.cpp
+    )
+    set_target_properties( ${code}_core PROPERTIES
+        OUTPUT_NAME _core
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${code}" )
+    target_link_libraries( ${code}_core PRIVATE zpic::${code} )
+    target_include_directories( ${code}_core PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/${code}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/common" )
 
-get_target_property(_zpic_cxx_std zpic_em2d CXX_STANDARD)
-set(ZPIC_CXX_STANDARD          "${_zpic_cxx_std}")
+    install( TARGETS ${code}_core LIBRARY DESTINATION zpic/${code} )
 
-configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/build_info.h.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/build_info.h"
-    @ONLY
-)
+    list( APPEND ZPIC_BUILT_CODES ${code} )
+endforeach()
 
-target_include_directories(zpic_em2d PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-
-
-# The Python extension module
-nanobind_add_module(
-  _core                       # extension name -> zpic._core
-  STABLE_ABI                  # remove this line if you don't want stable ABI
-  NB_STATIC                   # link nanobind statically into the extension
-  src/bindings.cpp
-)
-target_link_libraries(_core PRIVATE zpic_em2d)
-
-# --- Install the extension into the wheel under zpic/ ---
-install(TARGETS _core LIBRARY DESTINATION em2d)
+message( STATUS "ZPIC Python wrapper, codes: ${ZPIC_BUILT_CODES}" )

@@ -197,6 +197,27 @@ class charge {
     charge::bc_type get_bc( ) { return grid_bc; }
 
     /**
+     * @brief Get the iteration number
+     * 
+     * @return int 
+     */
+    int get_iter() const noexcept { return iter; }
+
+    /**
+     * @brief Get the time step
+     * 
+     * @return double 
+     */
+    double get_dt() const noexcept { return dt; }
+
+    /**
+     * @brief Get the simulation box size
+     * 
+     * @return float2 
+     */
+    float2 get_box() const noexcept { return box; }
+
+    /**
      * @brief Set the boundary conditions
      * 
      * @param new_bc    New boundary condition values

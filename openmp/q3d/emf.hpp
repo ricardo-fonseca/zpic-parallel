@@ -264,6 +264,20 @@ class emf {
     emf::bc_type get_bc( ) const noexcept { return grid_bc; }
 
     /**
+     * @brief Get the cell size
+     * 
+     * @return float2 
+     */
+    float2 get_dx() const noexcept { return dx; }
+
+    /**
+     * @brief Get the distance moved by the moving window (0 if not active)
+     * 
+     * @return double 
+     */
+    double get_motion() const noexcept { return mov_window.motion(); }
+
+    /**
      * @brief Set the boundary condition type
      * 
      * @param new_bc    New boundary condition types (all directions)

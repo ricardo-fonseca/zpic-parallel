@@ -137,6 +137,20 @@ class emf {
     emf::bc_type get_bc( ) const noexcept { return grid_bc; }
 
     /**
+     * @brief Get the time step
+     * 
+     * @return double 
+     */
+    double get_dt() const noexcept { return dt; }
+
+    /**
+     * @brief Get the cell size
+     * 
+     * @return float2 
+     */
+    float2 get_dx() const noexcept { return dx; }
+
+    /**
      * @brief Advance EM field 1 iteration assuming no current or charge
      * 
      * @note Only `fEt` and `fB` are advanced; `fE` is not updated

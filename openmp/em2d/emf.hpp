@@ -251,6 +251,27 @@ class emf {
     emf::bc_type get_bc( ) const noexcept { return bc; }
 
     /**
+     * @brief Get the time step
+     * 
+     * @return double 
+     */
+    double get_dt() const noexcept { return dt; }
+
+    /**
+     * @brief Get the cell size
+     * 
+     * @return float2 
+     */
+    float2 get_dx() const noexcept { return dx; }
+
+    /**
+     * @brief Get the distance moved by the moving window (0 if not active)
+     * 
+     * @return double 
+     */
+    double get_motion() const noexcept { return mov_window.motion(); }
+
+    /**
      * @brief Set the boundary conditions
      * 
      * @param new_bc    New boundary condition values

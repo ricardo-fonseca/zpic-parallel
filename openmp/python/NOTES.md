@@ -1,97 +1,49 @@
-# Writing a nanobind wrapper
+# Developer notes
 
-## Installing nanobind
+## Structure
 
-PiP installation worked fine:
+* `CMakeLists.txt` builds one extension module per code (`ZPIC_CODES`):
+  it includes `../<code>/<code>.cmake`, which creates the `zpic::<code>`
+  static library from the original sources, and builds
+  `src/<code>/bindings.cpp` into `zpic/<code>/_core`.
+* Each module uses its own nanobind domain (`NB_DOMAIN zpic_<code>`): the
+  codes share C++ types (e.g. `coord::cart`, `part::quantity`) that are
+  bound separately in each module.
+* `src/common/nb_common.hpp` holds the helpers shared by all bindings
+  (NumPy arrays, output capture, boundary condition tuples) and the
+  templated bindings of the classes that are the same in all codes
+  (`udist`, `density`, laser pulse parameters).
+* `src/<code>/bindings.cpp` binds the C++ classes with their C++ semantics
+  (enums, tuples). `python/zpic/<code>/` adds the user facing layer: string
+  arguments, `Simulation.run()`, `set_bc()`, energy history and plotting,
+  using the code independent pieces in `python/zpic/_shared/`.
+* `python/em2d` is a compatibility alias for `zpic.em2d`.
+* The libraries are compiled with `ZPIC_FATAL_THROWS`, so that
+  `util::fatal()` throws a `std::runtime_error` (translated to
+  `RuntimeError`) instead of aborting, except inside OpenMP parallel regions.
+* Output written by C++ to `std::cout` does not reach Jupyter notebooks, so
+  `sys_info()`, `build_info()` and `energy_info()` capture it and return a
+  string that the Python layer prints.
+* `advance()` releases the GIL.
+
+## C++ API used by the wrapper
+
+The wrapper uses a few read-only accessors in the openmp codes:
+
+* `emf`: `get_dt()`, `get_dx()`, `get_motion()` (em2d, q3d)
+* `current` (and em2ds `charge`): `get_iter()`, `get_dt()`, `get_box()`, `get_motion()` (em2d, q3d)
+* `species`: `get_dt()`, `get_box()`, `get_dx()`, `get_grid_ntiles()`,
+  `get_tile_dims()`, `get_motion()` (em2d, q3d), and a public `dep_phasespace()`
+
+If the codes are regenerated from `mpi/`, `tools/add_accessors.py` adds them
+back (it skips accessors that already exist):
 
 ```shell
-$ python3 -m pip install nanobind
+python3 tools/add_accessors.py ..
 ```
 
-## CMAKE
+Adding them to the `mpi/` sources would make this unnecessary.
 
-You __must__ use `CMake`, there is no way arround it. Installed with `brew`:
-
-```shell
-$ brew install cmake
-```
-
-## Compilation
-
-Once you have created the appropriate `pyproject.toml` file, you can compile the file using:
-
-```shell
-pip install --no-build-isolation -Ceditable.rebuild=true -ve .
-```
-
-This will trigger a recompilation of the necessary source files whenever you import the module from Python/iPython (not sure about Jupyter notebooks)
-
-
-## Other notes
-
-### Not including `visxd`(or `zdf`) modules
-
-You can make `visxd` an optional dependency, it is only used for `plot()` methods. This could be achieved doing something like:
-
-```python
-# ---------------------------------------------------------------------------
-# Optional visxd dependency
-# ---------------------------------------------------------------------------
-try:
-    import visxd as _visxd
-    _HAS_VISXD = True
-except ImportError:
-    _visxd = None
-    _HAS_VISXD = False
-
-
-def _require_visxd() -> None:
-    if not _HAS_VISXD:
-        raise ImportError(
-            "Plotting requires the 'visxd' package. "
-            "Install it to enable Simulation.plot() and related helpers."
-        )
-```
-
-And then, in the plotting routines:
-
-```python
-def _current_plot(self, fc, *, box=None, **kwargs):
-    """Plot a current-density component using ``visxd.plot2d``.
-
-    Parameters
-    ----------
-    fc : str or fcomp.cart
-        Component to plot: ``'x'``, ``'y'`` or ``'z'``.
-    box : (float, float), optional
-        Physical size ``(Lx, Ly)`` of the simulation box. If omitted,
-        the axes are drawn in cell units.
-    **kwargs
-        Extra keyword arguments forwarded to ``visxd.plot2d``.
-    """
-    
-    # Break if visxd is not present
-    _require_visxd()
-    
-    fc_enum = _resolve_fc(fc)
-    fc_str  = _fc_name(fc)
-
-    data   = self.gather(fc_enum)
-    flabel = f"J_{fc_str}"
-    time   = self.iter * self.dt
-
-    box = self.box
-    frange = [[0.0, float(box[0])], [0.0, float(box[1])]]
-
-    # Notice that we are using _visxd here
-    _visxd.plot2d(
-        data,
-        range  = frange,
-        title  = r"$\sf {} $""\n"r"$t = {:g} \;[\sf {}]$".format(
-                     flabel, time, r"1 / \omega_n"),
-        xtitle = r"$\sf x \;[c / \omega_n]$",
-        ytitle = r"$\sf y \;[c / \omega_n]$",
-        vtitle = r"$\sf {} \;[e \omega_n^2 / c]$".format(flabel),
-        **kwargs,
-    )
-```
+All codes share the same names for the values the wrapper reads directly:
+`simulation::grid_ntiles` (number of tiles) and `species::total_np()`
+(number of particles).

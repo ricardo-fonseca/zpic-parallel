@@ -191,6 +191,27 @@ class current {
     current::bc_type get_bc( ) const noexcept { return grid_bc; }
 
     /**
+     * @brief Get the iteration number
+     * 
+     * @return int 
+     */
+    int get_iter() const noexcept { return iter; }
+
+    /**
+     * @brief Get the time step
+     * 
+     * @return double 
+     */
+    double get_dt() const noexcept { return dt; }
+
+    /**
+     * @brief Get the simulation box size
+     * 
+     * @return float2 
+     */
+    float2 get_box() const noexcept { return box; }
+
+    /**
      * @brief Set the boundary conditions
      * 
      * @warning The field solve is spectral and therefore periodic. Reflecting

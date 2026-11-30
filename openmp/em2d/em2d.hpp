@@ -76,7 +76,7 @@ class simulation {
     public:
 
     /// @brief Number of tiles
-    const uint2 ntiles;
+    const uint2 grid_ntiles;
     /// @brief Tile grid dimensions
     const uint2 tile_dims;
     /// @brief Simulation box size
@@ -108,7 +108,7 @@ class simulation {
     simulation( const uint2 ntiles, const uint2 tile_dims, const float2 box, const float dt, 
         const int2 periodic = make_int2( 1, 1 ) ):
         iter(0), 
-        ntiles( ntiles ), tile_dims( tile_dims ), box( box ), dt( dt ), periodic( periodic ),
+        grid_ntiles( ntiles ), tile_dims( tile_dims ), box( box ), dt( dt ), periodic( periodic ),
         emf( ntiles, tile_dims, box, dt, periodic ),
         current( ntiles, tile_dims, box, dt, periodic ) {
     }
@@ -150,7 +150,7 @@ class simulation {
      */
     void add_species( class species & s ) {
         species.push_back( &s );
-        s.initialize( box, ntiles, tile_dims, dt, species.size(), periodic );
+        s.initialize( box, grid_ntiles, tile_dims, dt, species.size(), periodic );
     }
 
     /**

@@ -1,0 +1,15 @@
+# Build products
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.so
+
+# Simulation output from tests / notebooks
+EMF/
+CURRENT/
+CHARGE/
+PARTICLES/
+PHASESPACE/
+.ipynb_checkpoints/
+.pytest_cache/
