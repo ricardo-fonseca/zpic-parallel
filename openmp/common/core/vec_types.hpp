@@ -207,26 +207,35 @@ __GEN_VEC3( double3, double )
  * @brief Define basic vec4 types compatible with CUDA types and a set of
  *        utility functions
  * 
- * @warning The vec3 types are not enforcing memory alignment
+ * @note The vec4 types use 16 byte alignment, same as the CUDA types
+ *       (double4 is 32 bytes with 16 byte alignment, i.e., the same layout
+ *       as CUDA double4 / double4_16a)
  * 
  * @note
  * 
  * It implements the following functions:
  * 
+ * + make_vec4() - where vec4 is the vector type name
  * + operator+=
  * + operator-=
  * + operator*=
+ * + operator/=
  * + operator+
  * + operator-
- * + operator* ( v3, v3 ) - multiplies each component
- * + operator* ( v3, scalar )
- * + operator* ( scalar, v3 )
+ * + operator* ( v4, v4 ) - multiplies each component
+ * + operator/ ( v4, v4 ) - divides each component
+ * + operator* ( v4, scalar )
+ * + operator* ( scalar, v4 )
  * + operator==
  * + operator!=
  * + operator<<
- * + dot ( v3, v3 ) - dot product 
- * + cross ( v3, v3 ) - dot product 
- * + vec2<T> - template for returning vector type from scalar type
+ * + to_string()
+ * + dot ( v4, v4 ) - dot product 
+ * + vec4<T> - template for returning vector type from scalar type
+ * 
+ * @param V     Name of vector type
+ * @param S     Corresponding scalar type
+ * @param A     Alignment value
  */
 
 
