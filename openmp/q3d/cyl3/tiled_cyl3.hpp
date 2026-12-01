@@ -282,8 +282,8 @@ class tiled_cyl3 : public grid::tiled< cyl3<S> >
         if ( stride.x == 1 ) {
             // Optimized version for x stride == 1
             #pragma omp parallel for collapse(2) schedule(dynamic)
-            for( int ty = 0; ty < grid_ntiles.y; ty ++ ) {
-                for( int tx = 0; tx < grid_ntiles.x; tx ++ ) {
+            for( int ty = 0; ty < static_cast<int>(grid_ntiles.y); ty ++ ) {
+                for( int tx = 0; tx < static_cast<int>(grid_ntiles.x); tx ++ ) {
                     kernel::tiled_cyl3::gather_fcomp<fc> ( 
                         make_uint2(tx,ty), out, stride.y, cview() );
                 }
@@ -291,8 +291,8 @@ class tiled_cyl3 : public grid::tiled< cyl3<S> >
         } else {
             // Arbitrary x stride
             #pragma omp parallel for collapse(2) schedule(dynamic)
-            for( int ty = 0; ty < grid_ntiles.y; ty ++ ) {
-                for( int tx = 0; tx < grid_ntiles.x; tx ++ ) {
+            for( int ty = 0; ty < static_cast<int>(grid_ntiles.y); ty ++ ) {
+                for( int tx = 0; tx < static_cast<int>(grid_ntiles.x); tx ++ ) {
                     kernel::tiled_cyl3::gather_fcomp<fc> ( 
                         make_uint2(tx,ty), out, stride, cview() );
                 }

@@ -347,28 +347,28 @@ void emf::save( const quantity quant, fcomp::cart const fc ) const {
     switch ( quant ) {
         case quantity::e :
             f = E;
-            vfname = "E";
-            vflabel = "E_";
+            vfname  = std::string("E");
+            vflabel = std::string("E_");
             break;
         case quantity::b :
             f = B;
-            vfname = "B";
-            vflabel = "B_";
+            vfname  = std::string("B");
+            vflabel = std::string("B_");
             break;
         case quantity::fe :
             cf = fE;
-            vfname = "fE";
-            vflabel = "\\mathcal{F}\\,E_";
+            vfname = std::string("fE");
+            vflabel = std::string("\\mathcal{F}\\,E_");
             break;
         case quantity::fet :
             cf = fEt;
-            vfname = "fEt";
-            vflabel = "\\mathcal{F}\\,E^\\perp_";
+            vfname = std::string("fEt");
+            vflabel = std::string("\\mathcal{F}\\,E^\\perp_");
             break;
         case quantity::fb :
             cf = fB;
-            vfname = "fB";
-            vflabel = "\\mathcal{F}\\,B_";
+            vfname = std::string("fB");
+            vflabel = std::string("\\mathcal{F}\\,B_");
             break;
         default:
             util::fatal( "Invalid quantity selected" );

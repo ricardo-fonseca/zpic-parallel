@@ -692,9 +692,9 @@ inline void split2d_cyl(
     float rs = 0.5f * deltai.y;
 
     /// @brief z split fraction
-    float εz;
+    float εz=0;
     /// @brief r split fraction
-    float εr;
+    float εr=0;
 
 
 #if Q3D_ORIGINAL_SPLIT
@@ -733,7 +733,7 @@ inline void split2d_cyl(
     const float r0 = ( ir0 + ix.y ) + x0.y;
 
     // z-split
-    float xz, yz, rz;
+    float xz=0, yz=0, rz=0;
     if ( cross.x ) {
         εz = (zs - x0.x) / delta.x;
 
@@ -752,7 +752,7 @@ inline void split2d_cyl(
     }
 
     // r-split
-    float xr, yr, zr;
+    float xr=0, yr=0, zr=0;
     if ( cross.y ) {
         // Crossing of the curved path with the cell edge R = ir0 + ix.y + rs,
         // i.e. the root of a ε² + 2 b ε + c = 0 with c = r0² - R², written as
@@ -1075,7 +1075,7 @@ void move_deposit_0(
     float * dev_J0 = reinterpret_cast< float * > ( current_m0.tile_buffer(tile_id));
     float * shm_J0 = reinterpret_cast< float * > ( _current_buffer_m0 );
 
-    for( auto i =  0; i < 3 * current_m0.tile_vol; i++ ) {
+    for( std::size_t i =  0; i < 3 * current_m0.tile_vol; i++ ) {
         dev_J0[ i ] += shm_J0[ i ]; 
     }
 }
@@ -2823,7 +2823,7 @@ void dep_charge_0(
     // Add charge to global buffers
     float * dev_rho = reinterpret_cast< float * > ( charge_m0.tile_buffer(tile_id));
     float * shm_rho = reinterpret_cast< float * > ( charge );
-    for( auto i =  0; i < charge_m0.tile_vol; i++ ) {
+    for( std::size_t i =  0; i < charge_m0.tile_vol; i++ ) {
         dev_rho[ i ] += shm_rho[ i ]; 
     }
 }
@@ -2888,7 +2888,7 @@ void dep_charge(
     float * dev_rho = reinterpret_cast< float * > ( charge_m.tile_buffer(tile_id));
     float * shm_rho = reinterpret_cast< float * > ( charge );
 
-    for( auto i =  0; i < 2 * charge_m.tile_vol; i++ ) {
+    for( std::size_t i =  0; i < 2 * charge_m.tile_vol; i++ ) {
         dev_rho[ i ] += shm_rho[ i ]; 
     }
 }
@@ -2919,7 +2919,7 @@ void charge_norm(
     auto tile_dims = charge_grid.tile_dims;
 
     int ir0 = tile_idx.y * tile_dims.y;
-    for( int k = 0; k < (tile_dims.y+1)*(tile_dims.x+1); k ++ ) {
+    for( int k = 0; k < static_cast<int>((tile_dims.y+1)*(tile_dims.x+1)); k ++ ) {
         int j = k / (tile_dims.x+1);
         int i = k % (tile_dims.x+1);
         auto norm = scale/(std::abs( ir0 + j - 0.5f) * dr);
@@ -3004,8 +3004,8 @@ void species::move( cyl_modes::tiled_cyl3<float> & current, const int2 shift )
             std::vector< cyl3<complex_t> > buffer_m( ( nmodes - 1 ) * tile_vol );
 
             #pragma omp for collapse(2) schedule( dynamic )
-            for( int ty = 0; ty < ntiles.y; ty ++ ) {
-                for( int tx = 0; tx < ntiles.x; tx ++ ) {
+            for( int ty = 0; ty < static_cast<int>(ntiles.y); ty ++ ) {
+                for( int tx = 0; tx < static_cast<int>(ntiles.x); tx ++ ) {
                     kernel::vmove_deposit_n( 
                         make_uint2( tx, ty ),
                         data, J0.view(), Jm.data(), nmodes,
@@ -3084,8 +3084,8 @@ void species::move( const int2 shift )
     uint64_t _nmove = 0;
 
     #pragma omp parallel for collapse(2) schedule( dynamic ) reduction(+:_nmove)
-    for( int ty = 0; ty < ntiles.y; ty ++ ) {
-        for( int tx = 0; tx < ntiles.x; tx ++ ) {
+    for( int ty = 0; ty < static_cast<int>(ntiles.y); ty ++ ) {
+        for( int tx = 0; tx < static_cast<int>(ntiles.x); tx ++ ) {
             kernel::move( 
                 make_uint2( tx, ty ),
                 data,
@@ -3132,8 +3132,8 @@ void species::push( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3<floa
 #ifdef SIMD
         // SIMD version, any number of modes
         #pragma omp parallel for collapse(2) schedule(dynamic) reduction(+:_energy)
-        for( int ty = 0; ty < ntiles.y; ty++ ) {
-            for( int tx = 0; tx < ntiles.x; tx++ ) {
+        for( int ty = 0; ty < static_cast<int>(ntiles.y); ty++ ) {
+            for( int tx = 0; tx < static_cast<int>(ntiles.x); tx++ ) {
                 double tile_energy;
                 kernel::vpush_all <type> ( make_uint2(tx,ty), 
                     particles -> view(),
@@ -3203,8 +3203,8 @@ void species::deposit_charge_0( grid::tiled<float> & charge0 ) const {
     auto ntiles = particles -> get_grid_ntiles();
   
     #pragma omp parallel for collapse(2) schedule(dynamic)
-    for( int ty = 0; ty < ntiles.y; ty++ ) {
-        for( int tx = 0; tx < ntiles.x; tx++ ) {
+    for( int ty = 0; ty < static_cast<int>(ntiles.y); ty++ ) {
+        for( int tx = 0; tx < static_cast<int>(ntiles.x); tx++ ) {
             uint2 tile_idx = make_uint2(tx,ty);
             kernel::dep_charge_0 (
                 tile_idx, particles -> view(), charge0.view()
@@ -3232,8 +3232,8 @@ void species::deposit_charge_m( const int m, grid::tiled<complex_t> &charge ) co
     auto parity = ( m % 2 ) ? -1.f : 1.f;
 
     #pragma omp parallel for collapse(2) schedule(dynamic)
-    for( int ty = 0; ty < ntiles.y; ty++ ) {
-        for( int tx = 0; tx < ntiles.x; tx++ ) {
+    for( int ty = 0; ty < static_cast<int>(ntiles.y); ty++ ) {
+        for( int tx = 0; tx < static_cast<int>(ntiles.x); tx++ ) {
             uint2 tile_idx = make_uint2(tx,ty);
             kernel::dep_charge (
                 tile_idx, m, particles -> view(), charge.view()
@@ -3693,8 +3693,8 @@ void species::dep_phasespace( float * const d_data, const phasespace::quantity q
         if constexpr ( quant == phasespace::quantity::r ) { range.x /= dx.y; range.y /= dx.y; }
         
         // The current implementation does not support OpenMP parallelism here
-        for( int ty = 0; ty < ntiles.y; ty ++ ) {
-            for( int tx = 0; tx < ntiles.x; tx ++ ) {
+        for( int ty = 0; ty < static_cast<int>(ntiles.y); ty ++ ) {
+            for( int tx = 0; tx < static_cast<int>(ntiles.x); tx ++ ) {
                 phasespace::kernel::dep_pha1<quant> (
                     make_int2( tx, ty ),
                     d_data, range, size, norm, 
@@ -3752,8 +3752,8 @@ void species::dep_phasespace(
             if constexpr ( quant1 == phasespace::quantity::r ) { range1.x /= dx.y; range1.y /= dx.y; }
 
             // The current implementation does not support OpenMP parallelism here
-            for( int ty = 0; ty < ntiles.y; ty ++ ) {
-                for( int tx = 0; tx < ntiles.x; tx ++ ) {
+            for( int ty = 0; ty < static_cast<int>(ntiles.y); ty ++ ) {
+                for( int tx = 0; tx < static_cast<int>(ntiles.x); tx ++ ) {
                     phasespace::kernel::dep_pha2<quant0,quant1> (
                         make_int2( tx, ty ),
                         d_data, range0, size0, range1, size1, norm, 

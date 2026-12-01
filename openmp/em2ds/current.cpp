@@ -216,13 +216,13 @@ void current::save( const quantity quant, const fcomp::cart jc ) {
     switch (quant) {
         case quantity::j :
             f = J;
-            vfname = "J";
-            vflabel = "J_";
+            vfname = std::string("J");
+            vflabel = std::string("J_");
             break;
         case quantity::fj :
             cf = fJ;
-            vfname = "fJ";
-            vflabel = "\\mathcal{F}\\,J_";
+            vfname = std::string("fJ");
+            vflabel = std::string("\\mathcal{F}\\,J_");
             break;
         default:
             util::fatal( "Invalid field type selected" );
