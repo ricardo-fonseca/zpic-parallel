@@ -20,6 +20,20 @@ if ( NOT SKBUILD )
         "supported path." )
 endif()
 
+# The NVIDIA HPC SDK compiler (nvc++) is not supported for the wrapper:
+# nanobind supports GCC, Clang and MSVC only, and nvc++ also rejects some of
+# the non-ASCII identifiers used in the codes. Note that the nvhpc
+# environment module sets CC=nvc and CXX=nvc++, which CMake picks up.
+if ( CMAKE_CXX_COMPILER_ID STREQUAL "NVHPC" )
+    message( FATAL_ERROR
+        "The ZPIC Python wrapper cannot be compiled with nvc++ "
+        "(${CMAKE_CXX_COMPILER}). Select GCC or Clang through the CC and CXX "
+        "environment variables (the nvhpc module sets them to nvc / nvc++), e.g.\n"
+        "    make clean && CC=gcc CXX=g++ pip install .\n"
+        "The compiler is cached on the first configuration, so remove the "
+        "build directory (make clean) before changing it." )
+endif()
+
 # Location of this wrapper and of the zpic-parallel repository
 set( ZPIC_PYTHON_DIR "${CMAKE_CURRENT_SOURCE_DIR}" )
 set( ZPIC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." CACHE PATH "Location of the zpic-parallel repository" )

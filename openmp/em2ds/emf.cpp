@@ -277,10 +277,10 @@ void update_fE(
         const float ky = kvec.y;
 
         const float k2 = kx*kx + ky*ky;
-        const float β = ( k2 > 0 ) ? 1.f / k2 : 0;
+        const float inv_k2 = ( k2 > 0 ) ? 1.f / k2 : 0;
         
-        fEx[idx] = -I * kx * frho[idx] * β + fEtx[idx];
-        fEy[idx] = -I * ky * frho[idx] * β + fEty[idx];
+        fEx[idx] = -I * kx * frho[idx] * inv_k2 + fEtx[idx];
+        fEy[idx] = -I * ky * frho[idx] * inv_k2 + fEty[idx];
         fEz[idx] =                           fEtz[idx] ;
     }
 }

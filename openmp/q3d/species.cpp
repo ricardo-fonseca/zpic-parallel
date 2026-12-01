@@ -461,7 +461,7 @@ inline void dep_current_seg_0(
 
     // Azimuthal displacement (r Δθ, cell units) times charge. The 1/3 factor
     // is the normalization of the Jθ weights below
-    const auto jθ = q * ( ops::fma( - Δx , yif , Δy * xif ) ) / ( 3 * std::sqrt( ops::fma( xif, xif, yif*yif) ) );
+    const auto jth = q * ( ops::fma( - Δx , yif , Δy * xif ) ) / ( 3 * std::sqrt( ops::fma( xif, xif, yif*yif) ) );
 
     int i = ix.x;
     int j = ix.y;
@@ -475,11 +475,11 @@ inline void dep_current_seg_0(
 
     // Jθ weights are the time average of Sz(t) Sr(t) along the segment:
     //   (S0z S0r + S1z S1r)/3 + (S0z S1r + S1z S0r)/6
-    // The factor 1/3 is included in jθ
-    J[ stride * j     + i     ].th += jθ * ( S0z0 * S0r0 + S1z0 * S1r0 + (S0z0 * S1r0 + S1z0 * S0r0)/2.0f );
-    J[ stride * j     + (i+1) ].th += jθ * ( S0z1 * S0r0 + S1z1 * S1r0 + (S0z1 * S1r0 + S1z1 * S0r0)/2.0f );
-    J[ stride * (j+1) + i     ].th += jθ * ( S0z0 * S0r1 + S1z0 * S1r1 + (S0z0 * S1r1 + S1z0 * S0r1)/2.0f );
-    J[ stride * (j+1) + (i+1) ].th += jθ * ( S0z1 * S0r1 + S1z1 * S1r1 + (S0z1 * S1r1 + S1z1 * S0r1)/2.0f );
+    // The factor 1/3 is included in jth
+    J[ stride * j     + i     ].th += jth * ( S0z0 * S0r0 + S1z0 * S1r0 + (S0z0 * S1r0 + S1z0 * S0r0)/2.0f );
+    J[ stride * j     + (i+1) ].th += jth * ( S0z1 * S0r0 + S1z1 * S1r0 + (S0z1 * S1r0 + S1z1 * S0r0)/2.0f );
+    J[ stride * (j+1) + i     ].th += jth * ( S0z0 * S0r1 + S1z0 * S1r1 + (S0z0 * S1r1 + S1z0 * S0r1)/2.0f );
+    J[ stride * (j+1) + (i+1) ].th += jth * ( S0z1 * S0r1 + S1z1 * S1r1 + (S0z1 * S1r1 + S1z1 * S0r1)/2.0f );
 }
 
 /**
@@ -995,7 +995,7 @@ void move_deposit_0(
         auto pu  = u[i];
         auto x0  = x[i];
         auto ix0 = ix[i];
-        auto θi  = th[i];
+        auto thi  = th[i];
         auto pq  = q[i];
 
         // Get 1 / Lorentz gamma
@@ -1007,17 +1007,17 @@ void move_deposit_0(
 
         /// @brief initial radial position
         auto ri = (ir0 + ix0.y) + x0.y;
-        auto xi = ri * θi.x;
-        auto yi = ri * θi.y;
+        auto xi = ri * thi.x;
+        auto yi = ri * thi.y;
 
         // New cartesian positions
-        auto xf = ops::fma( ri, θi.x, Δx );
-        auto yf = ops::fma( ri, θi.y, Δy );
+        auto xf = ops::fma( ri, thi.x, Δx );
+        auto yf = ops::fma( ri, thi.y, Δy );
 
         /// @brief xi + xf
-        auto xif = ops::fma( ri, θi.x, xf );
+        auto xif = ops::fma( ri, thi.x, xf );
         /// @brief yi + yf
-        auto yif = ops::fma( ri, θi.y, yf );
+        auto yif = ops::fma( ri, thi.y, yf );
 
         // Final positions
 
@@ -1142,7 +1142,7 @@ void move_deposit_n(
         auto pu  = u[i];
         auto x0  = x[i];
         auto ix0 = ix[i];
-        auto θi  = th[i];
+        auto thi  = th[i];
         auto pq  = q[i];
 
         // Get 1 / Lorentz gamma
@@ -1154,17 +1154,17 @@ void move_deposit_n(
 
         /// @brief initial radial position
         auto ri = (ir0 + ix0.y) + x0.y;
-        auto xi = ri * θi.x;
-        auto yi = ri * θi.y;
+        auto xi = ri * thi.x;
+        auto yi = ri * thi.y;
 
         // New cartesian positions
-        auto xf = ops::fma( ri, θi.x, Δx );
-        auto yf = ops::fma( ri, θi.y, Δy );
+        auto xf = ops::fma( ri, thi.x, Δx );
+        auto yf = ops::fma( ri, thi.y, Δy );
 
         /// @brief xi + xf
-        auto xif = ops::fma( ri, θi.x, xf );
+        auto xif = ops::fma( ri, thi.x, xf );
         /// @brief yi + yf
-        auto yif = ops::fma( ri, θi.y, yf );
+        auto yif = ops::fma( ri, thi.y, yf );
 
         /// @brief New radial position
         auto rf = std::sqrt( ops::fma( xf, xf, yf*yf ) );
@@ -1283,18 +1283,18 @@ void push_0 (
         interpolate_fld( E_m0, B_m0, jstride, ix[i], x[i], e, b );
         
         // Convert to cartesian components
-        auto cosθ = th[i].x;
-        auto sinθ = th[i].y;
+        auto cos_th = th[i].x;
+        auto sin_th = th[i].y;
         
         float3 cart_e = make_float3(
-            ops::fma( e.r, cosθ, - e.th * sinθ ),
-            ops::fma( e.r, sinθ, + e.th * cosθ ),
+            ops::fma( e.r, cos_th, - e.th * sin_th ),
+            ops::fma( e.r, sin_th, + e.th * cos_th ),
             e.z
         );
 
         float3 cart_b = make_float3(
-            ops::fma( b.r, cosθ, - b.th * sinθ ),
-            ops::fma( b.r, sinθ, + b.th * cosθ ),
+            ops::fma( b.r, cos_th, - b.th * sin_th ),
+            ops::fma( b.r, sin_th, + b.th * cos_th ),
             b.z
         );
 
@@ -1468,19 +1468,19 @@ void push_all (
             b.th += ops::fma( emr, vb.th.real(), -emi * vb.th.imag() );
         }
 
-        const auto cosθ = t.x;
-        const auto sinθ = t.y;
+        const auto cos_th = t.x;
+        const auto sin_th = t.y;
 
         // Convert to cartesian components
         float3 cart_e = make_float3(
-            ops::fma( e.r, cosθ, - e.th * sinθ ),
-            ops::fma( e.r, sinθ, + e.th * cosθ ),
+            ops::fma( e.r, cos_th, - e.th * sin_th ),
+            ops::fma( e.r, sin_th, + e.th * cos_th ),
             e.z
         );
 
         float3 cart_b = make_float3(
-            ops::fma( b.r, cosθ, - b.th * sinθ ),
-            ops::fma( b.r, sinθ, + b.th * cosθ ),
+            ops::fma( b.r, cos_th, - b.th * sin_th ),
+            ops::fma( b.r, sin_th, + b.th * cos_th ),
             b.z
         );
 
@@ -2246,7 +2246,7 @@ __always_inline__ void vdep_current_seg_0(
         const vfloat Δy  = vec_sub( t1.y, t0.y );
 
         // Azimuthal displacement times charge, including the 1/3 normalization
-        const vfloat jθ = vec_div( 
+        const vfloat jth = vec_div( 
             vec_mul( q, vec_fmadd( vec_neg( Δx ), yif, vec_mul( Δy, xif ) ) ),
             vec_mul( vec_float( 3.0f ), vec_sqrt( vec_fmadd( xif, xif, vec_mul( yif, yif ) ) ) ) );
 
@@ -2261,9 +2261,9 @@ __always_inline__ void vdep_current_seg_0(
         vec_store( w_s[2], vec_mul( wl2, wp20 ) );
         vec_store( w_s[3], vec_mul( wl2, wp21 ) );
 
-        // Jθ weights, time average of Sz(t) Sr(t) (the 1/3 factor is in jθ)
+        // Jθ weights, time average of Sz(t) Sr(t) (the 1/3 factor is in jth)
         auto wth = [&]( vfloat S0z, vfloat S1z, vfloat S0r, vfloat S1r ) {
-            return vec_mul( jθ, vec_add( vec_fmadd( S0z, S0r, vec_mul( S1z, S1r ) ),
+            return vec_mul( jth, vec_add( vec_fmadd( S0z, S0r, vec_mul( S1z, S1r ) ),
                 vec_mul( vec_fmadd( S0z, S1r, vec_mul( S1z, S0r ) ), c_1_2 ) ) );
         };
         vec_store( w_s[4], wth( S0z0, S1z0, S0r0, S1r0 ) );
@@ -2495,7 +2495,7 @@ void vmove_deposit_n(
         const vfloat3 pu  = vec_load_s3( (float *) & u[i] );
         const vfloat2 x0  = vec_load_s2( (float *) & x[i] );
         const vint2   ix0 = vec_load_s2( (int *)   & ix[i] );
-        const vfloat2 θi  = vec_load_s2( (float *) & th[i] );
+        const vfloat2 thi  = vec_load_s2( (float *) & th[i] );
         const vfloat  pq  = vec_loadu( & q[i] );
 
         // Get 1 / Lorentz gamma
@@ -2507,15 +2507,15 @@ void vmove_deposit_n(
 
         /// @brief initial radial position
         const vfloat ri = vec_add( vec_float( vec_add( vec_int( ir0 ), ix0.y ) ), x0.y );
-        const vfloat xi = vec_mul( ri, θi.x );
-        const vfloat yi = vec_mul( ri, θi.y );
+        const vfloat xi = vec_mul( ri, thi.x );
+        const vfloat yi = vec_mul( ri, thi.y );
 
         // New cartesian positions
-        const vfloat xf = vec_fmadd( ri, θi.x, Δx );
-        const vfloat yf = vec_fmadd( ri, θi.y, Δy );
+        const vfloat xf = vec_fmadd( ri, thi.x, Δx );
+        const vfloat yf = vec_fmadd( ri, thi.y, Δy );
 
-        const vfloat xif = vec_fmadd( ri, θi.x, xf );
-        const vfloat yif = vec_fmadd( ri, θi.y, yf );
+        const vfloat xif = vec_fmadd( ri, thi.x, xf );
+        const vfloat yif = vec_fmadd( ri, thi.y, yf );
 
         /// @brief New radial position
         const vfloat rf = vec_sqrt( vec_fmadd( xf, xf, vec_mul( yf, yf ) ) );
@@ -2571,8 +2571,8 @@ void vmove_deposit_n(
         vec_store_s2( (int *) & ix[i], ix1 );
 
         // Store new angular position
-        const vfloat2 θf{ vec_div( xf, rf ), vec_div( yf, rf ) };
-        vec_store_s2( (float *) & th[i], θf );
+        const vfloat2 thf{ vec_div( xf, rf ), vec_div( yf, rf ) };
+        vec_store_s2( (float *) & th[i], thf );
     }
 
     // Remaining particles (scalar code, see move_deposit_n())
@@ -2580,7 +2580,7 @@ void vmove_deposit_n(
         auto pu  = u[i];
         auto x0  = x[i];
         auto ix0 = ix[i];
-        auto θi  = th[i];
+        auto thi  = th[i];
         auto pq  = q[i];
 
         float const rg = rgamma( pu );
@@ -2589,14 +2589,14 @@ void vmove_deposit_n(
         auto Δy = dt_dr * rg * pu.y;
 
         auto ri = (ir0 + ix0.y) + x0.y;
-        auto xi = ri * θi.x;
-        auto yi = ri * θi.y;
+        auto xi = ri * thi.x;
+        auto yi = ri * thi.y;
 
-        auto xf = ops::fma( ri, θi.x, Δx );
-        auto yf = ops::fma( ri, θi.y, Δy );
+        auto xf = ops::fma( ri, thi.x, Δx );
+        auto yf = ops::fma( ri, thi.y, Δy );
 
-        auto xif = ops::fma( ri, θi.x, xf );
-        auto yif = ops::fma( ri, θi.y, yf );
+        auto xif = ops::fma( ri, thi.x, xf );
+        auto yif = ops::fma( ri, thi.y, yf );
 
         auto rf = std::sqrt( ops::fma( xf, xf, yf*yf ) );
         auto Δr = ops::fma( Δx , xif , Δy * yif ) / (rf + ri);

@@ -33,6 +33,12 @@ make deps                                   # plotting support (zdf + visxd pack
 use `pip install .` for a regular install, or `make build` to create a wheel.
 `zpic.available()` lists the codes included in the build, for each backend.
 
+The wrapper must be compiled with GCC or Clang. CMake uses the `CC` and `CXX`
+environment variables when they are set, and the NVIDIA HPC SDK `nvhpc`
+module sets them to `nvc` / `nvc++`, which is not supported: in that case use
+e.g. `CC=gcc CXX=g++ pip install .` The compiler is cached on the first
+configuration, so run `make clean` before changing it.
+
 Plotting requires `matplotlib` and the `visxd` and `zdf` packages from this
 repository (`make deps` installs both in editable mode).
 

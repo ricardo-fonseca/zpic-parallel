@@ -24,7 +24,7 @@ import numpy as np
 from . import _core
 from zpic._shared import util as _u
 from zpic._shared import plot as _p
-from zpic._shared.simulation import SimulationMixin as _SimulationMixin
+from zpic._shared.simulation import simulation_base as _simulation_base
 
 from . import density, udist, laser, filter
 
@@ -131,7 +131,7 @@ class Species(_core.Species):
 # Simulation
 # ---------------------------------------------------------------------------
 
-class Simulation(_SimulationMixin, _core.Simulation):
+class Simulation(_simulation_base(_core.Simulation)):
     """EM2DS simulation (spectral field solver, periodic boundaries)
 
     Parameters
@@ -151,7 +151,7 @@ class Simulation(_SimulationMixin, _core.Simulation):
         periodic = _u.pair(periodic, "periodic")
         super().__init__(tuple(ntiles), tuple(nx), tuple(box), dt,
             (bool(periodic[0]), bool(periodic[1])))
-        self._init_mixin(species)
+        self._init_base(species)
 
     def set_moving_window(self):
         raise NotImplementedError("em2ds does not support moving windows")

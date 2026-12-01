@@ -31,7 +31,7 @@ import numpy as np
 from . import _core
 from zpic._shared import util as _u
 from zpic._shared import plot as _p
-from zpic._shared.simulation import SimulationMixin as _SimulationMixin
+from zpic._shared.simulation import simulation_base as _simulation_base
 
 from . import density, udist, laser, filter
 
@@ -182,7 +182,7 @@ def _split_bc(v):
                 ", ".join(repr(k) for k in _PHYS_BC))
     return [ tuple(_PHYS_BC[t][i] for t in (lo, up)) for i in range(3) ]
 
-class Simulation(_SimulationMixin, _core.Simulation):
+class Simulation(_simulation_base(_core.Simulation)):
     """Q3D simulation
 
     Parameters
@@ -207,7 +207,7 @@ class Simulation(_SimulationMixin, _core.Simulation):
     def __init__(self, nmodes, ntiles, nx, box, dt, *, periodic_z = False,
                  species = None, moving_window = False):
         super().__init__(nmodes, tuple(ntiles), tuple(nx), tuple(box), dt, bool(periodic_z))
-        self._init_mixin(species, moving_window)
+        self._init_base(species, moving_window)
 
     def _field_energy(self):
         E = B = 0.0

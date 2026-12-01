@@ -1139,12 +1139,12 @@ void emf::save( emf::quantity const field, const fcomp::cyl fc, const int m ) co
 
     switch (field ) {
         case quantity::e :
-            vfname = "E" + std::to_string(m);
-            vflabel = "E^" + std::to_string(m) + "_";
+            vfname = std::string("E") + std::to_string(m);
+            vflabel = std::string("E^") + std::to_string(m) + "_";
             break;
         case quantity::b :
-            vfname = "B" + std::to_string(m);
-            vflabel = "B^" + std::to_string(m) + "_";
+            vfname = std::string("B") + std::to_string(m);
+            vflabel = std::string("B^") + std::to_string(m) + "_";
             break;
         default:
             util::fatal( "Invalid quantity selected" );
