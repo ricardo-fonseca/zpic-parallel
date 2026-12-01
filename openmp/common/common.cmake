@@ -7,11 +7,11 @@
 #   include( <path to openmp/common>/common.cmake )
 #
 # Defines:
-#   ZPIC_COMMON_DIR            Directory holding this file
-#   ZPIC_COMMON_SOURCES        Shared compiled sources (currently none)
-#   ZPIC_COMMON_INCLUDE_DIRS   Include directories
+#   ZPIC_OPENMP_COMMON_DIR            Directory holding this file
+#   ZPIC_OPENMP_COMMON_SOURCES        Shared compiled sources (currently none)
+#   ZPIC_OPENMP_COMMON_INCLUDE_DIRS   Include directories
 #
-#   zpic_target_defaults( <target> )
+#   zpic_openmp_target_defaults( <target> )
 #       Applies the default settings to a target: C++20, OpenMP, position
 #       independent code (so it can be linked into a shared library, e.g. a
 #       Python module) and SIMD support.
@@ -28,12 +28,12 @@
 
 include_guard( GLOBAL )
 
-set( ZPIC_COMMON_DIR "${CMAKE_CURRENT_LIST_DIR}" )
+set( ZPIC_OPENMP_COMMON_DIR "${CMAKE_CURRENT_LIST_DIR}" )
 
 # Shared compiled sources
-set( ZPIC_COMMON_SOURCES "" )
+set( ZPIC_OPENMP_COMMON_SOURCES "" )
 
-set( ZPIC_COMMON_INCLUDE_DIRS "${ZPIC_COMMON_DIR}" )
+set( ZPIC_OPENMP_COMMON_INCLUDE_DIRS "${ZPIC_OPENMP_COMMON_DIR}" )
 
 set( ZPIC_SIMD "AUTO" CACHE STRING "SIMD extensions: AUTO, AVX2, AVX512, NEON, SVE or NONE" )
 set_property( CACHE ZPIC_SIMD PROPERTY STRINGS AUTO AVX2 AVX512 NEON SVE NONE )
@@ -42,7 +42,7 @@ option( ZPIC_NATIVE "Compile with -march=native" OFF )
 
 find_package( OpenMP REQUIRED COMPONENTS CXX )
 
-function( zpic_target_defaults target )
+function( zpic_openmp_target_defaults target )
 
     target_compile_features( ${target} PUBLIC cxx_std_20 )
     set_target_properties( ${target} PROPERTIES

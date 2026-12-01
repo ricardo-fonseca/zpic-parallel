@@ -57,6 +57,5 @@ openmp/em2d/zpic
 openmp/em2ds/zpic
 openmp/q3d/zpic
 
-cuda/python/build
-openmp/python/build
+python/build
 cuda-mpi/q3d/zpic
