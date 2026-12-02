@@ -7,7 +7,8 @@
 #define ZPIC_COMPILER_ID           "@ZPIC_COMPILER_ID@"
 #define ZPIC_COMPILER_VERSION      "@ZPIC_COMPILER_VERSION@"
 #define ZPIC_CXX_STANDARD          "@ZPIC_CXX_STANDARD@"
-#define ZPIC_SIMD                  "@ZPIC_SIMD@"
+#define ZPIC_TARGET_NAME           "@ZPIC_TARGET_NAME@"
+#define ZPIC_TARGET                "@ZPIC_TARGET@"
 
 #define ZPIC_COMPILE_OPTIONS       "@ZPIC_COMPILE_OPTIONS@"
 #define ZPIC_COMPILE_DEFS          "@ZPIC_COMPILE_DEFS@"

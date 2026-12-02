@@ -15,6 +15,7 @@
 #include <source_location>
 #include <cstdlib>
 #include <cstdint>
+#include <stdexcept>
 
 namespace gpu {
 
@@ -44,10 +45,50 @@ static_assert( max_warps <= warp_size,
     "warp can scan all per-warp partial sums." );
 
 /**
+ * @brief CUDA error, thrown instead of terminating the program when
+ *        ZPIC_FATAL_THROWS is defined (e.g. when building a Python wrapper)
+ *
+ * @note Some CUDA errors (e.g. an illegal memory access in a kernel) leave the
+ *       CUDA context unusable ("sticky" errors): all later CUDA calls fail as
+ *       well, and the process must be restarted.
+ */
+class error : public std::runtime_error {
+public:
+    /// @brief CUDA error code (cudaErrorUnknown if not set by a CUDA call)
+    const cudaError_t code;
+
+    error( const std::string & msg, cudaError_t code = cudaErrorUnknown ) :
+        std::runtime_error( msg ), code( code ) {}
+};
+
+namespace detail {
+    /**
+     * @brief Error message: description, CUDA error and call location
+     */
+    inline std::string error_message(
+        const std::string & msg, const cudaError_t err,
+        const std::source_location & location )
+    {
+        std::string s = msg;
+        if ( err != cudaSuccess ) {
+            s += " [CUDA error " + std::to_string( static_cast<int>( err ) ) +
+                 ": " + cudaGetErrorString( err ) + "]";
+        }
+        s += std::string(" (") + location.file_name() + ':' +
+             std::to_string( location.line() ) + ")";
+        return s;
+    }
+}
+
+/**
  * @brief Checks if the operation was successuful, otherwise aborts code
  *
  * @note This will reset the CUDA device
  * 
+ * @note If ZPIC_FATAL_THROWS is defined a gpu::error is thrown instead, and
+ *       the device is not reset (resetting it would invalidate all the device
+ *       memory still held by live objects)
+ *
  * @param err       Error code
  * @param msg       Error message to print in case of error
  * @param location  call location (set automatically)
@@ -58,6 +99,11 @@ inline void check_err(
           std::source_location::current() )
 {
     if ( err != cudaSuccess ) {
+#ifdef ZPIC_FATAL_THROWS
+        // Clear the error state (only effective for non-sticky errors)
+        (void) cudaGetLastError();
+        throw gpu::error( detail::error_message( msg, err, location ), err );
+#else
         std::cerr << "(*error*) " << msg << '\n'
                   << "(*error*) code: " << err << ", reason: " << cudaGetErrorString(err) << '\n'
                   << "(*error*) error state in " 
@@ -66,7 +112,40 @@ inline void check_err(
                   << "(*error*) aborting..." << std::endl;;
         cudaDeviceReset();
         std::exit(1);
+#endif
     } 
+}
+
+/**
+ * @brief Checks if the operation was successful, for use in destructors and
+ *        other paths that must not throw (e.g. freeing memory)
+ *
+ * @note Without ZPIC_FATAL_THROWS this is the same as check_err(). With
+ *       ZPIC_FATAL_THROWS the error is reported on stderr and execution
+ *       continues: an exception leaving a destructor would terminate the
+ *       program.
+ *
+ * @param err       Error code
+ * @param msg       Error message to print in case of error
+ * @param location  call location (set automatically)
+ */
+inline void check_err_noexcept(
+    const cudaError_t err, const std::string& msg,
+    const std::source_location location =
+          std::source_location::current() ) noexcept
+{
+#ifdef ZPIC_FATAL_THROWS
+    // cudaErrorCudartUnloading: objects destroyed after the CUDA runtime has
+    // been shut down (e.g. at Python exit), nothing to report
+    if ( err != cudaSuccess && err != cudaErrorCudartUnloading ) {
+        (void) cudaGetLastError();
+        try {
+            std::cerr << "(*warning*) " << detail::error_message( msg, err, location ) << std::endl;
+        } catch ( ... ) {}
+    }
+#else
+    check_err( err, msg, location );
+#endif
 }
 
 /**
@@ -74,6 +153,8 @@ inline void check_err(
  *
  * @note This will reset the CUDA device
  * 
+ * @note If ZPIC_FATAL_THROWS is defined a gpu::error is thrown instead
+ *
  * @param msg       Error message to print
  * @param location  call location (set automatically)
  */
@@ -82,6 +163,9 @@ inline void check_err(
     const std::source_location location =
           std::source_location::current() )
 {
+#ifdef ZPIC_FATAL_THROWS
+    throw gpu::error( detail::error_message( msg, cudaSuccess, location ) );
+#else
     std::cerr << "(*error*) " << msg << '\n'
                 << "(*error*) abort issued in " 
                 << location.file_name() << ':' << location.line()
@@ -89,6 +173,7 @@ inline void check_err(
                 << "(*error*) aborting..." << std::endl;;
     cudaDeviceReset();
     std::exit(1);
+#endif
 }
 
 /**
@@ -810,7 +895,7 @@ namespace device {
          */
         ~var() {
             if ( data ) {
-                gpu::check_err( cudaFree( data ), 
+                gpu::check_err_noexcept( cudaFree( data ),
                 "Unable to free memory for device::var" );
             }
         }
@@ -937,6 +1022,10 @@ namespace device {
     {
         auto err = cudaPeekAtLastError();
         if ( err != cudaSuccess ) {
+#ifdef ZPIC_FATAL_THROWS
+            (void) cudaGetLastError();
+            throw gpu::error( detail::error_message( "CUDA kernel launch failed", err, location ), err );
+#endif
             std::cerr << "(*error*) CUDA kernel launch failed at "
                       << location.file_name() << ':' << location.line()
                       << " " << location.function_name() << '\n'
@@ -960,6 +1049,11 @@ namespace device {
         auto err_sync = cudaPeekAtLastError();
         auto err_async = cudaDeviceSynchronize();
         if (( err_sync != cudaSuccess ) || ( err_async != cudaSuccess )) {
+#ifdef ZPIC_FATAL_THROWS
+            (void) cudaGetLastError();
+            const cudaError_t err = ( err_async != cudaSuccess ) ? err_async : err_sync;
+            throw gpu::error( detail::error_message( "CUDA device is on error state", err, location ), err );
+#endif
             std::cerr << "(*error*) CUDA device is on error state at " 
                     << location.file_name() << ':' << location.line()
                     << " " << location.function_name() << '\n';

@@ -24,9 +24,6 @@ if ( NOT DEFINED ZPIC_BACKENDS )
         list( APPEND _backends cuda )
     endif()
     set( ZPIC_BACKENDS "${_backends}" CACHE STRING "ZPIC backends to build (openmp, cuda)" )
-    set( _zpic_backends_explicit OFF )
-else()
-    set( _zpic_backends_explicit ON )
 endif()
 
 foreach( backend IN LISTS ZPIC_BACKENDS )
@@ -37,24 +34,12 @@ foreach( backend IN LISTS ZPIC_BACKENDS )
 endforeach()
 
 if ( "cuda" IN_LIST ZPIC_BACKENDS )
-    # TODO: the CMake description of the cuda codes (cuda/common/common.cmake
-    # and cuda/<code>/<code>.cmake) is added in the next step. Until then the
-    # cuda backend is skipped.
-    if ( NOT EXISTS "${ZPIC_ROOT}/cuda/common/common.cmake" )
-        if ( _zpic_backends_explicit )
-            message( WARNING "The cuda backend is not supported yet, skipping it" )
-        else()
-            message( STATUS "CUDA compiler found, but the cuda backend is not supported yet" )
-        endif()
-        list( REMOVE_ITEM ZPIC_BACKENDS cuda )
-    else()
-        check_language( CUDA )
-        if ( NOT CMAKE_CUDA_COMPILER )
-            message( FATAL_ERROR "ZPIC_BACKENDS includes cuda but no CUDA compiler was "
-                "found (set CMAKE_CUDA_COMPILER or put nvcc in the PATH)" )
-        endif()
-        enable_language( CUDA )
+    check_language( CUDA )
+    if ( NOT CMAKE_CUDA_COMPILER )
+        message( FATAL_ERROR "ZPIC_BACKENDS includes cuda but no CUDA compiler was "
+            "found (set CMAKE_CUDA_COMPILER or put nvcc in the PATH)" )
     endif()
+    enable_language( CUDA )
 endif()
 
 if ( NOT ZPIC_BACKENDS )

@@ -63,6 +63,9 @@ find_package( nanobind CONFIG REQUIRED )
 set( ZPIC_BUILT "" )
 
 foreach( backend IN LISTS ZPIC_BACKENDS )
+    # Shared settings and helpers of the backend (at directory scope, see
+    # cmake/zpic_module.cmake)
+    include( "${ZPIC_ROOT}/${backend}/common/common.cmake" )
     foreach( code IN LISTS ZPIC_CODES )
         zpic_check_code( ${backend} ${code} _ok )
         if ( _ok )
@@ -73,5 +76,10 @@ foreach( backend IN LISTS ZPIC_BACKENDS )
         endif()
     endforeach()
 endforeach()
+
+# CUDA runtime queries (zpic.cuda._runtime), used by the backend selection
+if ( "cuda" IN_LIST ZPIC_BACKENDS )
+    zpic_add_cuda_runtime()
+endif()
 
 message( STATUS "ZPIC Python wrapper, backends: ${ZPIC_BACKENDS}; modules: ${ZPIC_BUILT}" )

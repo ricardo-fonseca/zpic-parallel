@@ -15,7 +15,7 @@ Each code can be built for two backends:
 | backend | version | |
 |---|---|---|
 | `openmp` | `openmp/`, CPU (OpenMP + SIMD) | always built |
-| `cuda`   | `cuda/`, single GPU | not supported yet |
+| `cuda`   | `cuda/`, single GPU | built when a CUDA compiler is found (em2d only, for now) |
 
 The codes are compiled directly from `<backend>/<code>`, `<backend>/common`
 and `zdf` (no copies or links are needed), using the CMake descriptions in
@@ -55,9 +55,11 @@ or set in `[tool.scikit-build.cmake.define]` in `pyproject.toml`:
 | `ZPIC_NATIVE` | `ON` / `OFF`, adds `-march=native` | `OFF` |
 | `ZPIC_FFTW_THREADS` | `ON` / `OFF`, multi-threaded FFTW (em2ds) | `OFF` |
 | `FFTW_ROOT` | FFTW installation prefix | |
+| `ZPIC_CUDA_ARCH` | GPU architectures (`CMAKE_CUDA_ARCHITECTURES` syntax), e.g. `80`, `80;90`, `native` | `80` |
+| `CUDAToolkit_ROOT` | CUDA toolkit prefix (for cuFFT), if not found from `nvcc` | |
 
 The `ZPIC_SIMD`, `ZPIC_NATIVE` and `ZPIC_FFTW_THREADS` options apply to the
-`openmp` backend. em2ds is skipped (with a warning) if FFTW is not found. On macOS OpenMP
+`openmp` backend, `ZPIC_CUDA_ARCH` to the `cuda` backend. em2ds is skipped (with a warning) if FFTW is not found. On macOS OpenMP
 requires `libomp` (`brew install libomp`); if CMake does not find it, set
 `OpenMP_ROOT=$(brew --prefix libomp)` in the environment.
 
@@ -99,6 +101,13 @@ and `set_backend()` with a different backend raises `RuntimeError`. The
 backends can always be used explicitly, e.g. `from zpic.openmp import em2d`
 or `from zpic.cuda import em2d`, also both in the same session; objects from
 different backends cannot be mixed (doing so raises `TypeError`).
+
+`zpic.cuda.device_count()`, `zpic.cuda.devices()` and `zpic.cuda.status()`
+report the visible GPUs; they also work (reporting no devices) on machines
+without a GPU or CUDA driver. CUDA errors, e.g. running a cuda code without a
+GPU, raise `RuntimeError`. Some of them (e.g. an illegal memory access in a
+kernel) leave the GPU unusable for the rest of the session: all later CUDA
+calls fail too, and the Python session (Jupyter kernel) must be restarted.
 
 ### Common interface
 

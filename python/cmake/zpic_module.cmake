@@ -5,9 +5,11 @@
 #
 #   zpic_check_code( <backend> <code> <out_var> )
 #       Sets <out_var> to TRUE if <code> can be built for <backend>: the
-#       CMake description ../<backend>/<code>/<code>.cmake exists and the
-#       external dependencies are found (FFTW for openmp em2ds). Otherwise
-#       issues a warning and sets <out_var> to FALSE.
+#       CMake description ../<backend>/<code>/<code>.cmake and the bindings
+#       src/<backend>/<code>/bindings.{cpp,cu} exist, and the external
+#       dependencies are found (FFTW for openmp em2ds, cuFFT for cuda em2ds).
+#       Otherwise issues a warning and sets <out_var> to FALSE. Requires the
+#       backend's common.cmake to have been included (for the cuFFT check).
 #
 #   zpic_add_code_module( <backend> <code> )
 #       Builds src/<backend>/<code>/bindings.{cpp,cu} into the extension
@@ -30,6 +32,21 @@ function( zpic_check_code backend code out_var )
     if ( NOT EXISTS "${ZPIC_ROOT}/${backend}/${code}/${code}.cmake" )
         message( WARNING "${backend}/${code}: ${backend}/${code}/${code}.cmake not found, skipping" )
         return()
+    endif()
+
+    if ( NOT EXISTS "${ZPIC_PYTHON_DIR}/src/${backend}/${code}/bindings.cpp" AND
+         NOT EXISTS "${ZPIC_PYTHON_DIR}/src/${backend}/${code}/bindings.cu" )
+        message( WARNING "${backend}/${code}: bindings (src/${backend}/${code}/bindings.{cpp,cu}) not found, skipping" )
+        return()
+    endif()
+
+    if ( backend STREQUAL "cuda" AND code STREQUAL "em2ds" )
+        # em2ds requires cuFFT
+        zpic_cuda_find_cufft( _cufft_found )
+        if ( NOT _cufft_found )
+            message( WARNING "cuda/em2ds: cuFFT not found, skipping (set CUDAToolkit_ROOT)" )
+            return()
+        endif()
     endif()
 
     if ( backend STREQUAL "openmp" AND code STREQUAL "em2ds" )
@@ -68,7 +85,12 @@ function( zpic_add_code_module backend code )
         set( _flags "" )
     endif()
     string( REPLACE ";" " " _flags "${_flags}" )
-    string( STRIP "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_bt}} ${_flags}" ZPIC_COMPILE_OPTIONS )
+    if ( backend STREQUAL "cuda" )
+        set( _lang CUDA )
+    else()
+        set( _lang CXX )
+    endif()
+    string( STRIP "${CMAKE_${_lang}_FLAGS} ${CMAKE_${_lang}_FLAGS_${_bt}} ${_flags}" ZPIC_COMPILE_OPTIONS )
 
     get_target_property( _defs ${lib} COMPILE_DEFINITIONS )
     if ( NOT _defs )
@@ -81,15 +103,30 @@ function( zpic_add_code_module backend code )
     endif()
     string( REPLACE ";" " " ZPIC_COMPILE_DEFS "${_defs}" )
 
-    get_target_property( ZPIC_SIMD ${lib} ZPIC_SIMD )
-    if ( NOT ZPIC_SIMD )
-        set( ZPIC_SIMD "NONE" )
+    # Backend specific target: SIMD extensions (openmp) or GPU architectures (cuda)
+    if ( backend STREQUAL "cuda" )
+        set( ZPIC_TARGET_NAME "GPU arch" )
+        get_target_property( ZPIC_TARGET ${lib} CUDA_ARCHITECTURES )
+        string( REPLACE ";" " " ZPIC_TARGET "${ZPIC_TARGET}" )
+        set( ZPIC_COMPILER_ID      "${CMAKE_CUDA_COMPILER_ID}" )
+        set( ZPIC_COMPILER_VERSION
+            "${CMAKE_CUDA_COMPILER_VERSION} (host ${CMAKE_CUDA_HOST_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION})" )
+        if ( NOT CMAKE_CUDA_HOST_COMPILER_ID )
+            set( ZPIC_COMPILER_VERSION
+                "${CMAKE_CUDA_COMPILER_VERSION} (host ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION})" )
+        endif()
+    else()
+        set( ZPIC_TARGET_NAME "SIMD" )
+        get_target_property( ZPIC_TARGET ${lib} ZPIC_SIMD )
+        if ( NOT ZPIC_TARGET )
+            set( ZPIC_TARGET "NONE" )
+        endif()
+        set( ZPIC_COMPILER_ID      "${CMAKE_CXX_COMPILER_ID}" )
+        set( ZPIC_COMPILER_VERSION "${CMAKE_CXX_COMPILER_VERSION}" )
     endif()
     set( ZPIC_CODE             "${code}" )
     set( ZPIC_BACKEND          "${backend}" )
     set( ZPIC_BUILD_TYPE       "${CMAKE_BUILD_TYPE}" )
-    set( ZPIC_COMPILER_ID      "${CMAKE_CXX_COMPILER_ID}" )
-    set( ZPIC_COMPILER_VERSION "${CMAKE_CXX_COMPILER_VERSION}" )
     set( ZPIC_CXX_STANDARD     "20" )
 
     configure_file(
@@ -118,6 +155,12 @@ function( zpic_add_code_module backend code )
         OUTPUT_NAME _core
         LIBRARY_OUTPUT_DIRECTORY "${bdir}" )
     target_link_libraries( ${mod} PRIVATE zpic::${backend}::${code} )
+    if ( backend STREQUAL "cuda" )
+        # The bindings are a CUDA source: same language settings as the code
+        # (C++20, GPU architecture), and hidden symbols as nanobind sets for C++
+        zpic_cuda_target_defaults( ${mod} )
+        set_target_properties( ${mod} PROPERTIES CUDA_VISIBILITY_PRESET hidden )
+    endif()
     target_include_directories( ${mod} PRIVATE
         "${bdir}"
         "${ZPIC_PYTHON_DIR}/src/common"
@@ -131,4 +174,32 @@ function( zpic_add_code_module backend code )
         FILES_MATCHING PATTERN "*.py"
         PATTERN "__pycache__" EXCLUDE )
 
+endfunction()
+
+# --------------------------------------------------------------------------- #
+#   zpic_add_cuda_runtime()
+#       Builds src/cuda/runtime.cu into zpic.cuda._runtime: CUDA runtime
+#       queries (number of devices, ...) used by the backend selection,
+#       independent of the codes. The CUDA runtime is linked statically (the
+#       CMake default), so it loads on machines without the CUDA toolkit and
+#       reports no devices when there is no driver or GPU.
+# --------------------------------------------------------------------------- #
+function( zpic_add_cuda_runtime )
+    set( mod  zpic_cuda_runtime )
+    set( bdir "${CMAKE_CURRENT_BINARY_DIR}/cuda" )
+
+    nanobind_add_module(
+        ${mod}
+        STABLE_ABI
+        NB_STATIC
+        NB_DOMAIN zpic_cuda_runtime
+        "${ZPIC_PYTHON_DIR}/src/cuda/runtime.cu"
+    )
+    zpic_cuda_target_defaults( ${mod} )
+    set_target_properties( ${mod} PROPERTIES
+        CUDA_VISIBILITY_PRESET hidden
+        OUTPUT_NAME _runtime
+        LIBRARY_OUTPUT_DIRECTORY "${bdir}" )
+
+    install( TARGETS ${mod} LIBRARY DESTINATION zpic/cuda )
 endfunction()

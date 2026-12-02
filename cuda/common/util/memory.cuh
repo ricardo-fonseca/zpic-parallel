@@ -42,7 +42,7 @@ namespace device {
     __host__
     inline void free( T * ptr ) {
         if ( ptr != nullptr ) {
-            gpu::check_err(
+            gpu::check_err_noexcept(
                 cudaFree( ptr ),
                 std::string( "Unable to deallocate " ) + typeid(T).name() + 
                 " buffer from device."
@@ -216,7 +216,7 @@ namespace managed {
     template< typename T >
     void free( T * ptr ) {
         if ( ptr != nullptr ) {
-            gpu::check_err(
+            gpu::check_err_noexcept(
                 cudaFree( ptr ),
                 std::string("Unable to deallocate ") + typeid(T).name() + 
                 " buffer from managed memory."
@@ -259,7 +259,7 @@ namespace host {
     template< typename T >
     void free( T * ptr ) {
         if ( ptr != nullptr ) {
-            gpu::check_err(
+            gpu::check_err_noexcept(
                 cudaFreeHost( ptr ),
                 std::string("Unable to deallocate ") + typeid(T).name() 
                           + " buffer from host."

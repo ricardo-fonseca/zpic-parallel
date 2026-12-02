@@ -11,6 +11,14 @@
   `cmake/zpic_module.cmake`). The `<code>.cmake` files must be included at
   directory scope, not from a function, since they and the files they
   include use `include_guard( GLOBAL )` and plain variables.
+* The backend's `common.cmake` is included once per backend, at directory
+  scope, before its codes: it provides the helpers used to check the codes'
+  dependencies (e.g. `zpic_cuda_find_cufft()`), and the cuda one enables the
+  CUDA language.
+* cuFFT: `zpic_cuda_find_cufft()` uses `CUDA::cufft` from FindCUDAToolkit when
+  available, otherwise (e.g. the NVIDIA pip wheels, which only ship
+  `libcufft.so.<N>`) it locates the library next to `nvcc` and adds its
+  directory to the runtime search path.
 * All names defined by the `<backend>/*.cmake` files carry the backend
   (`zpic_openmp_em2d`, `zpic_openmp_target_defaults()`,
   `ZPIC_OPENMP_COMMON_*`, ...), so that both backends can be configured in
@@ -26,8 +34,16 @@
   `src/<backend>/nb_backend.hpp`, which provides the backend vector types
   and memory routines and the helpers that depend on where the grid data
   lives (`gather_component()`, `gather_scalar()`, ...).
-* `src/<backend>/<code>/bindings.cpp` binds the C++ classes with their C++
-  semantics (enums, tuples).
+* `src/<backend>/<code>/bindings.cpp` (`bindings.cu` for cuda, compiled by
+  nvcc since the code headers hold CUDA kernels) binds the C++ classes with
+  their C++ semantics (enums, tuples). Data written by the codes into a
+  caller supplied buffer (particle gathers, phasespaces) goes through
+  `fill_array1d()` / `fill_array2d()` from `nb_backend.hpp`, which pass a
+  host (openmp) or device (cuda) pointer, so these bindings are identical
+  for both backends.
+* `src/cuda/runtime.cu` is `zpic.cuda._runtime`: device count and properties,
+  used by the 'auto' backend selection. It never raises and links the CUDA
+  runtime statically, so it works without a GPU, driver or CUDA toolkit.
 * `python/codes/<code>/` adds the user facing layer: string arguments,
   `Simulation.run()`, `set_bc()`, energy history and plotting, using the
   code independent pieces in `python/zpic/_shared/`. It is backend
@@ -45,6 +61,14 @@
 * The libraries are compiled with `ZPIC_FATAL_THROWS`, so that
   `util::fatal()` throws a `std::runtime_error` (translated to
   `RuntimeError`) instead of aborting, except inside OpenMP parallel regions.
+  In the cuda codes the CUDA checks in `core/gpu.cuh` (`gpu::check_err()`,
+  `gpu::abort()`, `gpu::device::check_launch()` / `check()`) throw
+  `gpu::error` (a `std::runtime_error` holding the `cudaError_t`) instead of
+  resetting the device and exiting; the device is not reset, since that would
+  invalidate the memory held by live objects. Paths that run in destructors
+  (freeing memory) use `gpu::check_err_noexcept()`, which reports the error
+  on stderr and continues: an exception leaving a destructor would terminate
+  the process.
 * Output written by C++ to `std::cout` does not reach Jupyter notebooks, so
   `sys_info()`, `build_info()` and `energy_info()` capture it and return a
   string that the Python layer prints.

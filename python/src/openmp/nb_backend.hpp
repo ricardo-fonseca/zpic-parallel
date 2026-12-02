@@ -26,6 +26,29 @@ inline carray2d wrap_carray2d( util::complex<float> * p, std::size_t ny, std::si
 }
 
 /**
+ * @brief New 1D array of n values, written by `fill( float * data )`
+ *
+ * @note `data` is host memory (in the cuda version it is device memory, so
+ *       bindings using these helpers are the same for both backends)
+ */
+template< class F >
+array1d fill_array1d( std::size_t n, F && fill ) {
+    auto buf = new_buffer( n );
+    if ( n > 0 ) fill( buf.get() );
+    return make_array1d( std::move( buf ), n );
+}
+
+/**
+ * @brief New 2D array of shape (ny, nx), written by `fill( float * data )`
+ */
+template< class F >
+array2d fill_array2d( std::size_t ny, std::size_t nx, F && fill ) {
+    auto buf = new_buffer( ny * nx );
+    if ( ny * nx > 0 ) fill( buf.get() );
+    return make_array2d( std::move( buf ), ny, nx );
+}
+
+/**
  * @brief Gather a vector grid component (real) into a new (ny, nx) array
  * 
  * @tparam G    Grid type (e.g. grid::tiled_vec3<float>, grid::tiled_cyl3<float>)
