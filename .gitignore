@@ -58,4 +58,10 @@ openmp/em2ds/zpic
 openmp/q3d/zpic
 
 python/build
+
+# Build artefacts of the setuptools Python packages (zdf, visxd), left by
+# `pip install` (non-editable)
+zdf/python/build/
+visxd/build/
+*.egg-info/
 cuda-mpi/q3d/zpic

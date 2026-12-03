@@ -1398,12 +1398,12 @@ void species::save() const {
             // x and y quantities are scaled before saving to file
             // x positions include the moving window motion (lab frame, as
             // the grid diagnostics)
-            scale = make_float2( dx.x, dx.x/2 + static_cast<float>( mov_window.motion() ) );
+            scale = make_float2( dx.x, static_cast<float>( mov_window.motion() ) );
             gather( part::quantity::x, d_data, scale );
             gpu::device::memcpy_tohost( h_data, d_data, local );
             zdf::write_cdset( part_file, dsets[0], chunk, file_off );
 
-            scale = make_float2( dx.y, dx.y/2 );
+            scale = make_float2( dx.y, 0 );
             gather( part::quantity::y, d_data, scale );
             gpu::device::memcpy_tohost( h_data, d_data, local );
             zdf::write_cdset( part_file, dsets[1], chunk, file_off );

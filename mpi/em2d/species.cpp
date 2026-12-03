@@ -2123,7 +2123,9 @@ void species::save() const {
             float2 scale;
             
             // x and y quantities are scaled before saving to file
-            scale = make_float2( dx.x, 0 );
+            // x positions include the moving window motion (lab frame, as
+            // the grid diagnostics)
+            scale = make_float2( dx.x, static_cast<float>( mov_window.motion() ) );
             gather( part::quantity::x, data, scale );
             zdf::write_cdset( part_file, dsets[0], chunk, file_off );
 
