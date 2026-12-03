@@ -12,6 +12,15 @@ import pytest
 
 zdf = pytest.importorskip("zdf")
 
+def _assert_close(actual, desired, err_msg):
+    """Equal to round-off: deposits (charge, phasespaces) use atomic adds in
+    the cuda backend, so two deposits of the same particles may sum in a
+    different order (observed differences ~6e-7 relative). A wrong window
+    range would instead shift the data by the window motion (O(1) error)."""
+    scale = float(np.max(np.abs(desired))) if np.size(desired) else 0.0
+    np.testing.assert_allclose(actual, desired, rtol = 0, atol = 1e-5 * max(scale, 1e-30),
+        err_msg = err_msg)
+
 def test_grid_file_axes(backend_code, tmp_path, monkeypatch):
     # backend_code: every built (backend, code) pair, see conftest.py
     backend, code = backend_code
@@ -56,7 +65,7 @@ def test_grid_file_axes(backend_code, tmp_path, monkeypatch):
 
     # The C++ deposit takes ranges relative to the moving window
     raw = mod._sp_getpha(sp, mod._phquant(q0), (0.0, box[0]), 64)
-    np.testing.assert_array_equal(raw, pha[1], err_msg = "C++ window relative range")
+    _assert_close(raw, pha[1], "C++ window relative range")
 
     files = sorted(glob.glob(str(tmp_path / "**" / "*.zdf"), recursive = True))
     assert len(files) == 5, files
@@ -67,6 +76,6 @@ def test_grid_file_axes(backend_code, tmp_path, monkeypatch):
         assert np.isclose(x.min, m) and np.isclose(x.max, m + box[0]), \
             f"{name}: x axis [{x.min}, {x.max}], expected [{m}, {m + box[0]}]"
         if "charge" in name.lower():
-            np.testing.assert_allclose(data, charge, atol = 1e-6, err_msg = name)
+            _assert_close(data, charge, name)
         if name.startswith("PHASESPACE"):
-            np.testing.assert_allclose(data, pha[info.grid.ndims], rtol = 1e-6, err_msg = name)
+            _assert_close(data, pha[info.grid.ndims], name)

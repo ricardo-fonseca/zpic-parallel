@@ -12,7 +12,7 @@ build:
 	pip wheel . -w dist/
 
 test:
-	python -m pytest -q tests
+	python3 -m pytest -q tests
 
 clean:
 	rm -rf build dist *.egg-info
