@@ -388,7 +388,7 @@ public:
      * 
      * @return species::bc_type 
      */
-    species::bc_type get_bc( ) { return global_bc; }
+    species::bc_type get_bc( ) const noexcept { return global_bc; }
 
 
     /**

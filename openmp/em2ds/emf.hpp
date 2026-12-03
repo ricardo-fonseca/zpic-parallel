@@ -31,7 +31,7 @@ class emf {
     private:
 
     /// @brief Boundary condition - currently always periodic
-    emf::bc_type grid_bc;
+    emf::bc_type bc;
 
     /// @brief cell size
     const float2 dx;
@@ -134,7 +134,7 @@ class emf {
      * 
      * @return emf::bc_type 
      */
-    emf::bc_type get_bc( ) const noexcept { return grid_bc; }
+    emf::bc_type get_bc( ) const noexcept { return bc; }
 
     /**
      * @brief Get the time step

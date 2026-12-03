@@ -37,7 +37,7 @@ emf::emf( uint2 const grid_ntiles, uint2 const tile_dims, float2 const box, doub
     if (( ! periodic.x ) || ( ! periodic.y ) ) {
         util::fatal("EMF algorithm only supports periodic boundaries.");
     }
-    grid_bc = emf::bc_type( emf::bc::periodic );
+    bc = emf::bc_type( emf::bc::periodic );
 
     // Guard cells (1 below, 2 above)
     // These are required for the Yee solver AND for field interpolation

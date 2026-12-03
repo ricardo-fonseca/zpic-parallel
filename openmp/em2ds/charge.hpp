@@ -35,7 +35,7 @@ class charge {
     float dt;
 
     /// @brief Boundary condition
-    charge::bc_type grid_bc;
+    charge::bc_type bc;
 
     /// @brief Iteration number
     int iter;
@@ -194,7 +194,7 @@ class charge {
      * 
      * @return charge::bc_type
      */
-    charge::bc_type get_bc( ) { return grid_bc; }
+    charge::bc_type get_bc( ) const noexcept { return bc; }
 
     /**
      * @brief Get the iteration number
@@ -228,11 +228,11 @@ class charge {
         validate_bc( new_bc );
 
         // Store new values
-        grid_bc = new_bc;
+        bc = new_bc;
 
         // Issue warning for reflecting boundaries
-        if ( grid_bc.x.lower == charge::bc::reflecting || grid_bc.x.upper == charge::bc::reflecting ||
-             grid_bc.y.lower == charge::bc::reflecting || grid_bc.y.upper == charge::bc::reflecting ) {
+        if ( bc.x.lower == charge::bc::reflecting || bc.x.upper == charge::bc::reflecting ||
+             bc.y.lower == charge::bc::reflecting || bc.y.upper == charge::bc::reflecting ) {
             std::cout << "(*warning*) Reflecting charge boundaries only fold guard cell charge,"
                          " the spectral field solve remains periodic\n";
         }

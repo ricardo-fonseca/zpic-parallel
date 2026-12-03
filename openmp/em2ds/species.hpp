@@ -108,10 +108,10 @@ protected:
 private:
 
     /// @brief Boundary condition
-    species::bc_type grid_bc;
+    species::bc_type bc;
 
     /// @brief Simulation grid periodic boundaries (set on initialize)
-    int2 grid_periodic;
+    int2 periodic;
 
     /// @brief Total species energy
     double energy;
@@ -120,14 +120,14 @@ private:
     uint64_t nmove;
 
     /**
-     * @brief Periodic flags (x,y) corresponding to the current grid_bc
+     * @brief Periodic flags (x,y) corresponding to the current bc
      * 
      * @return int2 
      */
     int2 bc_periodic() const {
         return make_int2(
-            grid_bc.x.lower == species::bc::periodic,
-            grid_bc.y.lower == species::bc::periodic
+            bc.x.lower == species::bc::periodic,
+            bc.y.lower == species::bc::periodic
         );
     }
 
@@ -175,9 +175,9 @@ private:
     }
 
     /**
-     * @brief Update particle objects from grid_bc
+     * @brief Update particle objects from bc
      *
-     * @note Assumes grid_bc have been validated
+     * @note Assumes bc have been validated
      */
     void update_bc( ) {
         // Update particles and tmp objects, if initialized
@@ -247,8 +247,8 @@ public:
         // Set default parameters
         density   = std::make_unique<density::uniform>( 1.0 );
         udist     = std::make_unique<udist::none>();
-        grid_bc = species::bc_type (species::bc::periodic);
-        grid_periodic = make_int2( 0, 0 );
+        bc = species::bc_type (species::bc::periodic);
+        periodic = make_int2( 0, 0 );
         push_type = species::pusher::boris;
 
         // Nullify pointers to data structures
@@ -353,11 +353,11 @@ public:
     void set_bc( species::bc_type new_bc ) {
 
         // Store new values
-        grid_bc = new_bc;
+        bc = new_bc;
 
         // If initialized, update other objects
         if ( particles ) {
-            validate_bc( new_bc, grid_periodic );
+            validate_bc( new_bc, periodic );
             update_bc( );
         }
     }
@@ -367,7 +367,7 @@ public:
      * 
      * @return species::bc_type 
      */
-    species::bc_type get_bc( ) { return grid_bc; }
+    species::bc_type get_bc( ) const noexcept { return bc; }
 
 
     /**
@@ -602,7 +602,7 @@ public:
      * @return uint64_t     Number of particles
      */
     uint64_t total_np() const {
-        return particles -> np();
+        return particles -> total_np();
     }
 
     /**

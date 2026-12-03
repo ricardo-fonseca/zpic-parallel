@@ -195,7 +195,7 @@ class charge {
      * 
      * @return charge::bc_type
      */
-    charge::bc_type get_bc( ) { return global_bc; }
+    charge::bc_type get_bc( ) const noexcept { return global_bc; }
 
     /**
      * @brief Set the boundary conditions

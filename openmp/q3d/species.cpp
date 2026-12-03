@@ -61,7 +61,7 @@ int constexpr max_push_modes = 16;
  * @param periodic          Periodic boundaries (x,y)
  */
 void species::initialize( const int nmodes_, float2 const box_, uint2 const ntiles, uint2 const tile_dims,
-    double const dt_, int const id_, int2 const periodic ) {
+    double const dt_, int const id_, int2 const periodic_ ) {
     
     // Store number of cylindrical modes
     if ( nmodes_ < 1 || nmodes_ > max_push_modes ) {
@@ -108,16 +108,16 @@ void species::initialize( const int nmodes_, float2 const box_, uint2 const ntil
     unsigned int max_part = 1.2 * grid_dims.x * grid_dims.y * ppc.x * ppc.y * ppc.z;
 
     // Store simulation grid periodicity
-    grid_periodic = periodic;
+    periodic = periodic_;
 
     // Periodic domains override open (default) boundaries
-    if ( periodic.x ) {
-        if ( grid_bc.x.lower == bc::open ) grid_bc.x.lower = bc::periodic;
-        if ( grid_bc.x.upper == bc::open ) grid_bc.x.upper = bc::periodic;
+    if ( periodic_.x ) {
+        if ( bc.x.lower == bc::open ) bc.x.lower = bc::periodic;
+        if ( bc.x.upper == bc::open ) bc.x.upper = bc::periodic;
     }
 
     // Validate boundary conditions against the grid periodicity
-    validate_bc( grid_bc, periodic );
+    validate_bc( bc, periodic_ );
 
     // Create particle data structures 
     particles = new cyl_part::particles( ntiles, tile_dims, max_part, bc_periodic() );
@@ -2668,7 +2668,7 @@ void vmove_deposit_n(
 void species_bcz(
     const int bnd_x, const int tile_idx_y,
     cyl_part::particles_view const part,
-    species::bc_type const grid_bc ) 
+    species::bc_type const bc ) 
 {
     const uint2 ntiles  = part.grid_ntiles;
     const int nx = part.tile_dims.x;
@@ -2684,7 +2684,7 @@ void species_bcz(
 
     if ( bnd_x == 0 ) {
         // Lower boundary
-        switch( grid_bc.x.lower ) {
+        switch( bc.x.lower ) {
         case( species::bc::reflecting ) :
             for( int i = 0; i < np; i++ ) {
                 if( ix[i].x < 0 ) {
@@ -2701,7 +2701,7 @@ void species_bcz(
         }
     } else {
         // Upper boundary
-        switch( grid_bc.x.upper ) {
+        switch( bc.x.upper ) {
         case( species::bc::reflecting ) :
             for( int i = 0; i < np; i++ ) {
                 if( ix[i].x >=  nx ) {
@@ -2728,7 +2728,7 @@ void species_bcz(
 void species_bcr(
     const int tile_idx_x, const int bnd_y,
     cyl_part::particles_view const part,
-    species::bc_type const grid_bc ) 
+    species::bc_type const bc ) 
 {
     const uint2 ntiles  = part.grid_ntiles;
     const int ny = part.tile_dims.y;
@@ -2745,7 +2745,7 @@ void species_bcr(
 
     if ( bnd_y == 1 ) {
         // Upper boundary
-        switch( grid_bc.y.upper ) {
+        switch( bc.y.upper ) {
         case( species::bc::reflecting ) :
             for( int i = 0; i < np; i++ ) {
                 if( ix[i].y >=  ny ) {
@@ -2946,21 +2946,21 @@ void charge_norm(
 void species::process_bc() {
 
     // z boundaries
-    if ( grid_bc.x.lower == species::bc::reflecting || grid_bc.x.upper == species::bc::reflecting ) {
+    if ( bc.x.lower == species::bc::reflecting || bc.x.upper == species::bc::reflecting ) {
         #pragma omp parallel for collapse(2) schedule(dynamic)
         for( unsigned ty = 0; ty < particles -> get_grid_ntiles().y; ty ++ ) {
             for( unsigned bnd_x : { 0, 1 } ) 
-                kernel::species_bcz ( bnd_x, ty, particles -> view(), grid_bc );
+                kernel::species_bcz ( bnd_x, ty, particles -> view(), bc );
         }
     }
 
     // r boundaries
-    if ( grid_bc.y.upper == species::bc::reflecting ) {
+    if ( bc.y.upper == species::bc::reflecting ) {
         const unsigned bnd_y = 1;
 
         #pragma omp parallel for schedule(dynamic)
         for( unsigned tx = 0; tx < particles -> get_grid_ntiles().x; tx ++ )
-            kernel::species_bcr ( bnd_y, tx, particles -> view(), grid_bc );
+            kernel::species_bcr ( bnd_y, tx, particles -> view(), bc );
     }
 }
 

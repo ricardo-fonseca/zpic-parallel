@@ -245,7 +245,7 @@ class current {
      * 
      * @return current::bc_type 
      */
-    current::bc_type get_bc( ) const { return global_bc; }
+    current::bc_type get_bc( ) const noexcept { return global_bc; }
 
     /**
      * @brief Set the boundary conditions

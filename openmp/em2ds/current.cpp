@@ -8,12 +8,12 @@ namespace em2ds {
  * @param bnd_x         Boundary to process, 0 - lower, 1 - upper
  * @param tile_idx_y    Tile index along y direction
  * @param current       View of tiled current grid
- * @param grid_bc            Boundary condition
+ * @param bc            Boundary condition
  */
 void current_bcx(
     int bnd_x, int tile_idx_y,
     const grid::tiled_view<float3> current,
-    const current::bc_type grid_bc ) {
+    const current::bc_type bc ) {
 
     const int ystride = current.tile_ystride();
 
@@ -23,7 +23,7 @@ void current_bcx(
             (0,tile_idx_y)      // lower x boundary tile
             [ current.gc.x.lower ];     // point to first x cell (ix = 0)
         
-        switch( grid_bc.x.lower ) {
+        switch( bc.x.lower ) {
         case( current::bc::reflecting ):
             for( unsigned idx = 0; idx < current.tile_ext_dims.y; idx ++ ) {
                 // iy includes the y-stride
@@ -51,7 +51,7 @@ void current_bcx(
             (current.grid_ntiles.x-1,tile_idx_y)    // upper x boundary tile
             [ current.gc.x.lower + current.tile_dims.x ];    // point to first upper gc (ix = tile_dims.x)
         
-        switch( grid_bc.x.upper ) {
+        switch( bc.x.upper ) {
         case( current::bc::reflecting ):
             for( unsigned idx = 0; idx < current.tile_ext_dims.y; idx ++ ) {
                 const int iy = idx * ystride;
@@ -81,12 +81,12 @@ void current_bcx(
  * @param bnd_y         Boundary to process, 0 - lower, 1 - upper
  * @param tile_idx_x    Tile index along x direction
  * @param current       View of tiled current grid
- * @param grid_bc      Boundary condition
+ * @param bc      Boundary condition
  */
 void current_bcy( 
     int bnd_y, int tile_idx_x,
     const grid::tiled_view<float3> current,
-    const current::bc_type grid_bc ) {
+    const current::bc_type bc ) {
 
     const int ystride = current.tile_ystride();
     
@@ -96,7 +96,7 @@ void current_bcy(
             (tile_idx_x,0)              // lower y boundary tiles
             [ current.gc.y.lower * ystride ];   // point to first y cell (iy = 0)
 
-        switch( grid_bc.y.lower ) {
+        switch( bc.y.lower ) {
         case( current::bc::reflecting ):
             for( unsigned idx = 0; idx < current.tile_ext_dims.x; idx ++ ) {
                 const int ix = idx;
@@ -123,7 +123,7 @@ void current_bcy(
             (tile_idx_x,current.grid_ntiles.y-1)   // upper y boundary tiles
             [ (current.gc.y.lower + current.tile_dims.y ) * ystride ];  // point to first upper gc (iy = tile_dims.y)
         
-        switch( grid_bc.y.upper ) {
+        switch( bc.y.upper ) {
         case( current::bc::reflecting ):
             for( unsigned idx = 0; idx < current.tile_ext_dims.x; idx ++ ) {
                 const int ix = idx;
@@ -156,21 +156,21 @@ void current::process_bc() {
     const uint2 ntiles          = J -> get_grid_ntiles();
 
     // x boundaries
-    if ( grid_bc.x.lower > current::bc::periodic || grid_bc.x.upper > current::bc::periodic ) {
+    if ( bc.x.lower > current::bc::periodic || bc.x.upper > current::bc::periodic ) {
         #pragma omp parallel for collapse(2)
         for( unsigned ty = 0; ty < ntiles.y; ty ++ ) {
             for( unsigned bnd_x : {0,1} ) {
-                current_bcx( bnd_x, ty, J -> view(), grid_bc );
+                current_bcx( bnd_x, ty, J -> view(), bc );
             }
         }
     }
 
     // y boundaries
-    if ( grid_bc.y.lower > current::bc::periodic || grid_bc.y.upper > current::bc::periodic ) {
+    if ( bc.y.lower > current::bc::periodic || bc.y.upper > current::bc::periodic ) {
        #pragma omp parallel for collapse(2)
         for( unsigned bnd_y : { 0,1 } ) {
             for( unsigned tx = 0; tx < ntiles.x; tx ++ ) {
-                current_bcy( bnd_y, tx, J -> view(), grid_bc );
+                current_bcy( bnd_y, tx, J -> view(), bc );
             }
         }
     }

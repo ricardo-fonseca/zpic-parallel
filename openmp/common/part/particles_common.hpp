@@ -475,7 +475,7 @@ class particles {
      * 
      * @return uint32_t 
      */
-    uint32_t np() const; // implemented in particles_impl.hpp
+    uint32_t total_np() const; // implemented in particles_impl.hpp
 
     /**
      * @brief Gets maximum number of particles in a single tile
@@ -602,7 +602,7 @@ class particles {
             std::cout << '\n';
         }
 
-        std::cout << "#particles total: " << np() << '\n';
+        std::cout << "#particles total: " << total_np() << '\n';
     }
 };
 

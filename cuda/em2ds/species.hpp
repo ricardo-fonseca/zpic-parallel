@@ -373,7 +373,7 @@ public:
      * 
      * @return species::bc_type 
      */
-    species::bc_type get_bc( ) { return bc; }
+    species::bc_type get_bc( ) const noexcept { return bc; }
 
 
     /**

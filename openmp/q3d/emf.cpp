@@ -242,7 +242,7 @@ void yee0(
     const uint2  tile_idx,
     grid::tiled_cyl3_view<float> E_grid, 
     grid::tiled_cyl3_view<float> B_grid, 
-    float2 const dx, const double dt, emf::bc_type const grid_bc ) {
+    float2 const dx, const double dt, emf::bc_type const bc ) {
 
     const int tile_id   = tile_idx.y * E_grid.grid_ntiles.x + tile_idx.x;
     const uint2 tile_dims = E_grid.tile_dims;
@@ -264,13 +264,13 @@ void yee0(
     yee0_b( E, B, tile_dims, jstride, dt/2, dx, ir0 );
 
     // Set tangential B images beyond PMC walls
-    pmc_walls( B, tile_idx, E_grid.grid_ntiles, tile_dims, jstride, grid_bc );
+    pmc_walls( B, tile_idx, E_grid.grid_ntiles, tile_dims, jstride, bc );
 
     // Full E advance
     yee0_e( E, B, tile_dims, jstride, dt,   dx, ir0 );
 
     // Keep tangential E zero on PEC walls
-    pec_walls( E, tile_idx, E_grid.grid_ntiles, tile_dims, jstride, grid_bc );
+    pec_walls( E, tile_idx, E_grid.grid_ntiles, tile_dims, jstride, bc );
 
     // Half B advance
     yee0_b( E, B, tile_dims, jstride, dt/2, dx, ir0 );
@@ -451,7 +451,7 @@ void yeem(
     const int m,
     grid::tiled_cyl3_view<complex_t> E_grid,
     grid::tiled_cyl3_view<complex_t> B_grid,
-    float2 const dx, const double dt, emf::bc_type const grid_bc ) {
+    float2 const dx, const double dt, emf::bc_type const bc ) {
 
     const int tile_id   = tile_idx.y * E_grid.grid_ntiles.x + tile_idx.x;
     const uint2 tile_dims = E_grid.tile_dims;
@@ -473,13 +473,13 @@ void yeem(
     yeem_b( m, E, B, tile_dims, jstride, dt/2, dx, ir0 );
 
     // Set tangential B images beyond PMC walls
-    pmc_walls( B, tile_idx, E_grid.grid_ntiles, tile_dims, jstride, grid_bc );
+    pmc_walls( B, tile_idx, E_grid.grid_ntiles, tile_dims, jstride, bc );
 
     // Full E advance
     yeem_e( m, E, B, tile_dims, jstride, dt,   dx, ir0 );
 
     // Keep tangential E zero on PEC walls
-    pec_walls( E, tile_idx, E_grid.grid_ntiles, tile_dims, jstride, grid_bc );
+    pec_walls( E, tile_idx, E_grid.grid_ntiles, tile_dims, jstride, bc );
 
     // Half B advance
     yeem_b( m, E, B, tile_dims, jstride, dt/2, dx, ir0 );
@@ -543,7 +543,7 @@ void emf::advance() {
     const auto ntiles    = E0.get_grid_ntiles();
     // Solve for mode 0
     for_each_tile(ntiles, [&]( uint2 const tile_idx ) {
-        kernel::yee0( tile_idx, E0.view(), B0.view(), dx, dt, grid_bc );
+        kernel::yee0( tile_idx, E0.view(), B0.view(), dx, dt, bc );
     });
 
     // Solve for high-order modes
@@ -552,7 +552,7 @@ void emf::advance() {
         auto & Bm = B -> mode(m);
 
         for_each_tile(ntiles, [&]( uint2 const tile_idx ) {
-            kernel::yeem( tile_idx, m, Em.view(), Bm.view(), dx, dt, grid_bc );
+            kernel::yeem( tile_idx, m, Em.view(), Bm.view(), dx, dt, bc );
         });
     }
 
@@ -587,14 +587,14 @@ namespace kernel {
  * 
  * @param E_grid        View of tiled electric field grid
  * @param B_grid        View of tiled magnetic field grid
- * @param grid_bc      Boundary conditions
+ * @param bc      Boundary conditions
  */
 template< typename T >
 void emf_bcz( 
     const int bnd_x, const int tile_idx_y, 
     grid::tiled_cyl3_view<T> E_grid,
     grid::tiled_cyl3_view<T> B_grid,
-    emf::bc_type grid_bc ) {
+    emf::bc_type bc ) {
 
     const int jstride = E_grid.tile_ystride();
 
@@ -607,7 +607,7 @@ void emf_bcz(
             (0,tile_idx_y)
             [ B_grid.gc.x.lower ];
 
-        switch( grid_bc.x.lower ) {
+        switch( bc.x.lower ) {
         case( emf::bc::pmc) :
             for( unsigned idx = 0; 
                  idx < E_grid.tile_ext_dims.y;
@@ -657,7 +657,7 @@ void emf_bcz(
             (B_grid.grid_ntiles.x-1,tile_idx_y)    // upper x boundary tile
             [ B_grid.gc.x.lower + B_grid.tile_dims.x ];    // point to first upper gc (ix = tile_dims.x)
 
-        switch( grid_bc.x.upper ) {
+        switch( bc.x.upper ) {
         case( emf::bc::pmc) :
             for( unsigned idx = 0;
                  idx < E_grid.tile_ext_dims.y; 
@@ -722,14 +722,14 @@ void emf_bcz(
  * 
  * @param E_grid        View of tiled electric field grid
  * @param B_grid        View of tiled magnetic field grid
- * @param grid_bc      Boundary conditions
+ * @param bc      Boundary conditions
  */
 template< typename T >
 void emf_bcr( 
     const int tile_idx_x,
     grid::tiled_cyl3_view<T> E_grid,
     grid::tiled_cyl3_view<T> B_grid,
-    emf::bc_type grid_bc ) {
+    emf::bc_type bc ) {
 
     const int jstride = E_grid.tile_ystride();
 
@@ -741,7 +741,7 @@ void emf_bcr(
         (tile_idx_x,B_grid.grid_ntiles.y-1)
         [ (B_grid.gc.y.lower + B_grid.tile_dims.y ) * jstride ]; 
 
-    switch( grid_bc.y.upper ) {
+    switch( bc.y.upper ) {
     case( emf::bc::pmc) :
         for( unsigned idx = 0;
                 idx < E_grid.tile_ext_dims.x; 
@@ -805,11 +805,11 @@ void emf::process_bc() {
     const uint2 ntiles = E0.get_grid_ntiles();
 
     // z boundaries
-    if ( is_conducting( grid_bc.x.lower ) || is_conducting( grid_bc.x.upper ) ) {
+    if ( is_conducting( bc.x.lower ) || is_conducting( bc.x.upper ) ) {
         #pragma omp parallel for collapse(2) schedule(dynamic)
         for( unsigned ty = 0; ty < ntiles.y; ty ++ ) {
             for( unsigned bnd_x : {0,1} ) {
-                kernel::emf_bcz(bnd_x, ty, E0.view(), B0.view(), grid_bc);
+                kernel::emf_bcz(bnd_x, ty, E0.view(), B0.view(), bc);
             }
         }
 
@@ -818,23 +818,23 @@ void emf::process_bc() {
             #pragma omp parallel for collapse(2) schedule(dynamic)
             for( unsigned ty = 0; ty < ntiles.y; ty ++ ) {
                 for( unsigned bnd_x : {0,1} ) {
-                    kernel::emf_bcz(bnd_x, ty, E -> mode(m).view(), B -> mode(m).view(), grid_bc);
+                    kernel::emf_bcz(bnd_x, ty, E -> mode(m).view(), B -> mode(m).view(), bc);
                 }
             }
         }
     }
 
     // r boundaries (must run after x boundaries for correct corner values)
-    if ( is_conducting( grid_bc.y.upper ) ) {
+    if ( is_conducting( bc.y.upper ) ) {
         #pragma omp parallel for
         for( unsigned tx = 0; tx < ntiles.x; tx++ ) {
-            kernel::emf_bcr ( tx, E0.view(), B0.view(), grid_bc );
+            kernel::emf_bcr ( tx, E0.view(), B0.view(), bc );
         }
 
         for( int m = 1; m < nmodes; m++ ) {
             #pragma omp parallel for
             for( unsigned tx = 0; tx < ntiles.x; tx++ ) {
-                kernel::emf_bcr ( tx, E -> mode(m).view(), B -> mode(m).view(), grid_bc );
+                kernel::emf_bcr ( tx, E -> mode(m).view(), B -> mode(m).view(), bc );
             }
         }
     }
@@ -913,7 +913,7 @@ void yee0J(
     grid::tiled_cyl3_view<float> B_grid,
     grid::tiled_view<const cyl3<float>> J_grid,
     float2 const dx, float const dt,
-    emf::bc_type grid_bc ) {
+    emf::bc_type bc ) {
 
     const int tile_id   = tile_idx.y * E_grid.grid_ntiles.x + tile_idx.x;
     const uint2 tile_dims = E_grid.tile_dims;
@@ -937,13 +937,13 @@ void yee0J(
     yee0_b( E, B, tile_dims, jstride, dt/2, dx, ir0 );
 
     // Set tangential B images beyond PMC walls
-    pmc_walls( B, tile_idx, E_grid.grid_ntiles, tile_dims, jstride, grid_bc );
+    pmc_walls( B, tile_idx, E_grid.grid_ntiles, tile_dims, jstride, bc );
 
     // Full E advance including current
     yee0J_e( E, B, tile_dims, jstride, J, J_jstride, dt, dx, ir0 );
 
     // Keep tangential E zero on PEC walls
-    pec_walls( E, tile_idx, E_grid.grid_ntiles, tile_dims, jstride, grid_bc );
+    pec_walls( E, tile_idx, E_grid.grid_ntiles, tile_dims, jstride, bc );
 
     // Half B advance
     yee0_b( E, B, tile_dims, jstride, dt/2, dx, ir0 );
@@ -1032,7 +1032,7 @@ void yeemJ(
     grid::tiled_cyl3_view<complex_t> B_grid,
     grid::tiled_view<const cyl3<complex_t>> J_grid,
     float2 const dx, float const dt,
-    emf::bc_type grid_bc ) {
+    emf::bc_type bc ) {
 
     const int tile_id   = tile_idx.y * E_grid.grid_ntiles.x + tile_idx.x;
     const uint2 tile_dims = E_grid.tile_dims;
@@ -1057,13 +1057,13 @@ void yeemJ(
     yeem_b( m, E, B, tile_dims, jstride, dt/2, dx, ir0 );
 
     // Set tangential B images beyond PMC walls
-    pmc_walls( B, tile_idx, E_grid.grid_ntiles, tile_dims, jstride, grid_bc );
+    pmc_walls( B, tile_idx, E_grid.grid_ntiles, tile_dims, jstride, bc );
 
     // Full E advance including current
     yeemJ_e( m, E, B, tile_dims, jstride, J, J_jstride, dt, dx, ir0 );
 
     // Keep tangential E zero on PEC walls
-    pec_walls( E, tile_idx, E_grid.grid_ntiles, tile_dims, jstride, grid_bc );
+    pec_walls( E, tile_idx, E_grid.grid_ntiles, tile_dims, jstride, bc );
 
     // Half B advance
     yeem_b( m, E, B, tile_dims, jstride, dt/2, dx, ir0 );
@@ -1094,7 +1094,7 @@ void emf::advance( current & current ) {
     for_each_tile(ntiles, [&]( uint2 const tile_idx ) {
         kernel::yee0J( tile_idx, 
             E0.view(), B0.view(), J0.cview(),
-            dx, static_cast<float>(dt), grid_bc );
+            dx, static_cast<float>(dt), bc );
     });
 
     // Solve for high-order modes
@@ -1106,7 +1106,7 @@ void emf::advance( current & current ) {
         for_each_tile(ntiles, [&]( uint2 const tile_idx ) {
             kernel::yeemJ( tile_idx, 
                 m, Em.view(), Bm.view(), Jm.cview(),
-            dx, static_cast<float>(dt), grid_bc
+            dx, static_cast<float>(dt), bc
             );
         });
     }

@@ -67,7 +67,7 @@ class emf {
     private:
 
     /// @brief Boundary condition
-    emf::bc_type grid_bc;
+    emf::bc_type bc;
 
     /// @brief cell size
     const float2 dx;
@@ -261,7 +261,7 @@ class emf {
      * 
      * @return emf::bc_type 
      */
-    emf::bc_type get_bc( ) const noexcept { return grid_bc; }
+    emf::bc_type get_bc( ) const noexcept { return bc; }
 
     /**
      * @brief Get the cell size
@@ -288,7 +288,7 @@ class emf {
         validate_bc( new_bc );
 
         // Store new values
-        grid_bc = new_bc;
+        bc = new_bc;
     }
 
     /**
@@ -303,14 +303,14 @@ class emf {
             util::fatal( "set_moving_window() called with iter != 0" );
         }
 
-        if ( grid_bc.x.lower == emf::bc::periodic ) {
+        if ( bc.x.lower == emf::bc::periodic ) {
             util::fatal( "Unable to set_moving_window() with periodic x boundaries" );
         }
 
         mov_window.init( dx.x );
 
         // Correct boundary conditions
-        auto new_bc = grid_bc;
+        auto new_bc = bc;
         new_bc.x.lower = new_bc.x.upper = emf::bc::none;
         set_bc( new_bc );
     }

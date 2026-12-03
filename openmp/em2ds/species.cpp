@@ -1174,7 +1174,7 @@ void push_kernel (
  * @param periodic          Periodic boundaries (x,y)
  */
 void species::initialize( float2 const box_, uint2 const ntiles, uint2 const tile_dims,
-    float const dt_, int const id_, int2 const periodic ) {
+    float const dt_, int const id_, int2 const periodic_ ) {
     
     // Store simulation box size
     box = box_;
@@ -1199,10 +1199,10 @@ void species::initialize( float2 const box_, uint2 const ntiles, uint2 const til
     unsigned int max_part = 1.2 * grid_dims.x * grid_dims.y * ppc.x * ppc.y;
 
     // Store simulation grid periodicity
-    grid_periodic = periodic;
+    periodic = periodic_;
 
     // Validate boundary conditions against the grid periodicity
-    validate_bc( grid_bc, periodic );
+    validate_bc( bc, periodic_ );
 
     // Create particle data structures 
     particles = new part::particles( ntiles, tile_dims, max_part, bc_periodic() );
@@ -1376,20 +1376,20 @@ void species_bcy(
 void species::process_bc() {
     
     // x boundaries
-    if ( grid_bc.x.lower > species::bc::periodic || grid_bc.x.upper > species::bc::periodic ) {
+    if ( bc.x.lower > species::bc::periodic || bc.x.upper > species::bc::periodic ) {
         #pragma omp parallel for collapse(2) schedule(dynamic)
         for( unsigned ty = 0; ty < particles -> get_grid_ntiles().y; ty ++ ) {
             for( unsigned bnd_x : { 0, 1 } ) 
-                species_bcx ( bnd_x, ty, particles -> view(), grid_bc );
+                species_bcx ( bnd_x, ty, particles -> view(), bc );
         }
     }
 
     // y boundaries
-    if ( grid_bc.y.lower > species::bc::periodic || grid_bc.y.upper > species::bc::periodic ) {
+    if ( bc.y.lower > species::bc::periodic || bc.y.upper > species::bc::periodic ) {
        #pragma omp parallel for collapse(2) schedule(dynamic)
         for( unsigned bnd_y : { 0, 1 } ) {
             for( unsigned tx = 0; tx < particles -> get_grid_ntiles().x; tx ++ )
-                species_bcy ( bnd_y, tx, particles -> view(), grid_bc );
+                species_bcy ( bnd_y, tx, particles -> view(), bc );
         }
     }
 }

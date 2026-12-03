@@ -754,7 +754,7 @@ public:
      * @return uint64_t     Number of particles
      */
     uint64_t total_np() const {
-        return particles -> np();
+        return particles -> total_np();
     }
 
     /**

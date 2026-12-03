@@ -434,7 +434,7 @@ void copy_sorted(
  * 
  * @return uint32_t 
  */
-uint32_t particles::np() const {
+uint32_t particles::total_np() const {
     uint32_t total = 0;
     for( unsigned i = 0; i < grid_ntiles.x * grid_ntiles.y; i++ )
         total += tile_np[i];

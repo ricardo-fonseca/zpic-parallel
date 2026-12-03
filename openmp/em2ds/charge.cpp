@@ -13,7 +13,7 @@ namespace em2ds {
  void charge_bcx( 
     int bnd_x, int tile_idx_y,
     const grid::tiled_view<float> charge,
-    const charge::bc_type grid_bc ) {
+    const charge::bc_type bc ) {
 
     const int ystride = charge.tile_ystride();
 
@@ -23,7 +23,7 @@ namespace em2ds {
             (0,tile_idx_y)      // lower x boundary tile
             [ charge.gc.x.lower ];     // point to first x cell (ix = 0)
 
-        switch( grid_bc.x.lower ) {
+        switch( bc.x.lower ) {
         case( charge::bc::reflecting ):
             for( unsigned idx = 0; idx < charge.tile_ext_dims.y; idx ++ ) {
                 // iy includes the y-stride
@@ -42,7 +42,7 @@ namespace em2ds {
             (charge.grid_ntiles.x-1,tile_idx_y)    // upper x boundary tile
             [ charge.gc.x.lower + charge.tile_dims.x ];    // point to first upper gc (ix = tile_dims.x)
 
-        switch( grid_bc.x.upper ) {
+        switch( bc.x.upper ) {
         case( charge::bc::reflecting ):
             for( unsigned idx = 0; idx < charge.tile_ext_dims.y; idx ++ ) {
                 const int iy = idx * ystride;
@@ -68,7 +68,7 @@ namespace em2ds {
 void charge_bcy( 
     int bnd_y, int tile_idx_x,
     const grid::tiled_view<float> charge,
-    const charge::bc_type grid_bc ) {
+    const charge::bc_type bc ) {
 
     const int ystride = charge.tile_ystride();
     
@@ -78,7 +78,7 @@ void charge_bcy(
             (tile_idx_x,0)              // lower y boundary tiles
             [ charge.gc.y.lower * ystride ];   // point to first y cell (iy = 0)
 
-        switch( grid_bc.y.lower ) {
+        switch( bc.y.lower ) {
         case( charge::bc::reflecting ):
             for( unsigned idx = 0; idx < charge.tile_ext_dims.x; idx ++ ) {
                 const int ix = idx;
@@ -96,7 +96,7 @@ void charge_bcy(
             (tile_idx_x,charge.grid_ntiles.y-1)   // upper y boundary tiles
             [ (charge.gc.y.lower + charge.tile_dims.y ) * ystride ];  // point to first upper gc (iy = tile_dims.y)
 
-        switch( grid_bc.y.upper ) {
+        switch( bc.y.upper ) {
         case( charge::bc::reflecting ):
             for( unsigned idx = 0; idx < charge.tile_ext_dims.x; idx ++ ) {
                 const int ix = idx;
@@ -119,21 +119,21 @@ void charge::process_bc() {
     const uint2 ntiles          = rho -> get_grid_ntiles();
 
     // x boundaries
-    if ( grid_bc.x.lower > charge::bc::periodic || grid_bc.x.upper > charge::bc::periodic ) {
+    if ( bc.x.lower > charge::bc::periodic || bc.x.upper > charge::bc::periodic ) {
         #pragma omp parallel for collapse(2)
         for( unsigned ty = 0; ty < ntiles.y; ty ++ ) {
             for( unsigned bnd_x : {0,1} ) {
-                charge_bcx( bnd_x, ty, rho -> view(), grid_bc );
+                charge_bcx( bnd_x, ty, rho -> view(), bc );
             }
         }
     }
 
     // y boundaries
-    if ( grid_bc.y.lower > charge::bc::periodic || grid_bc.y.upper > charge::bc::periodic ) {
+    if ( bc.y.lower > charge::bc::periodic || bc.y.upper > charge::bc::periodic ) {
         #pragma omp parallel for collapse(2)
         for( unsigned bnd_y : { 0,1 } ) {
             for( unsigned tx = 0; tx < ntiles.x; tx ++ ) {
-                charge_bcy( bnd_y, tx, rho -> view(), grid_bc );
+                charge_bcy( bnd_y, tx, rho -> view(), bc );
             }
         }
     }

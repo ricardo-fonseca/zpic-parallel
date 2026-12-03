@@ -244,7 +244,7 @@ class current {
      * 
      * @return current::bc_type 
      */
-    current::bc_type get_bc( ) const { return bc; }
+    current::bc_type get_bc( ) const noexcept { return bc; }
 
     /**
      * @brief Get the iteration number

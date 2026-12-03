@@ -35,7 +35,7 @@ class current {
     float dt;
 
     /// @brief Boundary condition
-    current::bc_type grid_bc;
+    current::bc_type bc;
 
     /// @brief Iteration number
     int iter;
@@ -188,7 +188,7 @@ class current {
      * 
      * @return current::bc_type
      */
-    current::bc_type get_bc( ) const noexcept { return grid_bc; }
+    current::bc_type get_bc( ) const noexcept { return bc; }
 
     /**
      * @brief Get the iteration number
@@ -226,7 +226,7 @@ class current {
         validate_bc( new_bc );
 
         // Store new values
-        grid_bc = new_bc;
+        bc = new_bc;
     }
 
     /**

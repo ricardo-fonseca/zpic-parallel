@@ -125,10 +125,10 @@ protected:
 private:
 
     /// @brief Boundary condition
-    species::bc_type grid_bc;
+    species::bc_type bc;
 
     /// @brief Simulation grid periodic boundaries (set on initialize)
-    int2 grid_periodic;
+    int2 periodic;
 
     /// @brief Moving window information
     moving_window mov_window;
@@ -140,14 +140,14 @@ private:
     uint64_t nmoved;
 
     /**
-     * @brief Periodic flags (x,y) corresponding to the current grid_bc
+     * @brief Periodic flags (x,y) corresponding to the current bc
      * 
      * @return int2 
      */
     int2 bc_periodic() const {
         return make_int2(
-            grid_bc.x.lower == species::bc::periodic,
-            grid_bc.y.lower == species::bc::periodic
+            bc.x.lower == species::bc::periodic,
+            bc.y.lower == species::bc::periodic
         );
     }
 
@@ -194,9 +194,9 @@ private:
     }
 
     /**
-     * @brief Update particle objects from grid_bc
+     * @brief Update particle objects from bc
      *
-     * @note Assumes grid_bc have been validated
+     * @note Assumes bc have been validated
      */
     void update_bc( ) {
         // Update particles and tmp objects, if initialized
@@ -267,9 +267,9 @@ public:
         udist     = std::make_unique<udist::none>();
         
         // Upon initialization, open boundaries on periodic domains will be replaced
-        grid_bc = species::bc_type (species::bc::open);
-        grid_periodic = make_int2( 0, 0 );
-        grid_bc.y.lower = species::bc::axial; 
+        bc = species::bc_type (species::bc::open);
+        periodic = make_int2( 0, 0 );
+        bc.y.lower = species::bc::axial; 
         
         push_type = species::pusher::boris;
 
@@ -402,11 +402,11 @@ public:
     void set_bc( species::bc_type new_bc ) {
 
         // Store new values
-        grid_bc = new_bc;
+        bc = new_bc;
 
         // If initialized, update other objects
         if ( particles ) {
-            validate_bc( new_bc, grid_periodic );
+            validate_bc( new_bc, periodic );
             update_bc( );
         }
     }
@@ -416,7 +416,7 @@ public:
      * 
      * @return species::bc_type 
      */
-    species::bc_type get_bc( ) const noexcept { return grid_bc; }
+    species::bc_type get_bc( ) const noexcept { return bc; }
 
     /**
      * @brief Turns on the moving window algorithm
@@ -432,14 +432,14 @@ public:
             util::fatal( "set_moving_window() must be called after initialize() and before the first iteration" );
         }
 
-        if ( grid_bc.x.lower == species::bc::periodic ) {
+        if ( bc.x.lower == species::bc::periodic ) {
             util::fatal( "Unable to set_moving_window() with periodic x boundaries" );
         }
 
         mov_window.init( dx.x );
 
         // Correct boundary conditions
-        auto new_bc = grid_bc;
+        auto new_bc = bc;
         new_bc.x.lower = new_bc.x.upper = species::bc::open;
         set_bc( new_bc );
     }
@@ -749,7 +749,7 @@ public:
      * @return uint64_t     Number of particles
      */
     uint64_t total_np() const {
-        return particles -> np();
+        return particles -> total_np();
     }
 
     /**
