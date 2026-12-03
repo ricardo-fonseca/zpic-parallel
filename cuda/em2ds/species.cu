@@ -1194,12 +1194,12 @@ void species::save() const {
         float2 scale;
         
         // x and y quantities are scaled before saving to file
-        scale = make_float2( dx.x, dx.x/2 );
+        scale = make_float2( dx.x, 0 );
         gather( part::quantity::x, d_data, scale );
         gpu::device::memcpy_tohost( h_data, d_data, np_save );
         zdf::add_quant_part_file( part_file, info.quants[0], h_data, np_save );
 
-        scale = make_float2( dx.y, dx.y/2 );
+        scale = make_float2( dx.y, 0 );
         gather( part::quantity::y, d_data, scale );
         gpu::device::memcpy_tohost( h_data, d_data, np_save );
         zdf::add_quant_part_file( part_file, info.quants[1], h_data, np_save );
