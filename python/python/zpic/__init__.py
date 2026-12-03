@@ -24,10 +24,16 @@ Example
 """
 
 import importlib
+from importlib import metadata as _metadata
 
 from ._backend import BACKENDS, CODES, available, backend, set_backend
 
-__all__ = list(CODES) + list(BACKENDS) + ["available", "backend", "set_backend"]
+try:
+    __version__ = _metadata.version("zpic")
+except _metadata.PackageNotFoundError:     # not installed (e.g. source tree)
+    __version__ = "unknown"
+
+__all__ = list(CODES) + list(BACKENDS) + ["available", "backend", "set_backend", "__version__"]
 
 def __getattr__(name):
     if name in CODES or name in BACKENDS:

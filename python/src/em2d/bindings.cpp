@@ -1,10 +1,14 @@
 /**
- * @file bindings.cu
- * @brief Python bindings (nanobind) for the ZPIC em2d code (cuda version)
+ * @file bindings.cpp
+ * @brief Python bindings (nanobind) for the ZPIC em2d code
  * 
  * @note The pure Python layer (python/zpic/em2d) adds string
  *       arguments, plotting routines and other conveniences on top of the
  *       classes defined here.
+ *
+ * @note Shared by all backends: built as a C++ source for openmp, and as a
+ *       CUDA source (through a generated .cu file that includes this one)
+ *       for cuda. Backend specific code goes in src/<backend>/nb_backend.hpp.
  */
 
 #include "em2d.hpp"
@@ -18,7 +22,7 @@
 using namespace zpic_nb;
 
 NB_MODULE(_core, m) {
-    m.doc() = "ZPIC em2d bindings (2D electromagnetic PIC code, CUDA version)";
+    m.doc() = "ZPIC em2d bindings (2D electromagnetic PIC code, " ZPIC_BACKEND " backend)";
 
     bind_info( m, []{ print_sys_info( em2d::sys_info ); }, print_build_info );
     m.def( "courant", []( pair_u ntiles, pair_u nx, pair_f box ) {

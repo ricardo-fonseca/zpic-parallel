@@ -6,8 +6,8 @@
   see `cmake/backends.cmake`) and code (`ZPIC_CODES`): for each pair it
   includes `../<backend>/<code>/<code>.cmake`, which creates the
   `zpic::<backend>::<code>` static library from the original sources, and
-  builds `src/<backend>/<code>/bindings.cpp` (`bindings.cu` for cuda) into
-  `zpic/<backend>/<code>/_core` (`zpic_add_code_module()` in
+  builds `src/<code>/bindings.cpp` into `zpic/<backend>/<code>/_core`
+  (`zpic_add_code_module()` in
   `cmake/zpic_module.cmake`). The `<code>.cmake` files must be included at
   directory scope, not from a function, since they and the files they
   include use `include_guard( GLOBAL )` and plain variables.
@@ -34,13 +34,16 @@
   `src/<backend>/nb_backend.hpp`, which provides the backend vector types
   and memory routines and the helpers that depend on where the grid data
   lives (`gather_component()`, `gather_scalar()`, ...).
-* `src/<backend>/<code>/bindings.cpp` (`bindings.cu` for cuda, compiled by
-  nvcc since the code headers hold CUDA kernels) binds the C++ classes with
-  their C++ semantics (enums, tuples). Data written by the codes into a
-  caller supplied buffer (particle gathers, phasespaces) goes through
-  `fill_array1d()` / `fill_array2d()` from `nb_backend.hpp`, which pass a
-  host (openmp) or device (cuda) pointer, so these bindings are identical
-  for both backends.
+* `src/<code>/bindings.cpp` binds the C++ classes with their C++ semantics
+  (enums, tuples), and is shared by all backends: the codes have the same
+  class APIs, and everything that depends on where the data lives is in
+  `src/<backend>/nb_backend.hpp` (e.g. data written by the codes into a
+  caller supplied buffer, particle gathers and phasespaces, goes through
+  `fill_array1d()` / `fill_array2d()`, which pass a host (openmp) or device
+  (cuda) pointer). For cuda it is compiled by nvcc, since the code headers
+  hold CUDA kernels, through a `bindings.cu` generated in the build
+  directory that includes it. Backend specific text (e.g. the module doc
+  string) uses `ZPIC_BACKEND` from `build_info.h`.
 * `src/cuda/runtime.cu` is `zpic.cuda._runtime`: device count and properties,
   used by the 'auto' backend selection. It never raises and links the CUDA
   runtime statically, so it works without a GPU, driver or CUDA toolkit.

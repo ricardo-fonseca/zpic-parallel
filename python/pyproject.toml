@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "zpic"
-version = "0.3.0"
+version = "0.4.0"
 description = "Python bindings for the ZPIC plasma physics codes (em2d, em2ds and q3d), OpenMP (CPU) and CUDA (GPU) backends"
 readme = "README.md"
 requires-python = ">=3.9"

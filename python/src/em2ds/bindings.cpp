@@ -1,17 +1,18 @@
 /**
- * @file bindings.cu
- * @brief Python bindings (nanobind) for the ZPIC em2ds code (spectral solver,
- *        CUDA version)
+ * @file bindings.cpp
+ * @brief Python bindings (nanobind) for the ZPIC em2ds code (spectral solver)
  * 
  * @note The pure Python layer (python/zpic/em2ds) adds string arguments,
  *       plotting routines and other conveniences on top of the classes
  *       defined here.
+ *
+ * @note Shared by all backends: built as a C++ source for openmp, and as a
+ *       CUDA source (through a generated .cu file that includes this one)
+ *       for cuda. Backend specific code goes in src/<backend>/nb_backend.hpp.
  */
 
 #include "em2ds.hpp"
 #include "laser.hpp"
-#include "filter.cuh"
-#include "grid/fft.cuh"
 
 #include "nb_backend.hpp"
 #include "info.hpp"
@@ -39,7 +40,7 @@ carray2d gather_kspace( const grid::flat<complex_t> * fld ) {
 } // anonymous namespace
 
 NB_MODULE(_core, m) {
-    m.doc() = "ZPIC em2ds bindings (2D electromagnetic PIC code, spectral solver, CUDA version)";
+    m.doc() = "ZPIC em2ds bindings (2D electromagnetic PIC code, spectral solver, " ZPIC_BACKEND " backend)";
 
     bind_info( m, []{ print_sys_info( em2ds::sys_info ); }, print_build_info );
 

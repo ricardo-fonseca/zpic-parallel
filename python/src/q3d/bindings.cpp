@@ -1,7 +1,7 @@
 /**
- * @file bindings.cu
+ * @file bindings.cpp
  * @brief Python bindings (nanobind) for the ZPIC q3d code (quasi-3D,
- *        cylindrical modes, CUDA version)
+ *        cylindrical modes)
  * 
  * @note Grid x is the z (axial) direction and grid y is the r (radial)
  *       direction. Mode m = 0 grids are real, modes m > 0 complex.
@@ -9,6 +9,10 @@
  * @note The pure Python layer (python/zpic/q3d) adds string arguments,
  *       plotting routines and other conveniences on top of the classes
  *       defined here.
+ *
+ * @note Shared by all backends: built as a C++ source for openmp, and as a
+ *       CUDA source (through a generated .cu file that includes this one)
+ *       for cuda. Backend specific code goes in src/<backend>/nb_backend.hpp.
  */
 
 #include "q3d.hpp"
@@ -41,7 +45,7 @@ nb::object gather_mode( const cyl_modes::tiled_cyl3<float> & fld, fcomp::cyl fc,
 } // anonymous namespace
 
 NB_MODULE(_core, m) {
-    m.doc() = "ZPIC q3d bindings (quasi-3D electromagnetic PIC code, CUDA version)";
+    m.doc() = "ZPIC q3d bindings (quasi-3D electromagnetic PIC code, " ZPIC_BACKEND " backend)";
 
     bind_info( m, []{ print_sys_info( q3d::sys_info ); }, print_build_info );
 
