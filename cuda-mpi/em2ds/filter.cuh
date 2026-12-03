@@ -77,7 +77,7 @@ __device__ inline int lowpass_ix0( const View & view, const int iy, const float2
  * @note Launch with one block per local ky row
  */
 __global__
-inline void lowpass( grid::flat_view<complex_t> view, float2 const cutoff )
+static void lowpass( grid::flat_view<complex_t> view, float2 const cutoff )
 {
     const int iy  = blockIdx.x;
     const int nx  = view.local_dims.x;
@@ -97,7 +97,7 @@ inline void lowpass( grid::flat_view<complex_t> view, float2 const cutoff )
  * @note Launch with one block per local ky row
  */
 __global__
-inline void lowpass( grid::flat3_view<complex_t> view, float2 const cutoff )
+static void lowpass( grid::flat3_view<complex_t> view, float2 const cutoff )
 {
     const int iy  = blockIdx.x;
     const int nx  = view.local_dims.x;

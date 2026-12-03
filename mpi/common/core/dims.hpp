@@ -32,6 +32,7 @@ namespace edge {
             case edge::pos::lower : return "lower";
             case edge::pos::upper : return "upper";
         }
+        return "-";
     }
 
 }
@@ -55,5 +56,6 @@ namespace fcomp {
             case fcomp::cart::y : return "y";
             case fcomp::cart::z : return "z";
         }
+        return "-";
     }
 }
