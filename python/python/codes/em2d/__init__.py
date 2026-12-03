@@ -265,25 +265,29 @@ def _pha_args(quant0, range0, size0, quant1, range1, size1):
         return (_phquant(quant0), tuple(range0), size0)
     return (_phquant(quant0), tuple(range0), size0, _phquant(quant1), tuple(range1), size1)
 
-def _lab_range(self, quant, range_):
-    """The C++ phasespace deposit uses x positions relative to the moving
-    window; convert a lab frame x range"""
+def _window_range(self, quant, range_):
+    """Phasespace x ranges are given in the lab frame in Python, and relative
+    to the moving window ([0, box.x]) in the C++ code: convert them"""
     if range_ is not None and _phquant(quant).name == 'x':
         m = self.motion
         return (range_[0] - m, range_[1] - m)
     return range_
 
+def _window_args(self, quant0, range0, size0, quant1, range1, size1):
+    range0 = _window_range(self, quant0, range0)
+    if quant1 is not None:
+        range1 = _window_range(self, quant1, range1)
+    return _pha_args(quant0, range0, size0, quant1, range1, size1)
+
 def _sp_getpha_s(self, quant0, range0, size0, quant1 = None, range1 = None, size1 = None):
     """Deposit a 1D or 2D phasespace density into a new array. x ranges are
     in the lab frame (include the moving window motion)"""
-    range0 = _lab_range(self, quant0, range0)
-    if quant1 is not None:
-        range1 = _lab_range(self, quant1, range1)
-    return _sp_getpha(self, *_pha_args(quant0, range0, size0, quant1, range1, size1))
+    return _sp_getpha(self, *_window_args(self, quant0, range0, size0, quant1, range1, size1))
 
 def _sp_savepha_s(self, quant0, range0, size0, quant1 = None, range1 = None, size1 = None):
-    """Save a 1D or 2D phasespace density to disk (PHASESPACE/)"""
-    return _sp_savepha(self, *_pha_args(quant0, range0, size0, quant1, range1, size1))
+    """Save a 1D or 2D phasespace density to disk (PHASESPACE/). x ranges are
+    in the lab frame (include the moving window motion), as the file axes"""
+    return _sp_savepha(self, *_window_args(self, quant0, range0, size0, quant1, range1, size1))
 
 def _sp_plot(self, qx = 'x', qy = 'y', **kwargs):
     """Scatter plot of all particles (qx, qy: 'x', 'y', 'ux', 'uy' or 'uz').

@@ -519,6 +519,11 @@ void test_lwfa()
         sim.current.save( fcomp::z );
 
         electrons.save_charge();
+
+        electrons.save_phasespace(
+            em2d::phasespace::quantity::x, float2{0, 30.72}, 512,
+            em2d::phasespace::quantity::ux, float2{-1, 3}, 512
+        );
     };
 
 

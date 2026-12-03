@@ -11,14 +11,7 @@ import importlib
 import numpy as np
 import pytest
 
-import zpic
-
 zdf = pytest.importorskip("zdf")
-
-def _cases():
-    for backend, codes in zpic.available().items():
-        for code in codes:
-            yield pytest.param(backend, code, id = f"{backend}-{code}")
 
 def _setup(mod, code):
     """Small simulation; em2d and q3d use a moving window, so that positions
@@ -45,10 +38,9 @@ def _setup(mod, code):
         return sim, sp, ("z", "r"), box[0]
     raise ValueError(code)
 
-@pytest.mark.parametrize("backend, code", list(_cases()))
-def test_particle_file_matches_gather(backend, code, tmp_path, monkeypatch):
-    if backend == "cuda" and zpic.cuda.device_count() == 0:
-        pytest.skip("no GPU visible")
+def test_particle_file_matches_gather(backend_code, tmp_path, monkeypatch):
+    # backend_code: every built (backend, code) pair, see conftest.py
+    backend, code = backend_code
     mod = importlib.import_module(f"zpic.{backend}.{code}")
 
     monkeypatch.chdir(tmp_path)

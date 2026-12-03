@@ -1,12 +1,11 @@
-"""Basic tests for zpic.q3d"""
+"""Basic tests for q3d, run for every built backend (see conftest.py)"""
 
 import gc
 import numpy as np
 import pytest
 
-q3d = pytest.importorskip("zpic.q3d")
 
-def test_run_and_gather():
+def test_run_and_gather(q3d):
     nmodes, ntiles, nx, box = 2, (4, 2), (16, 16), (6.4, 3.2)
     dt = 0.5 * q3d.courant(nmodes, ntiles, nx, box)
     e = q3d.Species("e", -1, (2, 2, 4), udist = q3d.udist.Thermal((0.05, 0.05, 0.05)))
@@ -24,7 +23,7 @@ def test_run_and_gather():
     with pytest.raises(IndexError):
         sim.emf.gather('E', 'z', 2)
 
-def test_laser_moving_window():
+def test_laser_moving_window(q3d):
     nmodes, ntiles, nx, box = 2, (8, 2), (16, 16), (12.8, 3.2)
     dt = 0.9 * q3d.courant(nmodes, ntiles, nx, box)
     el = q3d.Species("e", -1, (2, 2, 4), density = q3d.density.Step('z', 1.0, 10.0))
@@ -39,6 +38,6 @@ def test_laser_moving_window():
     z = el.gather('z')
     assert z.min() >= sim.emf.motion
 
-def test_invalid():
+def test_invalid(q3d):
     with pytest.raises(RuntimeError):
         q3d.Simulation(2, (4,2), (16,16), (6.4,3.2), 0.01, species = [q3d.Species("e", -1, (2, 1, 4))])

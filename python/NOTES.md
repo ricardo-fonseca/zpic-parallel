@@ -72,6 +72,12 @@
 * Output written by C++ to `std::cout` does not reach Jupyter notebooks, so
   `sys_info()`, `build_info()` and `energy_info()` capture it and return a
   string that the Python layer prints.
+* Moving window coordinates: positions from `gather()`, particle files and
+  all grid file axes (fields, current, charge, phasespaces) are in the lab
+  frame (include the window motion). Phasespace ranges are relative to the
+  moving window (`[0, box.x]`) in the C++ codes, so that a diagnostic set
+  up once covers the window at any time; the Python layer takes lab frame
+  ranges and converts them once (`_window_range()` in em2d and q3d).
 * `advance()` releases the GIL.
 * The extensions keep the location of external libraries (e.g. FFTW) in their
   RPATH (`CMAKE_INSTALL_RPATH_USE_LINK_PATH`).

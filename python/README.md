@@ -190,5 +190,21 @@ session, except for errors raised inside OpenMP parallel regions.
 ## Tests
 
 ```shell
-make test
+make test                                # python3 -m pytest -q tests
+python3 -m pytest tests --backend openmp # one backend only (also --backend cuda)
 ```
+
+Requires `pytest`; the particle file tests also need the `zdf` package
+(`make deps`), and are skipped without it.
+
+The code tests (`test_em2d.py`, `test_em2ds.py`, `test_q3d.py`,
+`test_particle_files.py`) run once per built backend; the cuda runs are skipped
+when no GPU is visible. `test_cross_backend.py` runs the same short simulations
+(thermal plasma, laser pulse, laser driven plasma with a moving window) on
+both backends and compares them: the
+initial particles must be identical (same injection order and Philox random
+streams), and fields, charge, energies and particle distributions after the
+run must agree to round-off, within tolerances calibrated as described in the
+file. Without a GPU it only checks that two openmp runs agree within the same
+tolerances (with more than one thread, openmp runs are only reproducible to
+round-off).

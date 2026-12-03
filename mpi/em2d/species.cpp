@@ -2193,8 +2193,8 @@ void species::save_charge() const {
     zdf::grid_axis axis[2];
     axis[0] = (zdf::grid_axis) {
         .name = (char *) "x",
-        .min = 0.,
-        .max = box.x,
+        .min = mov_window.motion(),
+        .max = box.x + mov_window.motion(),
         .label = (char *) "x",
         .units = (char *) "c/\\omega_n"
     };
@@ -2393,7 +2393,8 @@ void species::dep_phasespace( float * const d_data, const phasespace::quantity q
     phasespace::dispatch(quant, [&] ( auto quant_c ) {
         constexpr auto quant = decltype(quant_c)::value;
         
-        // Normalize range to cell sizes, if required
+        // Normalize range to cell sizes, if required. x ranges are relative
+        // to the moving window, i.e. in [0, box.x]
         if constexpr ( quant == phasespace::quantity::x ) { range.x /= dx.x; range.y /= dx.x; }
         if constexpr ( quant == phasespace::quantity::y ) { range.x /= dx.y; range.y /= dx.y; }
         
@@ -2445,7 +2446,8 @@ void species::dep_phasespace(
         // Don't generate code for quant1 <= quant0
         if constexpr ( quant1 > quant0 ) {
 
-            // Normalize range to cell sizes, if required
+            // Normalize range to cell sizes, if required. x ranges are relative
+            // to the moving window, i.e. in [0, box.x]
             if constexpr ( quant0 == phasespace::quantity::x ) { range0.x /= dx.x; range0.y /= dx.x; }
             if constexpr ( quant0 == phasespace::quantity::y ) { range0.x /= dx.y; range0.y /= dx.y; }
             if constexpr ( quant1 == phasespace::quantity::x ) { range1.x /= dx.x; range1.y /= dx.x; }
@@ -2480,11 +2482,15 @@ void species::save_phasespace( phasespace::quantity quant, float2 const range,
     std::string qname, qlabel, qunits;
     phasespace::qinfo( quant, qname, qlabel, qunits );
     
+    // x ranges are relative to the moving window ([0, box.x]); the file
+    // axis is written in the lab frame (includes the window motion)
+    const double off = ( quant == phasespace::quantity::x ) ? mov_window.motion() : 0;
+
     // Prepare file info
     zdf::grid_axis axis = {
         .name = (char *) qname.c_str(),
-        .min = range.x,
-        .max = range.y,
+        .min = range.x + off,
+        .max = range.y + off,
         .label = (char *) qlabel.c_str(),
         .units = (char *) qunits.c_str()
     };
@@ -2552,19 +2558,24 @@ void species::save_phasespace(
     phasespace::qinfo( quant0, qname0, qlabel0, qunits0 );
     phasespace::qinfo( quant1, qname1, qlabel1, qunits1 );
     
+    // x ranges are relative to the moving window ([0, box.x]); the file
+    // axis is written in the lab frame (includes the window motion)
+    const double off0 = ( quant0 == phasespace::quantity::x ) ? mov_window.motion() : 0;
+    const double off1 = ( quant1 == phasespace::quantity::x ) ? mov_window.motion() : 0;
+
     // Prepare file info
     zdf::grid_axis axis[2] = {
         zdf::grid_axis {
             .name = (char *) qname0.c_str(),
-            .min = range0.x,
-            .max = range0.y,
+            .min = range0.x + off0,
+            .max = range0.y + off0,
             .label = (char *) qlabel0.c_str(),
             .units = (char *) qunits0.c_str()
         },
         zdf::grid_axis {
             .name = (char *) qname1.c_str(),
-            .min = range1.x,
-            .max = range1.y,
+            .min = range1.x + off1,
+            .max = range1.y + off1,
             .label = (char *) qlabel1.c_str(),
             .units = (char *) qunits1.c_str()
         }

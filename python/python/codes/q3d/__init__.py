@@ -326,14 +326,29 @@ def _pha_args(quant0, range0, size0, quant1, range1, size1):
         return (_phquant(quant0), tuple(range0), size0)
     return (_phquant(quant0), tuple(range0), size0, _phquant(quant1), tuple(range1), size1)
 
+def _window_range(self, quant, range_):
+    """Phasespace z ranges are given in the lab frame in Python, and relative
+    to the moving window ([0, box.x]) in the C++ code: convert them"""
+    if range_ is not None and _phquant(quant).name == 'z':
+        m = self.motion
+        return (range_[0] - m, range_[1] - m)
+    return range_
+
+def _window_args(self, quant0, range0, size0, quant1, range1, size1):
+    range0 = _window_range(self, quant0, range0)
+    if quant1 is not None:
+        range1 = _window_range(self, quant1, range1)
+    return _pha_args(quant0, range0, size0, quant1, range1, size1)
+
 def _sp_getpha_s(self, quant0, range0, size0, quant1 = None, range1 = None, size1 = None):
-    """Deposit a 1D or 2D phasespace density into a new array. Quantities:
-    'z', 'r', 'ux', 'uy' or 'uz'"""
-    return _sp_getpha(self, *_pha_args(quant0, range0, size0, quant1, range1, size1))
+    """Deposit a 1D or 2D phasespace density into a new array. z ranges are
+    in the lab frame (include the moving window motion)"""
+    return _sp_getpha(self, *_window_args(self, quant0, range0, size0, quant1, range1, size1))
 
 def _sp_savepha_s(self, quant0, range0, size0, quant1 = None, range1 = None, size1 = None):
-    """Save a 1D or 2D phasespace density to disk (PHASESPACE/)"""
-    return _sp_savepha(self, *_pha_args(quant0, range0, size0, quant1, range1, size1))
+    """Save a 1D or 2D phasespace density to disk (PHASESPACE/). z ranges are
+    in the lab frame (include the moving window motion), as the file axes"""
+    return _sp_savepha(self, *_window_args(self, quant0, range0, size0, quant1, range1, size1))
 
 def _sp_charge_at_angle(self, theta = 0.0):
     """Charge density at angle θ summed over all modes, shape (nr, nz)"""
