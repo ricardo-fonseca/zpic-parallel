@@ -38,6 +38,7 @@ def test_build_info():
 _SIMULATION = {
     "em2d":  "mod.Simulation((2, 2), (16, 16), (3.2, 3.2), 0.07)",
     "em2ds": "mod.Simulation((2, 2), (16, 16), (3.2, 3.2), 0.07)",
+    "q3d":   "mod.Simulation(2, (2, 2), (16, 16), (3.2, 3.2), 0.05)",
 }
 
 @pytest.mark.skipif(zpic.available()["cuda"] and zpic.cuda.device_count() > 0,

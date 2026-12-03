@@ -295,14 +295,11 @@ NB_MODULE(_core, m) {
 
         .def( "gather", []( const q3d::species & s, cyl_part::quantity q ) {
                 check_initialized( s );
-                const std::size_t n = s.total_np();
-                auto buf = new_buffer( n );
                 // Positions in simulation units, z in the lab frame
                 float2 scale = make_float2( 1, 0 );
                 if ( q == cyl_part::quantity::z ) scale = make_float2( s.get_dx().x, s.get_motion() );
                 if ( q == cyl_part::quantity::r ) scale.x = s.get_dx().y;
-                s.gather( q, buf.get(), scale );
-                return make_array1d( std::move( buf ), n );
+                return fill_array1d( s.total_np(), [&]( float * d ) { s.gather( q, d, scale ); } );
             }, "quant"_a,
             "Gather a particle quantity into a new 1D array (positions in\n"
             "simulation units, z in the lab frame)." )
@@ -336,9 +333,8 @@ NB_MODULE(_core, m) {
                 q3d::phasespace::quantity q, pair_f range, int size ) {
                 check_initialized( s );
                 if ( size <= 0 ) throw nb::value_error( "size must be > 0" );
-                auto buf = new_buffer( size );
-                s.dep_phasespace( buf.get(), q, to_float2( range ), size );
-                return make_array1d( std::move( buf ), size );
+                return fill_array1d( size, [&]( float * d ) {
+                    s.dep_phasespace( d, q, to_float2( range ), size ); } );
             }, "quant"_a, "range"_a, "size"_a, "Deposit a 1D phasespace density into a new array." )
         .def( "get_phasespace", []( const q3d::species & s,
                 q3d::phasespace::quantity q0, pair_f range0, int size0,
@@ -346,9 +342,9 @@ NB_MODULE(_core, m) {
                 check_initialized( s );
                 if ( size0 <= 0 || size1 <= 0 ) throw nb::value_error( "size0 and size1 must be > 0" );
                 if ( q0 >= q1 ) throw nb::value_error( "quant1 must be indexed higher than quant0" );
-                auto buf = new_buffer( static_cast<std::size_t>( size0 ) * size1 );
-                s.dep_phasespace( buf.get(), q0, to_float2( range0 ), size0, q1, to_float2( range1 ), size1 );
-                return make_array2d( std::move( buf ), size1, size0 );
+                // data[i1, i0]
+                return fill_array2d( size1, size0, [&]( float * d ) {
+                    s.dep_phasespace( d, q0, to_float2( range0 ), size0, q1, to_float2( range1 ), size1 ); } );
             }, "quant0"_a, "range0"_a, "size0"_a, "quant1"_a, "range1"_a, "size1"_a,
             "Deposit a 2D phasespace density into a new array, shape (size1, size0)." )
     ;

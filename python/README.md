@@ -15,7 +15,7 @@ Each code can be built for two backends:
 | backend | version | |
 |---|---|---|
 | `openmp` | `openmp/`, CPU (OpenMP + SIMD) | always built |
-| `cuda`   | `cuda/`, single GPU | built when a CUDA compiler is found (em2d and em2ds, for now) |
+| `cuda`   | `cuda/`, single GPU | built when a CUDA compiler is found |
 
 The codes are compiled directly from `<backend>/<code>`, `<backend>/common`
 and `zdf` (no copies or links are needed), using the CMake descriptions in
