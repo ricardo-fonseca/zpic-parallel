@@ -47,6 +47,15 @@ set( ZPIC_CUDA_COMMON_INCLUDE_DIRS "${ZPIC_CUDA_COMMON_DIR}" )
 set( ZPIC_CUDA_ARCH "80" CACHE STRING
     "GPU architectures (CMAKE_CUDA_ARCHITECTURES syntax, e.g. 80, \"80;90\", native)" )
 
+# CMake passes the C++20 flag (CUDA_STANDARD 20) to nvcc from version 3.25.2;
+# older versions fail at generation time with 'requires the language dialect
+# "CUDA20"'
+set( ZPIC_CUDA_CMAKE_MINIMUM "3.25.2" )
+if ( CMAKE_VERSION VERSION_LESS ZPIC_CUDA_CMAKE_MINIMUM )
+    message( FATAL_ERROR "The cuda codes require CMake ${ZPIC_CUDA_CMAKE_MINIMUM} or later "
+        "(CUDA C++20), found ${CMAKE_VERSION} (${CMAKE_COMMAND})" )
+endif()
+
 # Languages: CUDA for the codes, C for the ZDF library
 get_property( _zpic_languages GLOBAL PROPERTY ENABLED_LANGUAGES )
 if ( NOT "CUDA" IN_LIST _zpic_languages )
@@ -56,6 +65,12 @@ if ( NOT "C" IN_LIST _zpic_languages )
     enable_language( C )
 endif()
 unset( _zpic_languages )
+
+# The code is C++20, which nvcc supports from CUDA 12.0
+if ( CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.0 )
+    message( FATAL_ERROR "The cuda codes require CUDA 12.0 or later (C++20), found nvcc "
+        "${CMAKE_CUDA_COMPILER_VERSION} (${CMAKE_CUDA_COMPILER})" )
+endif()
 
 function( zpic_cuda_target_defaults target )
 

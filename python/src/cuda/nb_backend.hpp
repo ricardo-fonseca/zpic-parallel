@@ -53,6 +53,20 @@ public:
 };
 
 /**
+ * @brief Wrap a pinned host buffer allocated with gpu::host::malloc() (e.g.
+ *        by grid::fft::kspace_to_host()) as a 2D complex array
+ *
+ * @note The array takes ownership of the buffer
+ */
+inline carray2d wrap_carray2d( util::complex<float> * p, std::size_t ny, std::size_t nx ) {
+    const std::size_t shape[2] = { ny, nx };
+    nb::capsule owner( p, []( void * q ) noexcept {
+        try { gpu::host::free( static_cast< util::complex<float> * >( q ) ); } catch ( ... ) {}
+    } );
+    return carray2d( reinterpret_cast< std::complex<float> * >( p ), 2, shape, owner );
+}
+
+/**
  * @brief New 1D array of n values, written by `fill( T * d_data )`
  *
  * @note `d_data` is device memory (same interface as the openmp version,

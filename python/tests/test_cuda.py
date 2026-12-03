@@ -34,17 +34,23 @@ def test_build_info():
     assert "Backend         : cuda" in s
     assert "GPU arch        : " in s
 
+# Minimal simulation of each code, used to trigger CUDA calls
+_SIMULATION = {
+    "em2d":  "mod.Simulation((2, 2), (16, 16), (3.2, 3.2), 0.07)",
+    "em2ds": "mod.Simulation((2, 2), (16, 16), (3.2, 3.2), 0.07)",
+}
+
 @pytest.mark.skipif(zpic.available()["cuda"] and zpic.cuda.device_count() > 0,
                     reason = "a GPU is visible")
-def test_no_gpu_errors_are_exceptions():
+@pytest.mark.parametrize("code", [ c for c in cuda_codes if c in _SIMULATION ])
+def test_no_gpu_errors_are_exceptions(code):
     # Without a usable GPU every CUDA call fails: these must raise, not exit.
     # Run in a subprocess so that a regression (std::exit) does not take the
     # test session down with it.
-    code = """
-from zpic.cuda import em2d
-from zpic.cuda.em2d import _core
-for f in (_core.sys_info,
-          lambda: em2d.Simulation((2, 2), (16, 16), (3.2, 3.2), 0.07)):
+    script = f"""
+import importlib
+mod = importlib.import_module("zpic.cuda.{code}")
+for f in (mod._core.sys_info, lambda: {_SIMULATION[code]}):
     try:
         f()
         print("NO EXCEPTION")
@@ -52,7 +58,7 @@ for f in (_core.sys_info,
         print("RuntimeError:", str(e)[:60])
 print("alive")
 """
-    r = subprocess.run([sys.executable, "-c", code], capture_output = True, text = True)
+    r = subprocess.run([sys.executable, "-c", script], capture_output = True, text = True)
     assert r.returncode == 0, r.stderr
     lines = r.stdout.splitlines()
     assert lines[-1] == "alive"

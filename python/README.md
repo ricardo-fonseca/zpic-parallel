@@ -15,7 +15,7 @@ Each code can be built for two backends:
 | backend | version | |
 |---|---|---|
 | `openmp` | `openmp/`, CPU (OpenMP + SIMD) | always built |
-| `cuda`   | `cuda/`, single GPU | built when a CUDA compiler is found (em2d only, for now) |
+| `cuda`   | `cuda/`, single GPU | built when a CUDA compiler is found (em2d and em2ds, for now) |
 
 The codes are compiled directly from `<backend>/<code>`, `<backend>/common`
 and `zdf` (no copies or links are needed), using the CMake descriptions in
@@ -32,6 +32,10 @@ make deps                                   # plotting support (zdf + visxd pack
 `make dev` runs `pip install --no-build-isolation -Ceditable.rebuild=true -ve .`;
 use `pip install .` for a regular install, or `make build` to create a wheel.
 `zpic.available()` lists the codes included in the build, for each backend.
+
+The `cuda` backend requires CMake 3.25.2 or later and CUDA 12.0 or later
+(C++20 support in nvcc); without them, build the `openmp` backend only
+(`-Ccmake.define.ZPIC_BACKENDS=openmp`).
 
 The wrapper must be compiled with GCC or Clang. CMake uses the `CC` and `CXX`
 environment variables when they are set, and the NVIDIA HPC SDK `nvhpc`
