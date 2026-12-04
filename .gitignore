@@ -48,14 +48,15 @@ EMF/
 PARTICLES/
 CHARGE/
 CURRENT/
-mpi/em2d/zpic
-mpi/q3d/zpic
-cuda/em2d/zpic
-cuda/em2ds/zpic
-cuda/q3d/zpic
-openmp/em2d/zpic
-openmp/em2ds/zpic
-openmp/q3d/zpic
+
+# Code binaries (all Makefiles build "zpic"), for all current and future codes
+# of each version. Anchored to the version directories, so that the Python
+# package (python/python/zpic/) is not affected.
+/openmp/*/zpic
+/cuda/*/zpic
+/mpi/*/zpic
+/cuda-mpi/*/zpic
+/legacy/*/zpic
 
 python/build
 
@@ -64,4 +65,3 @@ python/build
 zdf/python/build/
 visxd/build/
 *.egg-info/
-cuda-mpi/q3d/zpic
