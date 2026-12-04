@@ -7,9 +7,40 @@
 #include "../core/dims.hpp"
 
 namespace mpi {
+
+namespace detail {
+
+/**
+ * @brief Splits `global` items (e.g. tiles) along one direction over
+ *        `nparts` partitions
+ *
+ * @note If `nparts` does not divide `global` evenly, the first
+ *       `global % nparts` partitions get one additional item. All parallel
+ *       partitions (cart2d, cart3d) use this function, so that grids are
+ *       split the same way in all of them.
+ *
+ * @param global    Global number of items
+ * @param nparts    Number of partitions along this direction
+ * @param coord     Partition coordinate along this direction, in [0, nparts)
+ * @param size      (out) Local number of items
+ * @param start     (out) Position of the first local item in the global range
+ */
+inline void split( unsigned int const global, unsigned int const nparts, int const coord,
+    unsigned int & size, unsigned int & start ) {
+
+    unsigned int const c = coord;
+    unsigned int const q = global / nparts;
+    unsigned int const r = global % nparts;
+
+    size  = q + ( ( c < r ) ? 1 : 0 );
+    start = c * q + ( ( c < r ) ? c : r );
+}
+
+} // namespace detail
+
 /**
  * @brief Parallel partition
- * 
+ *
  */
 class cart2d {
     private:
@@ -291,11 +322,15 @@ class cart2d {
 
     /**
      * @brief Returns a unique integer based on the local coords
-     * 
-     * @return int 
+     *
+     * @note Uses the same ordering as MPI_Cart_create() (row-major, i.e.
+     *       x varies slowest), so the result matches the rank of the local
+     *       node in the partition communicator (see get_rank_coords()).
+     *
+     * @return int
      */
     int coords_id( ) const {
-        return coords.y * dims.x + coords.x;
+        return coords.x * dims.y + coords.y;
     }
 
     private:
@@ -453,11 +488,8 @@ class cart2d {
      * @return uint2        Local grid size (x,y)
      */
     inline uint2 grid_size( const uint2 global_size ) const {
-        uint2 local_size{ global_size.x / dims.x, global_size.y / dims.y };
-
-        if ( coords.x < (int) (global_size.x % dims.x) ) local_size.x += 1;
-        if ( coords.y < (int) (global_size.y % dims.y) ) local_size.y += 1;
-
+        uint2 local_size, local_start;
+        grid_local( global_size, local_size, local_start );
         return local_size;
     }
 
@@ -472,22 +504,9 @@ class cart2d {
      * @return uint2        Local offset on global grid (x,y)
      */
     inline uint2 grid_off( const uint2 global_size ) const {
-        uint2 grid_size = { global_size.x / dims.x, global_size.y / dims.y };
-        uint2 grid_off  = { coords.x * grid_size.x, coords.y * grid_size.y };
-
-        if ( coords.x < (int) (global_size.x % dims.x) ) {
-            grid_off.x += coords.x;
-        } else {
-            grid_off.x += global_size.x % dims.x;
-        }
-
-        if ( coords.y < (int) (global_size.y % dims.y) ) {
-            grid_off.y += coords.y;
-        } else {
-            grid_off.y += global_size.y % dims.y;
-        }
-
-        return grid_off;
+        uint2 local_size, local_start;
+        grid_local( global_size, local_size, local_start );
+        return local_start;
     }
 
     /**
@@ -502,24 +521,8 @@ class cart2d {
      * @param local_start   Local start position on global grid (x,y)
      */
     void grid_local( const uint2 global_size, uint2 & local_size, uint2 & local_start ) const {
-        // Size and offset for matched size / parallel dims
-        local_size = { global_size.x / dims.x, global_size.y / dims.y };
-        local_start  = { coords.x * local_size.x, coords.y * local_size.y };
-
-        // Correct for unmatched global_size / parallel dims
-        if ( coords.x < (int) (global_size.x % dims.x) ) {
-            local_size.x += 1;
-            local_start.x += coords.x;
-        } else {
-            local_start.x += global_size.x % dims.x;
-        }
-
-        if ( coords.y < (int) (global_size.y % dims.y) ) {
-            local_size.y += 1;
-            local_start.y += coords.y;
-        } else {
-            local_start.y += global_size.y % dims.y;
-        }
+        detail::split( global_size.x, dims.x, coords.x, local_size.x, local_start.x );
+        detail::split( global_size.y, dims.y, coords.y, local_size.y, local_start.y );
     }
 };
 
