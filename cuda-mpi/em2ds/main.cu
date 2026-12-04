@@ -706,8 +706,8 @@ void test_inj( ) {
     parallel.barrier();
     if ( mpi::root() ) std::cout << "Created species\n";
 
-    // electrons.set_density(em2ds::density::step(coord::x, 1.0, 5.0));
-    // electrons.set_density(em2ds::density::slab(coord::y, 1.0, 5.0, 8.0));
+    // electrons.set_density(em2ds::density::step(coord::cart2d::x, 1.0, 5.0));
+    // electrons.set_density(em2ds::density::slab(coord::cart2d::y, 1.0, 5.0, 8.0));
     electrons.set_density( em2ds::density::sphere( 1.0, float2{5.0, 7.0}, 2.0 ) );
 
     electrons.set_udist( em2ds::udist::thermal( float3{ 0.1, 0.2, 0.3 }, float3{1,0,0} ) );

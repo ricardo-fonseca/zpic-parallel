@@ -261,10 +261,10 @@ class current {
 
         // Correct local rank values
         const auto & part = J -> get_part();
-        if ( ! part.on_edge( coord::x, edge::lower ) ) local_bc.x.lower = current::bc::none;
-        if ( ! part.on_edge( coord::x, edge::upper ) ) local_bc.x.upper = current::bc::none;
-        if ( ! part.on_edge( coord::y, edge::lower ) ) local_bc.y.lower = current::bc::none;
-        if ( ! part.on_edge( coord::y, edge::upper ) ) local_bc.y.upper = current::bc::none;
+        if ( ! part.on_edge( coord::cart2d::x, edge::lower ) ) local_bc.x.lower = current::bc::none;
+        if ( ! part.on_edge( coord::cart2d::x, edge::upper ) ) local_bc.x.upper = current::bc::none;
+        if ( ! part.on_edge( coord::cart2d::y, edge::lower ) ) local_bc.y.lower = current::bc::none;
+        if ( ! part.on_edge( coord::cart2d::y, edge::upper ) ) local_bc.y.upper = current::bc::none;
     }
 
     /**

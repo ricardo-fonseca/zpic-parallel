@@ -121,7 +121,7 @@ void cathode::initialize( float2 const box_, uint2 const global_ntiles, uint2 co
             u  = -ufl;
         }
 
-        species::set_density( density::slab( coord::x, n0, x0, x1 ) );
+        species::set_density( density::slab( coord::cart2d::x, n0, x0, x1 ) );
         species::set_udist( udist::thermal( uth, make_float3( u, 0, 0 ) ) );
     } else {
         // No initial particles, but n0 sets the charge normalization
@@ -420,7 +420,7 @@ void cathode::sort_inject( grid::tiled_vec3<float> * const J ) {
     // Counter is updated on all ranks
     inj_count = n_total;
 
-    if ( n_new > 0 && particles -> parallel.on_edge( coord::x, wall ) ) {
+    if ( n_new > 0 && particles -> parallel.on_edge( coord::cart2d::x, wall ) ) {
 
         auto const ntiles    = particles -> get_local_ntiles();
         auto const tile_dims = particles -> get_tile_dims();

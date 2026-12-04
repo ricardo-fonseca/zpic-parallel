@@ -222,15 +222,15 @@ class simulation {
     void validate_bc() const {
 
         // Access boundary values by direction / edge
-        auto at = []( auto const & b, coord::cart const dir, edge::pos const pos ) {
-            auto const & bd = ( dir == coord::x ) ? b.x : b.y;
+        auto at = []( auto const & b, coord::cart2d const dir, edge::pos const pos ) {
+            auto const & bd = ( dir == coord::cart2d::x ) ? b.x : b.y;
             return ( pos == edge::lower ) ? bd.lower : bd.upper;
         };
 
         auto const emf_bc = emf.get_bc();
         auto const current_bc = current.get_bc();
 
-        for( auto dir : coord::all ) {
+        for( auto dir : coord::cart2d_all ) {
             for( auto pos : edge::all ) {
                 std::string const loc = coord::name( dir ) + " " + edge::name( pos );
 

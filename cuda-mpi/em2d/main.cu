@@ -316,8 +316,8 @@ void test_inj( ) {
     parallel.barrier();
     if ( mpi::root() ) std::cout << "Created species\n";
 
-    // electrons.set_density(em2d::density::step(coord::x, 1.0, 5.0));
-    // electrons.set_density(em2d::density::slab(coord::y, 1.0, 5.0, 8.0));
+    // electrons.set_density(em2d::density::step(coord::cart2d::x, 1.0, 5.0));
+    // electrons.set_density(em2d::density::slab(coord::cart2d::y, 1.0, 5.0, 8.0));
     electrons.set_density( em2d::density::sphere( 1.0, float2{5.0, 7.0}, 2.0 ) );
 
     electrons.set_udist( em2d::udist::thermal( float3{ 0.1, 0.2, 0.3 }, float3{1,0,0} ) );
@@ -652,7 +652,7 @@ void test_mov_window_inj( ) {
     em2d::species electrons( "electrons", -1.0f, ppc );
 
     if ( mpi::root() ) std::cout << "Setting species density...\n";
-    // electrons.set_density(Density::Step(coord::x, 1.0, box.x - 0.25));
+    // electrons.set_density(Density::Step(coord::cart2d::x, 1.0, box.x - 0.25));
     electrons.set_density( em2d::density::sphere( 1.0, float2{ box.x, 12.8}, 6.4 ) );
 
     if ( mpi::root() ) std::cout << "Adding electron species to simulation...\n";
@@ -731,7 +731,7 @@ void test_lwfa()
     // Add background plasma
     uint2 ppc{ 4, 4 };
     em2d::species electrons( "electrons", -1.0f, ppc );
-    electrons.set_density(em2d::density::step(coord::x, 1.0, box.x - 0.25));
+    electrons.set_density(em2d::density::step(coord::cart2d::x, 1.0, box.x - 0.25));
     sim.add_species( electrons );
     
     // Add laser pulse
@@ -754,7 +754,7 @@ void test_lwfa()
 
     // Set moving window and current filtering
     sim.set_moving_window();
-    // sim.current.set_filter(Filter::Compensated(coord::x, 4));
+    // sim.current.set_filter(Filter::Compensated(coord::cart2d::x, 4));
 
 #if 1
     // Diagnostics

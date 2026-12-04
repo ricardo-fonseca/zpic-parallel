@@ -5,7 +5,7 @@
 #include <vector>
 #include <functional>
 
-// Also provides coord::cart and util::fatal()
+// Also provides coord::cart2d and util::fatal()
 #include "grid/tiled_vec3.hpp"
 
 namespace q3d {

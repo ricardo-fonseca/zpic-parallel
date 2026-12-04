@@ -56,9 +56,9 @@ NB_MODULE(_core, m) {
     // Enums
     // =====================================================================
 
-    nb::enum_<coord::cart>( m, "cart", "Cartesian axis selector." )
-        .value( "x", coord::cart::x )
-        .value( "y", coord::cart::y );
+    nb::enum_<coord::cart2d>( m, "cart", "Cartesian axis selector." )
+        .value( "x", coord::cart2d::x )
+        .value( "y", coord::cart2d::y );
 
     nb::module_ fcomp_mod = m.def_submodule( "fcomp", "Field components." );
     nb::enum_<fcomp::cart>( fcomp_mod, "cart", "Field component selector." )
@@ -247,7 +247,7 @@ NB_MODULE(_core, m) {
     bind_udist< em2ds::udist::type, em2ds::udist::none, em2ds::udist::cold,
         em2ds::udist::thermal, em2ds::udist::thermal_corr >( m );
 
-    bind_density< coord::cart, em2ds::density::profile, em2ds::density::none,
+    bind_density< coord::cart2d, em2ds::density::profile, em2ds::density::none,
         em2ds::density::uniform, em2ds::density::step, em2ds::density::slab,
         em2ds::density::sphere >( m );
 

@@ -24,7 +24,7 @@
   `ZPIC_OPENMP_COMMON_*`, ...), so that both backends can be configured in
   the same CMake project.
 * Each module uses its own nanobind domain (`NB_DOMAIN zpic_<backend>_<code>`):
-  the codes and backends share C++ types (e.g. `coord::cart`,
+  the codes and backends share C++ types (e.g. `coord::cart2d`,
   `part::quantity`) that are bound separately in each module, and objects of
   one module cannot be passed to another.
 * `src/common/nb_common.hpp` holds the helpers shared by all bindings

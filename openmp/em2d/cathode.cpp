@@ -118,7 +118,7 @@ void cathode::initialize( float2 const box_, uint2 const grid_ntiles, uint2 cons
             u  = -ufl;
         }
 
-        species::set_density( density::slab( coord::x, n0, x0, x1 ) );
+        species::set_density( density::slab( coord::cart2d::x, n0, x0, x1 ) );
         species::set_udist( udist::thermal( uth, make_float3( u, 0, 0 ) ) );
     } else {
         // No initial particles, but n0 sets the charge normalization

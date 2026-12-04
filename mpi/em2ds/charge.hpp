@@ -212,10 +212,10 @@ class charge {
 
         // Correct local rank values
         const auto & part = rho -> get_part();
-        if ( ! part.on_edge( coord::x, edge::lower ) ) local_bc.x.lower = charge::bc::none;
-        if ( ! part.on_edge( coord::x, edge::upper ) ) local_bc.x.upper = charge::bc::none;
-        if ( ! part.on_edge( coord::y, edge::lower ) ) local_bc.y.lower = charge::bc::none;
-        if ( ! part.on_edge( coord::y, edge::upper ) ) local_bc.y.upper = charge::bc::none;
+        if ( ! part.on_edge( coord::cart2d::x, edge::lower ) ) local_bc.x.lower = charge::bc::none;
+        if ( ! part.on_edge( coord::cart2d::x, edge::upper ) ) local_bc.x.upper = charge::bc::none;
+        if ( ! part.on_edge( coord::cart2d::y, edge::lower ) ) local_bc.y.lower = charge::bc::none;
+        if ( ! part.on_edge( coord::cart2d::y, edge::upper ) ) local_bc.y.upper = charge::bc::none;
 
         // Issue warning for reflecting boundaries
         if ( mpi::root() ) {

@@ -540,8 +540,8 @@ void test_inj( ) {
 
     std::cout << "Created species\n";
 
-    //electrons.set_density(em2ds::density::step(coord::x, 1.0, 5.0));
-    // electrons.set_density(em2ds::density::slab(coord::y, 1.0, 5.0, 8.0));
+    //electrons.set_density(em2ds::density::step(coord::cart2d::x, 1.0, 5.0));
+    // electrons.set_density(em2ds::density::slab(coord::cart2d::y, 1.0, 5.0, 8.0));
     electrons.set_density( em2ds::density::sphere( 1.0, float2{5.0, 7.0}, 2.0 ) );
 
     std::cout << "Density set\n";

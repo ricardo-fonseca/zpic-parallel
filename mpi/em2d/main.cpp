@@ -267,8 +267,8 @@ void test_inj( ) {
     parallel.barrier();
     if ( mpi::root() ) std::cout << "Created species\n";
 
-    //electrons.set_density(em2d::density::step(coord::x, 1.0, 5.0));
-    // electrons.set_density(em2d::density::slab(coord::y, 1.0, 5.0, 8.0));
+    //electrons.set_density(em2d::density::step(coord::cart2d::x, 1.0, 5.0));
+    // electrons.set_density(em2d::density::slab(coord::cart2d::y, 1.0, 5.0, 8.0));
     electrons.set_density( em2d::density::sphere( 1.0, float2{5.0, 7.0}, 2.0 ) );
 
     parallel.barrier();
@@ -504,7 +504,7 @@ void test_mov_window_inj( ) {
     // 
     uint2 ppc{ 8, 8 };
     em2d::species electrons( "electrons", -1.0f, ppc );
-    electrons.set_density(em2d::density::step(coord::x, 1.0, box.x - 0.25));
+    electrons.set_density(em2d::density::step(coord::cart2d::x, 1.0, box.x - 0.25));
     sim.add_species( electrons );
 
     // Set moving window along x
@@ -575,7 +575,7 @@ void test_lwfa()
     // Add background plasma
     uint2 ppc{ 4, 4 };
     em2d::species electrons( "electrons", -1.0f, ppc );
-    electrons.set_density(em2d::density::step(coord::x, 1.0, box.x - 0.25));
+    electrons.set_density(em2d::density::step(coord::cart2d::x, 1.0, box.x - 0.25));
     sim.add_species( electrons );
     
     // Add laser pulse

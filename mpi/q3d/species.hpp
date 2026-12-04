@@ -205,10 +205,10 @@ private:
     void update_bc( const mpi::cart2d & parallel ) {
         // update local rank boundary conditions
         local_bc = global_bc;
-        if ( ! parallel.on_edge( coord::x, edge::lower ) ) local_bc.x.lower = species::bc::comm;
-        if ( ! parallel.on_edge( coord::x, edge::upper ) ) local_bc.x.upper = species::bc::comm;
-        if ( ! parallel.on_edge( coord::y, edge::lower ) ) local_bc.y.lower = species::bc::comm;
-        if ( ! parallel.on_edge( coord::y, edge::upper ) ) local_bc.y.upper = species::bc::comm;
+        if ( ! parallel.on_edge( coord::cart2d::x, edge::lower ) ) local_bc.x.lower = species::bc::comm;
+        if ( ! parallel.on_edge( coord::cart2d::x, edge::upper ) ) local_bc.x.upper = species::bc::comm;
+        if ( ! parallel.on_edge( coord::cart2d::y, edge::lower ) ) local_bc.y.lower = species::bc::comm;
+        if ( ! parallel.on_edge( coord::cart2d::y, edge::upper ) ) local_bc.y.upper = species::bc::comm;
 
         // Update particles, tmp and sort objects, if initialized
         int2 periodic = global_periodic();
@@ -628,7 +628,7 @@ public:
             mov_window.advance();
 
             // Upper x edge node needs to inject new particles
-            if ( particles -> parallel.on_edge( coord::x, edge::upper ) ) {
+            if ( particles -> parallel.on_edge( coord::cart2d::x, edge::upper ) ) {
                 // Find range where new particles need to be injected
                 auto local_dims = particles -> get_local_dims();
                 bounds_2d<unsigned int> range;

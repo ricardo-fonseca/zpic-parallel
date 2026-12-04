@@ -34,9 +34,9 @@ NB_MODULE(_core, m) {
     // Enums
     // =====================================================================
 
-    nb::enum_<coord::cart>( m, "cart", "Cartesian axis selector." )
-        .value( "x", coord::cart::x )
-        .value( "y", coord::cart::y );
+    nb::enum_<coord::cart2d>( m, "cart", "Cartesian axis selector." )
+        .value( "x", coord::cart2d::x )
+        .value( "y", coord::cart2d::y );
 
     nb::enum_<edge::pos>( m, "edge", "Edge selector." )
         .value( "lower", edge::pos::lower )
@@ -180,7 +180,7 @@ NB_MODULE(_core, m) {
     bind_udist< em2d::udist::type, em2d::udist::none, em2d::udist::cold,
         em2d::udist::thermal, em2d::udist::thermal_corr >( m );
 
-    bind_density< coord::cart, em2d::density::profile, em2d::density::none,
+    bind_density< coord::cart2d, em2d::density::profile, em2d::density::none,
         em2d::density::uniform, em2d::density::step, em2d::density::slab,
         em2d::density::sphere >( m );
 

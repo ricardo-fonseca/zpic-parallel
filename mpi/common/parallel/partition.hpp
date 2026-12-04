@@ -319,20 +319,20 @@ class cart2d {
      * @brief Checks whether given coordinates lie on the requested edge of
      *        the partition
      * 
-     * @param coord         Coordinate to check (coord::x, coord::y)
+     * @param coord         Coordinate to check (coord::cart2d::x, coord::cart2d::y)
      * @param edge          Edge to check (edge::lower, edge::upper)
      * @param node_coords   Coordinates to test
      * @return int          Returns 1 if node_coords is on the requested edge
      */
-    int on_edge_impl( coord::cart coord, edge::pos edge, int2 node_coords ) const {
+    int on_edge_impl( coord::cart2d coord, edge::pos edge, int2 node_coords ) const {
         switch (coord) {
-        case coord::x:
+        case coord::cart2d::x:
             switch(edge) {
                 case edge::lower: return node_coords.x == 0;
                 case edge::upper: return node_coords.x == (int) (dims.x-1);
             }
             break;
-        case coord::y:
+        case coord::cart2d::y:
             switch(edge) {
                 case edge::lower: return node_coords.y == 0;
                 case edge::upper: return node_coords.y == (int) (dims.y-1);
@@ -348,23 +348,23 @@ class cart2d {
     /**
      * @brief Returns true if local node is on the edge of the partition
      * 
-     * @param coord     Coordinate to check (coord::x, coord::y)
+     * @param coord     Coordinate to check (coord::cart2d::x, coord::cart2d::y)
      * @param edge      Edge to check (edge::lower, edge::upper)
      * @return int      Returns 1 if node in on the requested edge
      */
-    int on_edge( coord::cart coord, edge::pos edge ) const {
+    int on_edge( coord::cart2d coord, edge::pos edge ) const {
         return on_edge_impl( coord, edge, coords );
     }
 
     /**
      * @brief Returns true if target node is on the edge of the partition
      * 
-     * @param coord         Coordinate to check (coord::x, coord::y)
+     * @param coord         Coordinate to check (coord::cart2d::x, coord::cart2d::y)
      * @param edge          Edge to check (edge::lower, edge::upper)
      * @param target_rank   Target node rank
      * @return int          Returns 1 if node in on the requested edge
      */
-    int on_edge( coord::cart coord, edge::pos edge, int target_rank ) const {
+    int on_edge( coord::cart2d coord, edge::pos edge, int target_rank ) const {
         return on_edge_impl( coord, edge, get_coords_rank( target_rank ) );
     }
 

@@ -99,9 +99,9 @@ namespace density {
         ///@brief step position
         const float pos;
         ///@brief step direction
-        const coord::cart dir;
+        const coord::cart2d dir;
 
-        step( coord::cart dir, float const n0, float const pos ) : profile(n0), pos(pos), dir(dir) {};
+        step( coord::cart2d dir, float const n0, float const pos ) : profile(n0), pos(pos), dir(dir) {};
 
         std::unique_ptr<profile> clone() const override {
             return std::make_unique<step>( dir, n0, pos );
@@ -126,9 +126,9 @@ namespace density {
         ///@brief slab end position
         const float end;
         ///@brief slab direction
-        const coord::cart dir;
+        const coord::cart2d dir;
 
-        slab( coord::cart dir, float const n0, float begin, float end ) : profile(n0), begin(begin), end(end), dir(dir) {};
+        slab( coord::cart2d dir, float const n0, float begin, float end ) : profile(n0), begin(begin), end(end), dir(dir) {};
         
         std::unique_ptr<profile> clone() const override {
             return std::make_unique<slab>( dir, n0, begin, end );

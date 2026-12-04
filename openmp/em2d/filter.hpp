@@ -3,7 +3,7 @@
 #include <memory>
 #include <functional>
 
-// Also provides coord::cart
+// Also provides coord::cart2d
 #include "grid/tiled_vec3.hpp"
 #include "util/error.hpp"
 

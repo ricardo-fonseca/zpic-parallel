@@ -199,7 +199,7 @@ void bind_udist( nb::module_ & m ) {
 /**
  * @brief Bind the density profiles
  * 
- * @tparam Dir      Direction enum (coord::cart or coord::cyl)
+ * @tparam Dir      Direction enum (coord::cart2d or coord::cyl)
  */
 template< class Dir, class Profile, class None, class Uniform, class Step, class Slab, class Sphere >
 void bind_density( nb::module_ & m ) {

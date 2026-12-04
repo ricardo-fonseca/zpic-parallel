@@ -327,7 +327,7 @@ void density::uniform::np_inject( part::particles & part,
 
 namespace kernel {
 
-template < coord::cart dir >
+template < coord::cart2d dir >
 struct step_mask {
     /// @brief Step position (normalized to node grid coordinates)
     float step;
@@ -335,14 +335,14 @@ struct step_mask {
     __device__ 
     int operator()( const int2 shift, const int2 cell, const float2 pos ) const {
         float t;
-        if constexpr ( dir == coord::x ) t = (shift.x + cell.x) + (pos.x + 0.5);
-        if constexpr ( dir == coord::y ) t = (shift.y + cell.y) + (pos.y + 0.5);
+        if constexpr ( dir == coord::cart2d::x ) t = (shift.x + cell.x) + (pos.x + 0.5);
+        if constexpr ( dir == coord::cart2d::y ) t = (shift.y + cell.y) + (pos.y + 0.5);
 
         return (t >= step);
     }
 };
 
-template < coord::cart dir >
+template < coord::cart2d dir >
 struct slab_mask {
     /// @brief Slab start position (normalized to node grid coordinates)
     float start;
@@ -352,8 +352,8 @@ struct slab_mask {
     __device__ 
     int operator()( const int2 shift, const int2 cell, const float2 pos ) const {
         float s;
-        if constexpr ( dir == coord::x ) s = (shift.x + cell.x) + (pos.x + 0.5);
-        if constexpr ( dir == coord::y ) s = (shift.y + cell.y) + (pos.y + 0.5);
+        if constexpr ( dir == coord::cart2d::x ) s = (shift.x + cell.x) + (pos.x + 0.5);
+        if constexpr ( dir == coord::cart2d::y ) s = (shift.y + cell.y) + (pos.y + 0.5);
         return ( s >= start ) && ( s < finish );
     }
 };
@@ -594,12 +594,12 @@ void density::step::inject( part::particles & part,
     dim3 block = inject_block( part );
 
     switch( dir ) {
-    case( coord::x ): {
-        kernel::step_mask<coord::x> const mask { (pos - ref.x) / dx.x };
+    case( coord::cart2d::x ): {
+        kernel::step_mask<coord::cart2d::x> const mask { (pos - ref.x) / dx.x };
         kernel::inject_mask <<< grid, block >>> ( mask, range, ppc, part.view() );
         break; }
-    case( coord::y ): {
-        kernel::step_mask<coord::y> const mask { (pos - ref.y) / dx.y };
+    case( coord::cart2d::y ): {
+        kernel::step_mask<coord::cart2d::y> const mask { (pos - ref.y) / dx.y };
         kernel::inject_mask <<< grid, block >>> ( mask, range, ppc, part.view() );
         break; }
     default:
@@ -628,12 +628,12 @@ void density::step::np_inject( part::particles & part,
     dim3 block = inject_block( part );
 
     switch( dir ) {
-    case( coord::x ): {
-        kernel::step_mask<coord::x> const mask { (pos - ref.x) / dx.x };
+    case( coord::cart2d::x ): {
+        kernel::step_mask<coord::cart2d::x> const mask { (pos - ref.x) / dx.x };
         kernel::np_mask <<< grid, block >>> ( mask, range, ppc, part.view(), np );
         break; }
-    case( coord::y ): {
-        kernel::step_mask<coord::y> const mask { (pos - ref.y) / dx.y };
+    case( coord::cart2d::y ): {
+        kernel::step_mask<coord::cart2d::y> const mask { (pos - ref.y) / dx.y };
         kernel::np_mask <<< grid, block >>> ( mask, range, ppc, part.view(), np );
         break; }
     default:
@@ -659,14 +659,14 @@ void density::slab::inject( part::particles & part,
     dim3 block = inject_block( part );
 
     switch( dir ) {
-    case( coord::x ): {
-        kernel::slab_mask<coord::x> const mask { 
+    case( coord::cart2d::x ): {
+        kernel::slab_mask<coord::cart2d::x> const mask { 
             (begin - ref.x)/ dx.x,
             (end - ref.x)/ dx.x };
         kernel::inject_mask <<< grid, block >>> ( mask, range, ppc, part.view() );
         break; }
-    case( coord::y ): {
-        kernel::slab_mask<coord::y> const mask { 
+    case( coord::cart2d::y ): {
+        kernel::slab_mask<coord::cart2d::y> const mask { 
             (begin - ref.y)/ dx.y,
             (end - ref.y)/ dx.y };
         kernel::inject_mask <<< grid, block >>> ( mask, range, ppc, part.view() );
@@ -698,15 +698,15 @@ void density::slab::np_inject( part::particles & part,
     dim3 block = inject_block( part );
 
     switch( dir ) {
-    case( coord::x ): {
-        kernel::slab_mask<coord::x> const mask { 
+    case( coord::cart2d::x ): {
+        kernel::slab_mask<coord::cart2d::x> const mask { 
             (begin - ref.x)/ dx.x,
             (end - ref.x)/ dx.x };
         kernel::np_mask <<< grid, block >>> ( mask, range, ppc, part.view(), np
         );
         break; }
-    case( coord::y ): {
-        kernel::slab_mask<coord::y> const mask { 
+    case( coord::cart2d::y ): {
+        kernel::slab_mask<coord::cart2d::y> const mask { 
             (begin - ref.y)/ dx.y,
             (end - ref.y)/ dx.y };
         kernel::np_mask <<< grid, block >>> ( mask, range, ppc, part.view(), np

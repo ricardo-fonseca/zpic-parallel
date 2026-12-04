@@ -301,10 +301,10 @@ class emf {
 
         // Correct local rank values
         const auto & part = E -> get_part();
-        if ( ! part.on_edge( coord::x, edge::lower ) ) local_bc.x.lower = emf::bc::none;
-        if ( ! part.on_edge( coord::x, edge::upper ) ) local_bc.x.upper = emf::bc::none;
-        if ( ! part.on_edge( coord::y, edge::lower ) ) local_bc.y.lower = emf::bc::none;
-        if ( ! part.on_edge( coord::y, edge::upper ) ) local_bc.y.upper = emf::bc::none;
+        if ( ! part.on_edge( coord::cart2d::x, edge::lower ) ) local_bc.x.lower = emf::bc::none;
+        if ( ! part.on_edge( coord::cart2d::x, edge::upper ) ) local_bc.x.upper = emf::bc::none;
+        if ( ! part.on_edge( coord::cart2d::y, edge::lower ) ) local_bc.y.lower = emf::bc::none;
+        if ( ! part.on_edge( coord::cart2d::y, edge::upper ) ) local_bc.y.upper = emf::bc::none;
     }
 
     /**

@@ -13,15 +13,15 @@ namespace current_bc {
  * @brief Normal / tangential current components for walls normal to x
  *        (dir = 0) or y (dir = 1)
  */
-template< coord::cart dir > struct comp;
+template< coord::cart2d dir > struct comp;
 
-template<> struct comp< coord::x > {
+template<> struct comp< coord::cart2d::x > {
     __device__ static float & n ( float3 & v ) { return v.x; }
     __device__ static float & t1( float3 & v ) { return v.y; }
     __device__ static float & t2( float3 & v ) { return v.z; }
 };
 
-template<> struct comp< coord::y > {
+template<> struct comp< coord::cart2d::y > {
     __device__ static float & n ( float3 & v ) { return v.y; }
     __device__ static float & t1( float3 & v ) { return v.x; }
     __device__ static float & t2( float3 & v ) { return v.z; }
@@ -64,7 +64,7 @@ inline bool is_conducting( current::bc::type t ) {
  * @param type  Wall type (pec, pmc or pec_absorbing)
  * @param fold  Fold guard cell current and correct wall node (once per step)
  */
-template< coord::cart dir >
+template< coord::cart2d dir >
 __device__ void lower_conducting( float3 * const p, int const s, current::bc::type const type, bool const fold ) {
     using C = comp<dir>;
     // pec_absorbing walls use pec images, but particles are not reflected
@@ -115,7 +115,7 @@ __device__ void lower_conducting( float3 * const p, int const s, current::bc::ty
  * @param type  Wall type (pec, pmc or pec_absorbing)
  * @param fold  Fold guard cell current and correct wall node (once per step)
  */
-template< coord::cart dir >
+template< coord::cart2d dir >
 __device__ void upper_conducting( float3 * const p, int const s, current::bc::type const type, bool const fold ) {
     using C = comp<dir>;
     // pec_absorbing walls use pec images, but particles are not reflected
@@ -196,7 +196,7 @@ void current_bcx(
         for( unsigned idx = gpu::block::thread_rank();
              idx < J_grid.tile_ext_dims.y; 
              idx += gpu::block::num_threads() ) {
-            current_bc::lower_conducting< coord::x >( & J[ idx * ystride ], 1, type, fold );
+            current_bc::lower_conducting< coord::cart2d::x >( & J[ idx * ystride ], 1, type, fold );
         }
     } else {
         // Upper boundary
@@ -211,7 +211,7 @@ void current_bcx(
         for( unsigned idx = gpu::block::thread_rank();
              idx < J_grid.tile_ext_dims.y; 
              idx += gpu::block::num_threads() ) {
-            current_bc::upper_conducting< coord::x >( & J[ idx * ystride ], 1, type, fold );
+            current_bc::upper_conducting< coord::cart2d::x >( & J[ idx * ystride ], 1, type, fold );
         }
     }
 }
@@ -254,7 +254,7 @@ void current_bcy(
         for( unsigned idx = gpu::block::thread_rank();
              idx < J_grid.tile_ext_dims.x; 
              idx += gpu::block::num_threads() ) {
-            current_bc::lower_conducting< coord::y >( & J[ idx ], ystride, type, fold );
+            current_bc::lower_conducting< coord::cart2d::y >( & J[ idx ], ystride, type, fold );
         }
     } else {
         // Upper boundary
@@ -269,7 +269,7 @@ void current_bcy(
         for( unsigned idx = gpu::block::thread_rank();
              idx < J_grid.tile_ext_dims.x; 
              idx += gpu::block::num_threads() ) {
-            current_bc::upper_conducting< coord::y >( & J[ idx ], ystride, type, fold );
+            current_bc::upper_conducting< coord::cart2d::y >( & J[ idx ], ystride, type, fold );
         }
     }
 }
