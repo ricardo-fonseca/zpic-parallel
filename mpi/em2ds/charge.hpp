@@ -1,7 +1,7 @@
 #pragma once
 
-#include "grid/tiled.hpp"
-#include "grid/fft.hpp"
+#include "grid/tiled2d.hpp"
+#include "grid/fft2d.hpp"
 
 #include "util/complex.hpp"
 #include "filter.hpp"
@@ -103,7 +103,7 @@ class charge {
      * 
      * @note Owned by this object
      */
-    grid::tiled<float> * rho;
+    grid::tiled2d<float> * rho;
 
     /**
      * @brief Charge density k-space (filtered)
@@ -111,7 +111,7 @@ class charge {
      * @note Owned by this object. Symmetric (NVSHMEM) allocation created by
      *       `fft_forward`
      */
-    grid::flat<complex_t> * frho;
+    grid::flat2d<complex_t> * frho;
 
     /**
      * @brief Neutralizing background
@@ -120,7 +120,7 @@ class charge {
      *       transferred to this object, which will delete it. Must have the
      *       same tiling as `rho`
      */
-    grid::tiled<float> * neutral;
+    grid::tiled2d<float> * neutral;
 
     /**
      * @brief Filtering parameters
@@ -148,7 +148,7 @@ class charge {
         gc.x = {1,2};
         gc.y = {1,2};
 
-        rho = new grid::tiled<float> ( global_ntiles, tile_dims, gc, parallel );
+        rho = new grid::tiled2d<float> ( global_ntiles, tile_dims, gc, parallel );
         rho -> name = "Charge";
 
         fft_forward = new grid::fft::r2c_plan( *rho );

@@ -18,7 +18,7 @@ namespace grid {
  * @tparam T    grid datatype
  */
 template <class T>
-class halo{
+class halo2d{
 
     protected:
 
@@ -80,7 +80,7 @@ class halo{
      * @param part          Parallel partition
      * @param granularity   Granularity for splitting grid across parallel nodes
      */
-    halo( uint2 const global_dims, bounds_2d<unsigned int> const gc, const mpi::cart2d & part, 
+    halo2d( uint2 const global_dims, bounds_2d<unsigned int> const gc, const mpi::cart2d & part, 
         uint2 const granularity = {1,1} ):
         part( part ),
         d_buffer( nullptr ), 
@@ -145,7 +145,7 @@ class halo{
      *
      * @param other     Source grid (will be left empty)
      */
-    halo( halo && other ) noexcept :
+    halo2d( halo2d && other ) noexcept :
         part( other.part ),
         local_dims( other.local_dims ),
         local_ext_dims( other.local_ext_dims ),
@@ -167,7 +167,7 @@ class halo{
         other.msg_recv.upper = nullptr;
     }
 
-    halo( uint2 const global_dims, uint2 const local_dims_, uint2 const local_start_, const mpi::cart2d & part ) :
+    halo2d( uint2 const global_dims, uint2 const local_dims_, uint2 const local_start_, const mpi::cart2d & part ) :
         part( part ),
         d_buffer( nullptr ), 
         global_dims( global_dims ),
@@ -196,7 +196,7 @@ class halo{
      * @brief Destroy the basic grid object
      * 
      */
-    ~halo() {
+    ~halo2d() {
 
         delete msg_recv.lower;
         delete msg_recv.upper;
@@ -210,13 +210,13 @@ class halo{
      * @brief Delete default copy constructor
      * 
      */
-    halo(const halo&) = delete;
+    halo2d(const halo2d&) = delete;
 
     /**
      * @brief Delete default copy constructor
      * 
      */
-    halo& operator=(const halo&) = delete;
+    halo2d& operator=(const halo2d&) = delete;
 
     /**
      * @brief Get a pointer to the data buffer
@@ -290,7 +290,7 @@ class halo{
      * @param obj 
      * @return std::ostream& 
      */
-    friend std::ostream& operator<<(std::ostream& os, const halo<T>& obj) {
+    friend std::ostream& operator<<(std::ostream& os, const halo2d<T>& obj) {
         return os << obj.name << '{'
            << "local: " << obj.local_dims
            << ", start: " << obj.local_start
@@ -323,7 +323,7 @@ class halo{
      * 
      * @param rhs         Other object to add
      */
-    void add( const halo<T> &rhs ) {
+    void add( const halo2d<T> &rhs ) {
         if ( rhs.local_ext_dims != local_ext_dims ) {
             util::fatal( 
                 "add(): incompatible grid sizes (" + name + ": " + to_string(local_ext_dims) +
@@ -342,7 +342,7 @@ class halo{
      * @param rhs           Other grid to add
      * @return halo<T>& 
      */
-    halo<T>& operator+=(const halo<T>& rhs) {
+    halo2d<T>& operator+=(const halo2d<T>& rhs) {
         add( rhs );
         return *this;
     }

@@ -12,7 +12,7 @@
 namespace grid {
 
 template<class T>
-struct flat_view {
+struct flat2d_view {
     /// @brief Data buffer
     T * d_buffer;
     /// @brief Grid size
@@ -25,7 +25,7 @@ struct flat_view {
  * @tparam T 
  */
 template< class T >
-using flat_deleter = std::function< void( T * ) >;
+using flat2d_deleter = std::function< void( T * ) >;
 
 /**
  * @brief Flat grid class with contiguous memory layout
@@ -33,7 +33,7 @@ using flat_deleter = std::function< void( T * ) >;
  * @tparam T    grid datatype
  */
 template <class T>
-class flat{
+class flat2d{
 
     protected:
 
@@ -47,7 +47,7 @@ class flat{
     std::size_t capacity = 0;
 
     /// @brief Release function for d_buffer
-    flat_deleter<T> release;
+    flat2d_deleter<T> release;
 
     public:
 
@@ -59,7 +59,7 @@ class flat{
      * 
      * @param dims          Grid dimensions
      */
-    flat( uint2 const dims ):
+    flat2d( uint2 const dims ):
         grid_dims( dims ),
         d_buffer( nullptr ) {
 
@@ -86,7 +86,7 @@ class flat{
      *
      * @param other     Source grid (will be left empty)
      */
-    flat( flat && other ) noexcept :
+    flat2d( flat2d && other ) noexcept :
         grid_dims( other.grid_dims ),
         d_buffer( other.d_buffer ),
         capacity( other.capacity ),
@@ -113,7 +113,7 @@ class flat{
      * @param release           Buffer release function (called when flat object is destroyed)
      *
      */
-    flat( uint2 const dims, T * source, size_t capacity, flat_deleter<T> release ) :
+    flat2d( uint2 const dims, T * source, size_t capacity, flat2d_deleter<T> release ) :
         grid_dims( dims ),
         d_buffer( source ),
         capacity( capacity ),
@@ -127,7 +127,7 @@ class flat{
 
         // Check capacity
         if ( capacity < buffer_size() ) {
-            util::fatal( "Provided capacity for flat<> grid is too small, "
+            util::fatal( "Provided capacity for flat2d<> grid is too small, "
                         "must be at least " + std::to_string(buffer_size()) + " elements");
         }
     }
@@ -137,7 +137,7 @@ class flat{
      * 
      * @note Calls the buffer release function
      */
-    ~flat() {
+    ~flat2d() {
         if ( d_buffer != nullptr && release ) release( d_buffer );
     }
 
@@ -145,20 +145,20 @@ class flat{
      * @brief Delete default copy constructor
      * 
      */
-    flat(const flat&) = delete;
+    flat2d(const flat2d&) = delete;
 
     /**
      * @brief Delete default copy constructor
      * 
      */
-    flat& operator=(const flat&) = delete;
+    flat2d& operator=(const flat2d&) = delete;
 
     /**
      * @brief Returns a view of the flat grid
      * 
-     * @return flat_view<T> 
+     * @return flat2d_view<T> 
      */
-    flat_view<T> view() noexcept {
+    flat2d_view<T> view() noexcept {
         return { 
             d_buffer, 
             grid_dims
@@ -172,9 +172,9 @@ class flat{
      *       to a read-only kernel. view() stays non-const: handing out a
      *       mutable view is a mutating operation on the grid.
      * 
-     * @return flat_view<const T> 
+     * @return flat2d_view<const T> 
      */
-    flat_view<const T> cview() const noexcept {
+    flat2d_view<const T> cview() const noexcept {
         return { 
             d_buffer, 
             grid_dims
@@ -211,7 +211,7 @@ class flat{
      * @param obj 
      * @return std::ostream& 
      */
-    friend std::ostream& operator<<(std::ostream& os, const flat<T>& obj) {
+    friend std::ostream& operator<<(std::ostream& os, const flat2d<T>& obj) {
         return os << obj.name << '{' << obj.grid_dims << '}';
     }
 
@@ -237,7 +237,7 @@ class flat{
      * 
      * @param rhs         Other object to add
      */
-    void add( const flat<T> &rhs ) {
+    void add( const flat2d<T> &rhs ) {
         if ( rhs.grid_dims != grid_dims ) {
             std::ostringstream msg;
             msg << "add(): incompatible grid sizes (" << name << ": " << grid_dims
@@ -254,7 +254,7 @@ class flat{
      * @param rhs           Other grid to add
      * @return flat<T>& 
      */
-    flat<T>& operator+=(const flat<T>& rhs) {
+    flat2d<T>& operator+=(const flat2d<T>& rhs) {
         add( rhs );
         return *this;
     }

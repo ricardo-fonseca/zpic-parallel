@@ -5,7 +5,7 @@
 #include <iostream>
 #include <string>
 
-#include "grid/tiled.hpp"
+#include "grid/tiled2d.hpp"
 #include "simd/simd.hpp"
 #include "util/math.hpp"
 
@@ -677,8 +677,8 @@ __always_inline__ void vdep_charge(
 void move_deposit_kernel(
     uint2 const tile_idx,
     part2d::particles_view const part,
-    grid::tiled_view<float3> current,
-    grid::tiled_view<float> charge,
+    grid::tiled2d_view<float3> current,
+    grid::tiled2d_view<float> charge,
     float2 const dt_dx, float const q ) 
 {
     const uint2 ntiles  = part.grid_ntiles;
@@ -925,7 +925,7 @@ template < species::pusher type >
 void push_kernel ( 
     uint2 const tile_idx,
     part2d::particles_view const part,
-    grid::tiled_view<float3> E_grid, grid::tiled_view<float3> B_grid,
+    grid::tiled2d_view<float3> E_grid, grid::tiled2d_view<float3> B_grid,
     float const alpha, double * __restrict__ d_energy )
 {
     const uint2 ntiles  = part.grid_ntiles;
@@ -1012,8 +1012,8 @@ void push_kernel (
 void move_deposit_kernel(
     uint2 const tile_idx,
     part2d::particles_view const part,
-    grid::tiled_view<float3> current,
-    grid::tiled_view<float> charge,
+    grid::tiled2d_view<float3> current,
+    grid::tiled2d_view<float> charge,
     float2 const dt_dx, float const q ) 
 {
     const uint2 ntiles  = part.grid_ntiles;
@@ -1114,7 +1114,7 @@ template < species::pusher type >
 void push_kernel ( 
     uint2 const tile_idx,
     part2d::particles_view const part,
-    grid::tiled_view<float3> E_grid, grid::tiled_view<float3> B_grid,
+    grid::tiled2d_view<float3> E_grid, grid::tiled2d_view<float3> B_grid,
     float const alpha, double * __restrict__ d_energy )
 {
     const uint2 ntiles  = part.grid_ntiles;
@@ -1401,7 +1401,7 @@ void species::process_bc() {
  * 
  * @param current   current grid
  */
-void species::move( grid::tiled_vec3<float> & current, grid::tiled<float> & charge )
+void species::move( grid::tiled2d_vec3<float> & current, grid::tiled2d<float> & charge )
 {
 
     const float2 dt_dx = make_float2(
@@ -1533,7 +1533,7 @@ void species::move( )
  * @param E     Electric field
  * @param B     Magnetic field
  */
-void species::push( grid::tiled_vec3<float> & E, grid::tiled_vec3<float> & B )
+void species::push( grid::tiled2d_vec3<float> & E, grid::tiled2d_vec3<float> & B )
 {
     const float alpha = 0.5 * dt / m_q;
     
@@ -1590,7 +1590,7 @@ void species::push( grid::tiled_vec3<float> & E, grid::tiled_vec3<float> & B )
 void dep_charge_kernel(
     uint2 const tile_idx,
     part2d::particles_view const part, const float q, 
-    grid::tiled_view<float> charge )
+    grid::tiled2d_view<float> charge )
 {
     const uint2 ntiles  = part.grid_ntiles;
  
@@ -1636,7 +1636,7 @@ void dep_charge_kernel(
  * 
  * @param charge    Charge density grid
  */
-void species::deposit_charge( grid::tiled<float> &charge ) const {
+void species::deposit_charge( grid::tiled2d<float> &charge ) const {
 
     auto data = particles -> view();
 
@@ -1838,7 +1838,7 @@ void species::save_charge() const {
     gc.y = {0,1};
 
     // Deposit charge
-    grid::tiled<float> charge( particles -> get_grid_ntiles(), particles -> get_tile_dims(), gc, particles -> get_periodic() );
+    grid::tiled2d<float> charge( particles -> get_grid_ntiles(), particles -> get_tile_dims(), gc, particles -> get_periodic() );
 
     charge.zero();
 

@@ -1,5 +1,5 @@
 #include "emf.hpp"
-#include "grid/fft.hpp"
+#include "grid/fft2d.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -45,10 +45,10 @@ emf::emf( uint2 const global_ntiles, uint2 const tile_dims, float2 const box, do
     gc.x = {1,2};
     gc.y = {1,2};
 
-    E = new grid::tiled_vec3<float> ( global_ntiles, tile_dims, gc, parallel );
+    E = new grid::tiled2d_vec3<float> ( global_ntiles, tile_dims, gc, parallel );
     E -> name = "Electric field";
 
-    B = new grid::tiled_vec3<float> ( global_ntiles, tile_dims, gc, parallel );
+    B = new grid::tiled2d_vec3<float> ( global_ntiles, tile_dims, gc, parallel );
     B -> name = "Magnetic field";
 
     // Create FFT plan
@@ -87,8 +87,8 @@ emf::emf( uint2 const global_ntiles, uint2 const tile_dims, float2 const box, do
  * @param dt 
  */
 void advance_psatd_nocurr( 
-    grid::flat3<emf::complex_t> & fEt, 
-    grid::flat3<emf::complex_t> & fB,
+    grid::flat2d_xyz<emf::complex_t> & fEt, 
+    grid::flat2d_xyz<emf::complex_t> & fB,
     const float2 dk, const float dt )
 {
 
@@ -163,9 +163,9 @@ void advance_psatd_nocurr(
  * @param dt    Time step
  */
 void advance_psatd( 
-    grid::flat3<emf::complex_t> & fEt, 
-    grid::flat3<emf::complex_t> & fB,
-    grid::flat3<emf::complex_t> & fJ,
+    grid::flat2d_xyz<emf::complex_t> & fEt, 
+    grid::flat2d_xyz<emf::complex_t> & fB,
+    grid::flat2d_xyz<emf::complex_t> & fJ,
     float2 const dk, float const dt )
 {
 
@@ -247,9 +247,9 @@ void advance_psatd(
  * @param dk    k-space cell size
  */
 void update_fE( 
-    grid::flat3<emf::complex_t> & fE, 
-    grid::flat3<emf::complex_t> & fEt, 
-    grid::flat<emf::complex_t>  & frho_src,
+    grid::flat2d_xyz<emf::complex_t> & fE, 
+    grid::flat2d_xyz<emf::complex_t> & fEt, 
+    grid::flat2d<emf::complex_t>  & frho_src,
     float2 const dk )
 {
 
@@ -344,8 +344,8 @@ void emf::save( const quantity quant, fcomp::cart const fc ) const {
     std::string vfname;  // Dataset name
     std::string vflabel; // Dataset label (for plots)
 
-    grid::tiled_vec3<float> * f = nullptr;
-    grid::flat3<complex_t> * cf = nullptr;
+    grid::tiled2d_vec3<float> * f = nullptr;
+    grid::flat2d_xyz<complex_t> * cf = nullptr;
 
     switch ( quant ) {
         case quantity::e :

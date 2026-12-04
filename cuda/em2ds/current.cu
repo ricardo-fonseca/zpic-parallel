@@ -17,7 +17,7 @@ namespace kernel {
  */
 __global__
 void current_bcx(
-    const grid::tiled_view<float3> J_grid,
+    const grid::tiled2d_view<float3> J_grid,
     const current::bc_type bc ) {
 
     int bnd_x = blockIdx.x;
@@ -99,7 +99,7 @@ void current_bcx(
  */
 __global__
 void current_bcy( 
-    const grid::tiled_view<float3> J_grid,
+    const grid::tiled2d_view<float3> J_grid,
     const current::bc_type bc ) {
 
     int tile_idx_x = blockIdx.x;
@@ -230,8 +230,8 @@ void current::save( const quantity quant, const fcomp::cart jc ) {
     std::string vfname;     // Dataset name
     std::string vflabel;    // Dataset label (for plots)
 
-    grid::tiled_vec3<float> * f = nullptr;
-    grid::flat3<current::complex_t> * cf = nullptr;
+    grid::tiled2d_vec3<float> * f = nullptr;
+    grid::flat2d_xyz<current::complex_t> * cf = nullptr;
 
     switch (quant) {
         case quantity::j :

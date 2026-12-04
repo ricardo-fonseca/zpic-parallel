@@ -12,7 +12,7 @@ namespace em2ds {
  */
 void current_bcx(
     int bnd_x, int tile_idx_y,
-    const grid::tiled_view<float3> current,
+    const grid::tiled2d_view<float3> current,
     const current::bc_type local_bc ) {
 
     const int ystride = current.tile_ystride();
@@ -85,7 +85,7 @@ void current_bcx(
  */
 void current_bcy( 
     int bnd_y, int tile_idx_x,
-    const grid::tiled_view<float3> current,
+    const grid::tiled2d_view<float3> current,
     const current::bc_type local_bc ) {
 
     const int ystride = current.tile_ystride();
@@ -210,8 +210,8 @@ void current::save( const quantity quant, const fcomp::cart jc ) {
     std::string vfname;      // Dataset name
     std::string vflabel;    // Dataset label (for plots)
 
-    grid::tiled_vec3<float> * f = nullptr;
-    grid::flat3<complex_t> * cf = nullptr;
+    grid::tiled2d_vec3<float> * f = nullptr;
+    grid::flat2d_xyz<complex_t> * cf = nullptr;
 
     switch (quant) {
         case quantity::j :

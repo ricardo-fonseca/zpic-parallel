@@ -177,7 +177,7 @@ __device__ void upper_conducting( float3 * const p, int const s, current::bc::ty
  */
 __global__
 void current_bcx(
-    const grid::tiled_view<float3> J_grid,
+    const grid::tiled2d_view<float3> J_grid,
     const current::bc_type bc,
     const bool fold ) {
 
@@ -235,7 +235,7 @@ void current_bcx(
  */
 __global__
 void current_bcy( 
-    const grid::tiled_view<float3> J_grid,
+    const grid::tiled2d_view<float3> J_grid,
     const current::bc_type bc,
     const bool fold ) {
 

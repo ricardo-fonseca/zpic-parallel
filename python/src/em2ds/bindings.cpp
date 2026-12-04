@@ -24,14 +24,14 @@ namespace {
 using complex_t = em2ds::emf::complex_t;
 
 /// @brief k-space component of a vector k-space grid, rotated so that ky is monotonic
-carray2d gather_kspace( const grid::flat3<complex_t> * fld, fcomp::cart fc ) {
+carray2d gather_kspace( const grid::flat2d_xyz<complex_t> * fld, fcomp::cart fc ) {
     if ( fld == nullptr ) throw std::runtime_error( "k-space grid is not allocated" );
     const auto dims = fld -> get_grid_dims();
     return wrap_carray2d( grid::fft::kspace_to_host( grid::fft::kspace_component( *fld, fc ), dims ), dims.y, dims.x );
 }
 
 /// @brief k-space scalar grid, rotated so that ky is monotonic
-carray2d gather_kspace( const grid::flat<complex_t> * fld ) {
+carray2d gather_kspace( const grid::flat2d<complex_t> * fld ) {
     if ( fld == nullptr ) throw std::runtime_error( "k-space grid is not allocated" );
     const auto dims = fld -> get_grid_dims();
     return wrap_carray2d( grid::fft::kspace_to_host( fld -> data(), dims ), dims.y, dims.x );
@@ -340,7 +340,7 @@ NB_MODULE(_core, m) {
                 const int2 periodic = make_int2(
                     bc.x.lower == em2ds::species::bc::periodic,
                     bc.y.lower == em2ds::species::bc::periodic );
-                grid::tiled<float> charge( s.get_grid_ntiles(), s.get_tile_dims(), gc, periodic );
+                grid::tiled2d<float> charge( s.get_grid_ntiles(), s.get_tile_dims(), gc, periodic );
                 charge.zero();
                 s.deposit_charge( charge );
                 charge.add_from_gc();

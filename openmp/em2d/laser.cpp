@@ -12,7 +12,7 @@ namespace {
 /**
  * @brief Get cell size from box size and global grid dimensions
  */
-float2 cell_size( const grid::tiled_vec3<float> & E, const float2 box ) {
+float2 cell_size( const grid::tiled2d_vec3<float> & E, const float2 box ) {
     return make_float2(
         box.x / E.get_grid_dims().x,
         box.y / E.get_grid_dims().y
@@ -114,8 +114,8 @@ namespace kernel {
  */
 void lon_x_scan (
     const int row,
-    grid::tiled_vec3_view<float> E_grid, 
-    grid::tiled_vec3_view<float> B_grid,
+    grid::tiled2d_vec3_view<float> E_grid, 
+    grid::tiled2d_vec3_view<float> B_grid,
     double const dx_dy
 )
 {
@@ -222,8 +222,8 @@ float2 laser::pulse::get_polarization() const {
  */
 int laser::pulse::add( emf & emf ) const {
 
-    grid::tiled_vec3<float> tmp_E( emf.E -> grid_ntiles, emf.E -> tile_dims, emf.E -> gc, emf.E -> grid_periodic );
-    grid::tiled_vec3<float> tmp_B( emf.B -> grid_ntiles, emf.B -> tile_dims, emf.B -> gc, emf.B -> grid_periodic );
+    grid::tiled2d_vec3<float> tmp_E( emf.E -> grid_ntiles, emf.E -> tile_dims, emf.E -> gc, emf.E -> grid_periodic );
+    grid::tiled2d_vec3<float> tmp_B( emf.B -> grid_ntiles, emf.B -> tile_dims, emf.B -> gc, emf.B -> grid_periodic );
 
     // copy_to_gc() never writes guard cells on non-periodic global
     // boundaries, so these must start at zero
@@ -271,7 +271,7 @@ namespace kernel {
 void plane_wave(
     const uint2 tile_idx,
     plane_wave_params const p,
-    grid::tiled_vec3_view<float> E_fld, grid::tiled_vec3_view<float> B_fld, 
+    grid::tiled2d_vec3_view<float> E_fld, grid::tiled2d_vec3_view<float> B_fld, 
     float2 const dx )
 {
     float3 * const __restrict__ E = E_fld.tile_data( tile_idx );
@@ -319,7 +319,7 @@ void plane_wave(
  * @param box   Box size
  * @return      Returns 0 on success
  */
-int laser::plane_wave::launch( grid::tiled_vec3<float>& E, grid::tiled_vec3<float>& B, const float2 box ) const {
+int laser::plane_wave::launch( grid::tiled2d_vec3<float>& E, grid::tiled2d_vec3<float>& B, const float2 box ) const {
 
     validate();
 
@@ -403,7 +403,7 @@ inline float gauss_phase( const gaussian_params & p, const float z, const float 
 void gaussian( 
      const uint2  tile_idx, 
     gaussian_params const p, 
-    grid::tiled_vec3_view<float> E_fld, grid::tiled_vec3_view<float> B_fld, 
+    grid::tiled2d_vec3_view<float> E_fld, grid::tiled2d_vec3_view<float> B_fld, 
     float2 const dx )
 {
     float3 * const __restrict__ E = E_fld.tile_data( tile_idx );
@@ -456,7 +456,7 @@ void gaussian(
  * @param box   Box size
  * @return      Returns 0 on success
  */
-int laser::gaussian::launch( grid::tiled_vec3<float>& E, grid::tiled_vec3<float>& B, const float2 box ) const {
+int laser::gaussian::launch( grid::tiled2d_vec3<float>& E, grid::tiled2d_vec3<float>& B, const float2 box ) const {
 
     validate();
 
@@ -500,7 +500,7 @@ int laser::gaussian::launch( grid::tiled_vec3<float>& E, grid::tiled_vec3<float>
  * @param dx    Cell size
  * @return      Returns 0 on success
  */
-int laser::gaussian::lon_x( grid::tiled_vec3<float>& E, grid::tiled_vec3<float>& B, const float2 dx ) const {
+int laser::gaussian::lon_x( grid::tiled2d_vec3<float>& E, grid::tiled2d_vec3<float>& B, const float2 dx ) const {
 
     const double dx_dy = (double) dx.x / (double) dx.y;
 

@@ -32,7 +32,7 @@ void test_tiled_grid( ) {
     // Periodic boundaries
     const int2 periodic = make_int2( 1, 1 );
 
-    grid::tiled<float> data( grid_ntiles, tile_dims, gc, periodic );
+    grid::tiled2d<float> data( grid_ntiles, tile_dims, gc, periodic );
 
     // Get local number of tiles
     const auto ntiles   = data.get_grid_ntiles();
@@ -91,7 +91,7 @@ void test_tiled_vec3_grid( ) {
     // Periodic boundaries
     const int2 periodic = make_int2( 1, 1 );
 
-    grid::tiled_vec3< float > data( grid_ntiles, tile_dims, gc, periodic );
+    grid::tiled2d_vec3< float > data( grid_ntiles, tile_dims, gc, periodic );
 
     // Get local number of tiles
     const auto ntiles = data.get_grid_ntiles();
@@ -156,7 +156,7 @@ void test_halo( ) {
     // Periodic boundaries
     const int2 periodic = make_int2( 1, 1 );
 
-    grid::halo<float> data( global_dims, gc, periodic );
+    grid::halo2d<float> data( global_dims, gc, periodic );
 
     const auto grid_dims = data.get_grid_dims();
     std::cout << "grid dims: " << grid_dims << '\n';
@@ -208,7 +208,7 @@ void test_flat( ) {
     gc.x = {1,2};
     gc.y = {3,4};
 
-    grid::flat<float> data( global_dims );
+    grid::flat2d<float> data( global_dims );
 
     const auto grid_dims = data.get_grid_dims();
     std::cout << "grid dims: " << grid_dims << '\n';
@@ -252,7 +252,7 @@ void test_fft_tile( ) {
     gc.y = { 1, 2 };
 
     // Input grid
-    grid::tiled<float> data( 
+    grid::tiled2d<float> data( 
         global_dims / tile_dims, 
         tile_dims, 
         gc, 
@@ -310,7 +310,7 @@ void test_fft_tile( ) {
     std::cout << ansi::reset;
 }
 
-void set_charge( grid::tiled<float> & charge, const float2 dx, const float2 center, const float r )
+void set_charge( grid::tiled2d<float> & charge, const float2 dx, const float2 center, const float r )
 {
     auto grid_ntiles = charge.get_grid_ntiles();
     auto tile_dims = charge.tile_dims;
@@ -336,7 +336,7 @@ void set_charge( grid::tiled<float> & charge, const float2 dx, const float2 cent
     }
 }
 
-void poisson( grid::flat<complex_t> & potential, const float2 dk )
+void poisson( grid::flat2d<complex_t> & potential, const float2 dk )
 {
     auto dims   = potential.get_grid_dims();
 
@@ -375,7 +375,7 @@ void test_poisson(){
     gc.y = { 1, 2 };
 
     // Input grid
-    grid::tiled<float> charge( 
+    grid::tiled2d<float> charge( 
         global_dims / tile_dims, 
         tile_dims, 
         gc, 
@@ -383,7 +383,7 @@ void test_poisson(){
     );
     charge.name = "charge";
 
-    grid::tiled<float> potential( 
+    grid::tiled2d<float> potential( 
         global_dims / tile_dims, 
         tile_dims, 
         gc, 

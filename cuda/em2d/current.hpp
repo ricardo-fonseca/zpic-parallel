@@ -2,7 +2,7 @@
 
 #include <memory>
 
-#include "grid/tiled_vec3.cuh"
+#include "grid/tiled2d_vec3.cuh"
 #include "util/error.hpp"
 
 #include "filter.hpp"
@@ -186,7 +186,7 @@ class current {
      * 
      * @note Owned by this object
      */
-    grid::tiled_vec3<float> * J = nullptr;
+    grid::tiled2d_vec3<float> * J = nullptr;
 
     /**
      * @brief Construct a new Current object
@@ -206,7 +206,7 @@ class current {
         gc.x = {1,2};
         gc.y = {1,2};
 
-        J = new grid::tiled_vec3<float> ( ntiles, tile_dims, gc, periodic );
+        J = new grid::tiled2d_vec3<float> ( ntiles, tile_dims, gc, periodic );
         J -> name = "Current density";
 
         // Zero initial current

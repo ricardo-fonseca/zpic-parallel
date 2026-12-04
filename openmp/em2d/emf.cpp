@@ -131,8 +131,8 @@ void pec_walls(
  */
 void yee( 
     const uint2 tile_idx,
-    grid::tiled_vec3_view<float> E_grid,
-    grid::tiled_vec3_view<float> B_grid,
+    grid::tiled2d_vec3_view<float> E_grid,
+    grid::tiled2d_vec3_view<float> B_grid,
     float2 const dt_dx, emf::bc_type const bc ) {
 
     const int tile_id   = tile_idx.y * E_grid.grid_ntiles.x + tile_idx.x;
@@ -237,8 +237,8 @@ namespace {
  */
 void emf_bcx( 
     unsigned bnd_x, unsigned tile_idx_y,
-    grid::tiled_vec3_view<float> E_grid,
-    grid::tiled_vec3_view<float> B_grid,
+    grid::tiled2d_vec3_view<float> E_grid,
+    grid::tiled2d_vec3_view<float> B_grid,
     emf::bc_type bc ) {
 
     const int ystride = E_grid.tile_ystride();
@@ -365,8 +365,8 @@ void emf_bcx(
  */
 void emf_bcy( 
     unsigned tile_idx_x, unsigned bnd_y,
-    grid::tiled_vec3_view<float> E_grid,
-    grid::tiled_vec3_view<float> B_grid,
+    grid::tiled2d_vec3_view<float> E_grid,
+    grid::tiled2d_vec3_view<float> B_grid,
     emf::bc_type bc ) {
 
     const int ystride = E_grid.tile_ystride();
@@ -553,9 +553,9 @@ void yeeJ_e(
  */
 void yeeJ( 
     const uint2 tile_idx,
-    grid::tiled_vec3_view<float> E_grid,
-    grid::tiled_vec3_view<float> B_grid,
-    grid::tiled_view<const float3> J_grid,
+    grid::tiled2d_vec3_view<float> E_grid,
+    grid::tiled2d_vec3_view<float> B_grid,
+    grid::tiled2d_view<const float3> J_grid,
     float2 const dt_dx, float const dt,
     emf::bc_type const bc ) {
 
@@ -638,7 +638,7 @@ void emf::save( const emf::quantity quant, const fcomp::cart fc ) const {
     std::string vfname;  // Dataset name
     std::string vflabel; // Dataset label (for plots)
 
-    grid::tiled_vec3<float> * f = nullptr;
+    grid::tiled2d_vec3<float> * f = nullptr;
 
     switch ( quant ) {
         case quantity::e :

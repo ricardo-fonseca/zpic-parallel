@@ -503,7 +503,7 @@ public:
      * @param E     Electric field
      * @param B     Magnetic field
      */
-    void push( grid::tiled_vec3<float> & E, grid::tiled_vec3<float> & B );
+    void push( grid::tiled2d_vec3<float> & E, grid::tiled2d_vec3<float> & B );
 
     /**
      * @brief Move particles (advance positions) and deposit current/charge
@@ -511,7 +511,7 @@ public:
      * @param current   Electric current density
      * @param shift     (optional) Cell index shift applied after the move
      */
-    void move( grid::tiled_vec3<float> & current, int2 const shift = make_int2(0,0) );
+    void move( grid::tiled2d_vec3<float> & current, int2 const shift = make_int2(0,0) );
 
     /**
      * @brief Move particles (advance positions) without depositing current
@@ -664,7 +664,7 @@ public:
      * 
      * @param charge    Charge density grid
      */
-    void deposit_charge( grid::tiled<float> &charge ) const;
+    void deposit_charge( grid::tiled2d<float> &charge ) const;
 
     /**
      * @brief Returns local time centered kinetic energy

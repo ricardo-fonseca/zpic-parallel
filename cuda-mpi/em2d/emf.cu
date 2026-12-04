@@ -1,7 +1,7 @@
 #include "emf.hpp"
 
 #include <iostream>
-#include "grid/tiled_vec3.cuh"
+#include "grid/tiled2d_vec3.cuh"
 
 #define opt_yee_block 256
 
@@ -142,8 +142,8 @@ void pec_walls(
  */
 __global__ __launch_bounds__(opt_yee_block) 
 void yee( 
-    grid::tiled_vec3_view<float> E_grid,
-    grid::tiled_vec3_view<float> B_grid,
+    grid::tiled2d_vec3_view<float> E_grid,
+    grid::tiled2d_vec3_view<float> B_grid,
     float2 const dt_dx, emf::bc_type const local_bc ) {
 
     const uint2  tile_idx = { blockIdx.x, blockIdx.y };
@@ -259,8 +259,8 @@ namespace kernel {
  */
 __global__
 void emf_bcx( 
-    grid::tiled_vec3_view<float> E_grid,
-    grid::tiled_vec3_view<float> B_grid,
+    grid::tiled2d_vec3_view<float> E_grid,
+    grid::tiled2d_vec3_view<float> B_grid,
     emf::bc_type local_bc ) {
 
     int bnd_x = blockIdx.x;
@@ -392,8 +392,8 @@ void emf_bcx(
  */
 __global__
 void emf_bcy( 
-    grid::tiled_vec3_view<float> E_grid,
-    grid::tiled_vec3_view<float> B_grid,
+    grid::tiled2d_vec3_view<float> E_grid,
+    grid::tiled2d_vec3_view<float> B_grid,
     emf::bc_type local_bc ) {
 
     int tile_idx_x = blockIdx.x;
@@ -592,9 +592,9 @@ __device__ void yeeJ_e(
  * @param local_bc  Local rank boundary conditions
  */
 __global__ __launch_bounds__(opt_yee_block) void yeeJ( 
-    grid::tiled_vec3_view<float> E_grid,
-    grid::tiled_vec3_view<float> B_grid,
-    grid::tiled_view<const float3> J_grid,
+    grid::tiled2d_vec3_view<float> E_grid,
+    grid::tiled2d_vec3_view<float> B_grid,
+    grid::tiled2d_view<const float3> J_grid,
     float2 const dt_dx, float const dt,
     emf::bc_type const local_bc ) {
 
@@ -689,7 +689,7 @@ void emf::save( const emf::quantity quant, const fcomp::cart fc ) const {
     std::string vfname;  // Dataset name
     std::string vflabel; // Dataset label (for plots)
 
-    grid::tiled_vec3<float> * f = nullptr;
+    grid::tiled2d_vec3<float> * f = nullptr;
 
     switch ( quant ) {
         case quantity::e :
@@ -760,7 +760,7 @@ namespace kernel {
 
 __global__
 void get_energy( 
-    grid::tiled_view<const float3> E_fld, grid::tiled_view<const float3> B_fld,
+    grid::tiled2d_view<const float3> E_fld, grid::tiled2d_view<const float3> B_fld,
     double * const __restrict__ d_energy ) {
 
     const uint2  tile_idx = { blockIdx.x, blockIdx.y };

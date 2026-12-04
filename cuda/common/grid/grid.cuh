@@ -1,9 +1,9 @@
 #pragma once
 
-#include "flat.cuh"         // IWYU pragma: export
-// #include "halo.cuh"         // IWYU pragma: export
-#include "tiled.cuh"        // IWYU pragma: export
+#include "flat2d.cuh"         // IWYU pragma: export
+// #include "halo2d.cuh"         // IWYU pragma: export
+#include "tiled2d.cuh"        // IWYU pragma: export
 
-// #include "tiled_vec3.cuh"   // IWYU pragma: export
-// #include "flat3.cuh"        // IWYU pragma: export
+// #include "tiled2d_vec3.cuh"   // IWYU pragma: export
+// #include "flat2d_xyz.cuh"        // IWYU pragma: export
 

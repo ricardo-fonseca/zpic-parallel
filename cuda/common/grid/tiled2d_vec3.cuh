@@ -1,21 +1,22 @@
 #pragma once
 
-#include "tiled.cuh"
+#include "tiled2d.cuh"
 #include "../core/vec_types.cuh"
+#include "../core/dims.hpp"
 
 namespace grid {
 
 template< typename S >
-using tiled_vec3_view = grid::tiled_view< vec3<S> >;
+using tiled2d_vec3_view = grid::tiled2d_view< vec3<S> >;
 
 namespace kernel {
-namespace tiled_vec3 {
+namespace tiled2d_vec3 {
 
 template< fcomp::cart fc, typename S, typename V >
 __global__
 void gather_fcomp( 
     S * const __restrict__ d_out, unsigned int const out_stride_y,
-    const tiled_view<V> tiles )
+    const tiled2d_view<V> tiles )
 {
     unsigned const tx = blockIdx.x;
     unsigned const ty = blockIdx.y;
@@ -42,7 +43,7 @@ template< fcomp::cart fc, typename S, typename V >
 __global__
 void gather_fcomp( 
     S * const __restrict__ d_out, uint2 const out_stride,
-    const tiled_view<V> tiles )
+    const tiled2d_view<V> tiles )
 {
     unsigned const tx = blockIdx.x;
     unsigned const ty = blockIdx.y;
@@ -72,7 +73,7 @@ void gather(
     S * const __restrict__ out_y, 
     S * const __restrict__ out_z,
     unsigned int const out_stride_y,
-    const tiled_view<V> tiles) {
+    const tiled2d_view<V> tiles) {
 
     unsigned const tx = blockIdx.x;
     unsigned const ty = blockIdx.y;
@@ -103,7 +104,7 @@ void gather(
     S * const __restrict__ out_y, 
     S * const __restrict__ out_z,
     uint2 const out_stride,
-    const tiled_view<V> tiles) {
+    const tiled2d_view<V> tiles) {
 
     unsigned const tx = blockIdx.x;
     unsigned const ty = blockIdx.y;
@@ -134,7 +135,7 @@ void scatter(
     const S * const __restrict__ in_z,
     const T scale,
     const unsigned int in_stride_y,
-    tiled_view<V> tiles) {
+    tiled2d_view<V> tiles) {
 
     unsigned const tx = blockIdx.x;
     unsigned const ty = blockIdx.y;
@@ -165,7 +166,7 @@ void scatter(
     const S * const __restrict__ in_z,
     const T scale,
     const uint2 in_stride,
-    tiled_view<V> tiles) {
+    tiled2d_view<V> tiles) {
 
     unsigned const tx = blockIdx.x;
     unsigned const ty = blockIdx.y;
@@ -188,60 +189,55 @@ void scatter(
     }
 }
 
-} // tiled_vec3 namespace
+} // tiled2d_vec3 namespace
 } // kernel namespace
 
 template < typename S > 
-class tiled_vec3 : public grid::tiled< vec3<S> >
+class tiled2d_vec3 : public grid::tiled2d< vec3<S> >
 {
     private:
 
     using V = vec3<S>;
 
-    using grid::tiled< V > :: local_ntiles;
-    using grid::tiled< V > :: local_tile_start;
-    using grid::tiled< V > :: local_periodic;
-    using grid::tiled< V > :: d_buffer;
-
-    using grid::tiled< V > :: initialize;
+    using grid::tiled2d< V > :: d_buffer;
 
     public:
 
-    using grid::tiled< V > :: part;
-    using grid::tiled< V > :: name;
+    using grid::tiled2d< V > :: name;
 
-    using grid::tiled< V > :: global_ntiles;
-    using grid::tiled< V > :: tile_dims;
-    using grid::tiled< V > :: tile_ext_dims;
+    using grid::tiled2d< V > :: grid_ntiles;
+    using grid::tiled2d< V > :: grid_dims;
+    using grid::tiled2d< V > :: grid_periodic;
+    using grid::tiled2d< V > :: tile_dims;
+    using grid::tiled2d< V > :: tile_ext_dims;
 
-    using grid::tiled< V > :: gc;
-    using grid::tiled< V > :: local_dims;
+    using grid::tiled2d< V > :: gc;
 
-    using grid::tiled< V > :: tile_vol;
+    using grid::tiled2d< V > :: tile_vol;
 
-    using grid::tiled< V > :: tiled;
+    using grid::tiled2d< V > :: tiled2d;
 
-    using grid::tiled< V > :: set;
+    using grid::tiled2d< V > :: set;
 
-    using grid::tiled< V > :: gather;
-    using grid::tiled< V > :: scatter;
-    using grid::tiled< V > :: copy_to_gc_x;
-    using grid::tiled< V > :: copy_to_gc_y;
-    using grid::tiled< V > :: copy_to_gc;
+    using grid::tiled2d< V > :: gather;
+    using grid::tiled2d< V > :: scatter;
+    using grid::tiled2d< V > :: copy_to_gc_x;
+    using grid::tiled2d< V > :: copy_to_gc_y;
+    using grid::tiled2d< V > :: copy_to_gc;
 
-    using grid::tiled< V > :: buffer;
-    using grid::tiled< V > :: tile_data;
-    using grid::tiled< V > :: tile_buffer;
+    using grid::tiled2d< V > :: buffer;
+    using grid::tiled2d< V > :: tile_data;
+    using grid::tiled2d< V > :: tile_buffer;
 
-    using grid::tiled< V > :: view;
-    using grid::tiled< V > :: cview;
+    using grid::tiled2d< V > :: view;
+    using grid::tiled2d< V > :: cview;
     
     /**
      * @brief Gather specific field component values from all tiles
      * 
      * @note
      * The default behavior is to output data into a contiguous array of dimensions 
-     * local_dims.y * local_dims.x. The stride parameter can be used to specify different
+     * grid_dims.y * grid_dims.x. The stride parameter can be used to specify different
      * memory layouts.
      *
      * @param fc            Field component to output
@@ -254,28 +250,28 @@ class tiled_vec3 : public grid::tiled< vec3<S> >
         
         // Default to contiguous memory layout
         if ( stride.x == 0 ) {
-            stride = make_uint2( 1, local_dims.x );
+            stride = make_uint2( 1, grid_dims.x );
         }
 
         // Check that y stride is valid
         assert(( stride.y > 0 ));
 
         dim3 block( 64 );
-        dim3 grid( local_ntiles.x, local_ntiles.y );
+        dim3 grid( grid_ntiles.x, grid_ntiles.y );
 
         if ( stride.x == 1 ) {
             // Optimized versions for x stride == 1
             switch( fc ) {
                 case( fcomp::x ):
-                kernel::tiled_vec3::gather_fcomp<fcomp::x> <<< grid, block >>>
+                kernel::tiled2d_vec3::gather_fcomp<fcomp::x> <<< grid, block >>>
                     (out, stride.y, cview());
                 break;
                 case( fcomp::y ):
-                kernel::tiled_vec3::gather_fcomp<fcomp::y> <<< grid, block >>>
+                kernel::tiled2d_vec3::gather_fcomp<fcomp::y> <<< grid, block >>>
                     (out, stride.y, cview());
                 break;
                 case( fcomp::z ):
-                kernel::tiled_vec3::gather_fcomp<fcomp::z> <<< grid, block >>>
+                kernel::tiled2d_vec3::gather_fcomp<fcomp::z> <<< grid, block >>>
                     (out, stride.y, cview());
                 break;
                 default:
@@ -286,15 +282,15 @@ class tiled_vec3 : public grid::tiled< vec3<S> >
             // Arbitrary x stride
             switch( fc ) {
                 case( fcomp::x ):
-                kernel::tiled_vec3::gather_fcomp<fcomp::x> <<< grid, block >>>
+                kernel::tiled2d_vec3::gather_fcomp<fcomp::x> <<< grid, block >>>
                     (out, stride, cview());
                 break;
                 case( fcomp::y ):
-                kernel::tiled_vec3::gather_fcomp<fcomp::y> <<< grid, block >>>
+                kernel::tiled2d_vec3::gather_fcomp<fcomp::y> <<< grid, block >>>
                     (out, stride, cview());
                 break;
                 case( fcomp::z ):
-                kernel::tiled_vec3::gather_fcomp<fcomp::z> <<< grid, block >>>
+                kernel::tiled2d_vec3::gather_fcomp<fcomp::z> <<< grid, block >>>
                     (out, stride, cview());
                 break;
                 default:
@@ -302,7 +298,7 @@ class tiled_vec3 : public grid::tiled< vec3<S> >
             }
         }
 
-        return local_dims.x * local_dims.y;
+        return grid_dims.x * grid_dims.y;
     }
 
     /**
@@ -329,25 +325,25 @@ class tiled_vec3 : public grid::tiled< vec3<S> >
 
         // Default to contiguous memory layout
         if ( stride.x == 0 ) {
-            stride = make_uint2( 1, local_dims.x );
+            stride = make_uint2( 1, grid_dims.x );
         }
 
         // Check that y stride is valid
         assert(( stride.y > 0 ));
 
         dim3 block( 64 );
-        dim3 grid( local_ntiles.x, local_ntiles.y );
+        dim3 grid( grid_ntiles.x, grid_ntiles.y );
 
         if ( stride.x == 1 ) {
-            kernel::tiled_vec3::gather <<< grid, block >>> 
+            kernel::tiled2d_vec3::gather <<< grid, block >>> 
                 ( out_x, out_y, out_z, stride.y, cview() );
         } else {
             // Arbitrary x stride
-            kernel::tiled_vec3::gather <<< grid, block >>> 
+            kernel::tiled2d_vec3::gather <<< grid, block >>> 
                 ( out_x, out_y, out_z, stride, cview() );
         }
 
-        return local_dims.x * local_dims.y;
+        return grid_dims.x * grid_dims.y;
     }
 
     /**
@@ -373,28 +369,28 @@ class tiled_vec3 : public grid::tiled< vec3<S> >
 
         // Default to contiguous memory layout
         if ( stride.x == 0 ) {
-            stride = make_uint2( 1, local_dims.x );
+            stride = make_uint2( 1, grid_dims.x );
         }
 
         // Check that y stride is valid
         assert(( stride.y > 0 ));
 
         dim3 block( 64 );
-        dim3 grid( local_ntiles.x, local_ntiles.y );
+        dim3 grid( grid_ntiles.x, grid_ntiles.y );
 
         if ( stride.x == 1 ) {
-            kernel::tiled_vec3::scatter <<< grid, block >>> 
+            kernel::tiled2d_vec3::scatter <<< grid, block >>> 
                 ( in_x, in_y, in_z, scale, stride.y, view() );
         } else {
             // Arbitrary x stride
-            kernel::tiled_vec3::scatter <<< grid, block >>> 
+            kernel::tiled2d_vec3::scatter <<< grid, block >>> 
                 ( in_x, in_y, in_z, scale, stride, view() );
         }
 
         // Update guard cell values
         copy_to_gc();
 
-        return local_dims.x * local_dims.y;
+        return grid_dims.x * grid_dims.y;
     }
 
 
@@ -413,11 +409,11 @@ class tiled_vec3 : public grid::tiled< vec3<S> >
 
         // Fill in grid dimensions
         metadata.ndims = 2;
-        metadata.count[0] = global_ntiles.x * tile_dims.x;
-        metadata.count[1] = global_ntiles.y * tile_dims.y;
+        metadata.count[0] = grid_dims.x;
+        metadata.count[1] = grid_dims.y;
 
         // Allocate buffer on host to gather data
-        const std::size_t bsize = static_cast<std::size_t>(local_dims.x) * local_dims.y;
+        const std::size_t bsize = static_cast<std::size_t>(grid_dims.x) * grid_dims.y;
         S2 * d_data = gpu::device::malloc<S2>( bsize );
         S2 * h_data = gpu::host::malloc<S2>( bsize );
 
@@ -427,18 +423,8 @@ class tiled_vec3 : public grid::tiled< vec3<S> >
         gpu::device::memcpy_tohost( h_data, d_data, bsize );
         gpu::device::free( d_data );
 
-
-        // Information on local chunk of grid data
-        zdf::chunk chunk;
-        chunk.count[0] = local_dims.x;
-        chunk.count[1] = local_dims.y;
-        chunk.start[0] = local_tile_start.x * tile_dims.x;
-        chunk.start[1] = local_tile_start.y * tile_dims.y;
-        chunk.stride[0] = chunk.stride[1] = 1;
-        chunk.data = (void *) h_data;
-
         // Save data
-        zdf::save_grid<S2>( chunk, metadata, iter, path, part.get_comm() );
+        zdf::save_grid<S2>( h_data, metadata, iter, path );
 
         gpu::host::free( h_data );
     }
@@ -447,7 +433,7 @@ class tiled_vec3 : public grid::tiled< vec3<S> >
     void save( const enum fcomp::cart fc, const std::string & filename ) {
         
         // Allocate buffers on host and device to gather data
-        const std::size_t bsize = local_dims.x * local_dims.y;
+        const std::size_t bsize = static_cast<std::size_t>(grid_dims.x) * grid_dims.y;
         S2 * h_data = gpu::host::malloc<S2>( bsize );
         S2 * d_data = gpu::device::malloc<S2>( bsize );
 
@@ -458,12 +444,10 @@ class tiled_vec3 : public grid::tiled< vec3<S> >
         gpu::device::memcpy_tohost( h_data, d_data, bsize );
         gpu::device::free( d_data );
 
-        uint64_t global[2] = { global_ntiles.x * tile_dims.x, global_ntiles.y * tile_dims.y };
-        uint64_t start[2]  = { local_tile_start.x * tile_dims.x, local_tile_start.y * tile_dims.y };
-        uint64_t local[2]  = { local_dims.x, local_dims.y };
+        uint64_t dims[2] = { grid_dims.x, grid_dims.y };
 
         // Save data
-        zdf::save_grid( h_data, 2, global, start, local, name + "-" + fcomp::name(fc), filename, part.get_comm() );
+        zdf::save_grid( h_data, 2, dims, name + "-" + fcomp::name(fc), filename );
 
         // Free remaining temporary buffer 
         gpu::host::free( h_data );

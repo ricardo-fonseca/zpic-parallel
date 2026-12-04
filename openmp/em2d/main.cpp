@@ -30,7 +30,7 @@ void test_grid( void ) {
 
     int2 periodic{1,1};
 
-    grid::tiled<float> data( ntiles, tile_dims, gc, periodic );
+    grid::tiled2d<float> data( ntiles, tile_dims, gc, periodic );
 
     std::cout << "Setting values...\n";
 
@@ -74,7 +74,7 @@ void test_vec3grid( ) {
     std::cout << ansi::bold;
     std::cout << "Running test_grid()\n";
     std::cout << ansi::reset;
-    std::cout << "Declaring test_vec3grid::tiled<float> data...\n";
+    std::cout << "Declaring test_vec3grid::tiled2d<float> data...\n";
 
     const uint2 ntiles = { 8, 8 };
     const uint2 tile_dims = { 16,16 };
@@ -85,7 +85,7 @@ void test_vec3grid( ) {
 
     int2 periodic{1,1};
 
-    grid::tiled_vec3< float > data( ntiles, tile_dims, gc, periodic );
+    grid::tiled2d_vec3< float > data( ntiles, tile_dims, gc, periodic );
 
     // Set zero
     // data.zero( );

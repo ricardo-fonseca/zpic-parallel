@@ -16,7 +16,7 @@ namespace kernel {
  */
 __global__
 void charge_bcx( 
-    const grid::tiled_view<float> rho_grid,
+    const grid::tiled2d_view<float> rho_grid,
     const charge::bc_type local_bc ) {
 
     int bnd_x = blockIdx.x;
@@ -79,7 +79,7 @@ void charge_bcx(
  */
 __global__
 void charge_bcy( 
-    const grid::tiled_view<float> rho_grid,
+    const grid::tiled2d_view<float> rho_grid,
     const charge::bc_type local_bc ) {
 
     int tile_idx_x = blockIdx.x;
@@ -203,8 +203,8 @@ void charge::save( const quantity quant ) {
     std::string name = "rho";      // Dataset name
     std::string label = "\\rho";    // Dataset label (for plots)
 
-    grid::tiled<float> * f = nullptr;
-    grid::flat<charge::complex_t> * cf = nullptr;
+    grid::tiled2d<float> * f = nullptr;
+    grid::flat2d<charge::complex_t> * cf = nullptr;
 
     switch (quant) {
         case quantity::rho :

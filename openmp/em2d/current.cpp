@@ -177,7 +177,7 @@ void upper_conducting( float3 * const p, int const s, current::bc::type const ty
  */
 void current_bcx(
     unsigned bnd_x, unsigned tile_idx_y,
-    const grid::tiled_view<float3> J_grid,
+    const grid::tiled2d_view<float3> J_grid,
     const current::bc_type bc,
     const bool fold ) {
 
@@ -234,7 +234,7 @@ void current_bcx(
  */
 void current_bcy( 
     unsigned bnd_y, unsigned tile_idx_x,
-    const grid::tiled_view<float3> J_grid,
+    const grid::tiled2d_view<float3> J_grid,
     const current::bc_type bc,
     const bool fold ) {
 

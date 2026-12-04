@@ -9,7 +9,7 @@
 #include "parallel/partition.hpp"
 #include "util/complex.hpp"
 
-#include "grid/tiled.cuh"
+#include "grid/tiled2d.cuh"
 
 namespace cyl_modes {
 
@@ -30,9 +30,9 @@ namespace cyl_modes {
  *       classes (charge, current, emf).
  *
  * @tparam T        Base type (float or double)
- * @tparam Grid     Mode grid template, defaults to grid::tiled
+ * @tparam Grid     Mode grid template, defaults to grid::tiled2d
  */
-template < class T, template< class > class Grid = grid::tiled >
+template < class T, template< class > class Grid = grid::tiled2d >
 class tiled {
 
     public:
@@ -328,7 +328,7 @@ class tiled {
      * @param a             Kernel value a
      * @param b             Kernel value b
      * @param c             Kernel value c
-     * @param upper_ext     (optional) see grid::tiled::kernel3_x
+     * @param upper_ext     (optional) see grid::tiled2d::kernel3_x
      */
     template < typename S >
     void kernel3_x( S const a, S const b, S const c, bool const upper_ext = false ) {
@@ -345,7 +345,7 @@ class tiled {
      * @param a             Kernel value a
      * @param b             Kernel value b
      * @param c             Kernel value c
-     * @param upper_ext     (optional) see grid::tiled::kernel3_y
+     * @param upper_ext     (optional) see grid::tiled2d::kernel3_y
      */
     template < typename S >
     void kernel3_y( S const a, S const b, S const c, bool const upper_ext = false ) {
@@ -362,7 +362,7 @@ class tiled {
      * @param a             Kernel value a
      * @param b             Kernel value b
      * @param c             Kernel value c
-     * @param upper_ext     (optional) see grid::tiled::kernel3_xy
+     * @param upper_ext     (optional) see grid::tiled2d::kernel3_xy
      */
     template < typename S >
     void kernel3_xy( S const a, S const b, S const c, bool const upper_ext = false ) {

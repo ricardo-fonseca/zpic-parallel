@@ -1,53 +1,53 @@
 #pragma once
 
-#include "tiled.hpp"
+#include "tiled2d.hpp"
 #include "../core/vec_types.hpp"
 #include "../core/dims.hpp"
 
 namespace grid {
 
 template< typename S >
-using tiled_vec3_view = grid::tiled_view< vec3<S> >;
+using tiled2d_vec3_view = grid::tiled2d_view< vec3<S> >;
 
 template < typename S > 
-class tiled_vec3 : public grid::tiled< vec3<S> >
+class tiled2d_vec3 : public grid::tiled2d< vec3<S> >
 {
     private:
 
     using V = vec3<S>;
 
-    using grid::tiled< V > :: d_buffer;
+    using grid::tiled2d< V > :: d_buffer;
 
     public:
 
-    using grid::tiled< V > :: name;
+    using grid::tiled2d< V > :: name;
 
-    using grid::tiled< V > :: grid_ntiles;
-    using grid::tiled< V > :: grid_dims;
-    using grid::tiled< V > :: grid_periodic;
-    using grid::tiled< V > :: tile_dims;
-    using grid::tiled< V > :: tile_ext_dims;
+    using grid::tiled2d< V > :: grid_ntiles;
+    using grid::tiled2d< V > :: grid_dims;
+    using grid::tiled2d< V > :: grid_periodic;
+    using grid::tiled2d< V > :: tile_dims;
+    using grid::tiled2d< V > :: tile_ext_dims;
 
-    using grid::tiled< V > :: gc;
+    using grid::tiled2d< V > :: gc;
 
-    using grid::tiled< V > :: tile_vol;
+    using grid::tiled2d< V > :: tile_vol;
 
-    using grid::tiled< V > :: tiled;
+    using grid::tiled2d< V > :: tiled2d;
 
-    using grid::tiled< V > :: set;
+    using grid::tiled2d< V > :: set;
 
-    using grid::tiled< V > :: gather;
-    using grid::tiled< V > :: scatter;
-    using grid::tiled< V > :: copy_to_gc_x;
-    using grid::tiled< V > :: copy_to_gc_y;
-    using grid::tiled< V > :: copy_to_gc;
+    using grid::tiled2d< V > :: gather;
+    using grid::tiled2d< V > :: scatter;
+    using grid::tiled2d< V > :: copy_to_gc_x;
+    using grid::tiled2d< V > :: copy_to_gc_y;
+    using grid::tiled2d< V > :: copy_to_gc;
 
-    using grid::tiled< V > :: buffer;
-    using grid::tiled< V > :: tile_data;
-    using grid::tiled< V > :: tile_buffer;
+    using grid::tiled2d< V > :: buffer;
+    using grid::tiled2d< V > :: tile_data;
+    using grid::tiled2d< V > :: tile_buffer;
 
-    using grid::tiled< V > :: view;
-    using grid::tiled< V > :: cview;
+    using grid::tiled2d< V > :: view;
+    using grid::tiled2d< V > :: cview;
 
     /**
      * @brief Gather specific field component values from all tiles

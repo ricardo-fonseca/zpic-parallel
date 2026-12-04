@@ -1,7 +1,7 @@
 #include "laser.hpp"
 
 
-#include "grid/fft.hpp"
+#include "grid/fft2d.hpp"
 #include "filter.hpp"
 #include "parallel/mpi.hpp"
 
@@ -70,7 +70,7 @@ namespace {
 /**
  * @brief Get cell size from box size and global grid dimensions
  */
-float2 cell_size( const grid::tiled_vec3<float> & E, const float2 box ) {
+float2 cell_size( const grid::tiled2d_vec3<float> & E, const float2 box ) {
     return make_float2(
         box.x / E.get_global_dims().x,
         box.y / E.get_global_dims().y
@@ -144,8 +144,8 @@ float2 laser::pulse::get_polarization() const {
  */
 int laser::pulse::add( emf & emf ) const {
 
-    grid::tiled_vec3<float> tmp_E( emf.E -> global_ntiles, emf.E -> tile_dims, emf.E -> gc, emf.E -> part );
-    grid::tiled_vec3<float> tmp_B( emf.B -> global_ntiles, emf.B -> tile_dims, emf.B -> gc, emf.B -> part );
+    grid::tiled2d_vec3<float> tmp_E( emf.E -> global_ntiles, emf.E -> tile_dims, emf.E -> gc, emf.E -> part );
+    grid::tiled2d_vec3<float> tmp_B( emf.B -> global_ntiles, emf.B -> tile_dims, emf.B -> gc, emf.B -> part );
 
     // Get laser fields
     int ierr = launch( tmp_E, tmp_B, emf.box );
@@ -197,7 +197,7 @@ int laser::pulse::add( emf & emf ) const {
  * @param box   Box size
  * @return      Returns 0 on success
  */
-int laser::plane_wave::launch( grid::tiled_vec3<float>& E, grid::tiled_vec3<float>& B, float2 box ) const {
+int laser::plane_wave::launch( grid::tiled2d_vec3<float>& E, grid::tiled2d_vec3<float>& B, float2 box ) const {
 
     validate();
 
@@ -299,7 +299,7 @@ inline float gauss_phase( const float omega0, const float W0, const float z, con
  * @param dx    Cell size
  * @return      Returns 0 on success, -1 on error (invalid laser parameters)
  */
-int laser::gaussian::launch(grid::tiled_vec3<float>& E, grid::tiled_vec3<float>& B, const float2 box ) const 
+int laser::gaussian::launch(grid::tiled2d_vec3<float>& E, grid::tiled2d_vec3<float>& B, const float2 box ) const 
 {
 
     validate();
@@ -362,7 +362,7 @@ int laser::gaussian::launch(grid::tiled_vec3<float>& E, grid::tiled_vec3<float>&
  * @brief 
  * 
  */
-int laser::gaussian::lon_x( grid::flat3<laser::complex_t> & fld, const float2 dk ) const {
+int laser::gaussian::lon_x( grid::flat2d_xyz<laser::complex_t> & fld, const float2 dk ) const {
 
     em2ds::lon_x( 
         fld.x(), fld.y(), 

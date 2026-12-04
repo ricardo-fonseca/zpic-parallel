@@ -2,8 +2,8 @@
 #include <iostream>
 
 #include "core/gpu.cuh"
-#include "grid/tiled.cuh"
-#include "grid/tiled_vec3.cuh"
+#include "grid/tiled2d.cuh"
+#include "grid/tiled2d_vec3.cuh"
 
 #include "util/term.hpp"
 
@@ -17,7 +17,7 @@ namespace kernel {
 
 __global__
 void test_tiled( 
-    grid::tiled_view<float> tiles,
+    grid::tiled2d_view<float> tiles,
     uint2 const ntiles )
 {
     const uint2  tile_idx = { blockIdx.x, blockIdx.y };
@@ -54,7 +54,7 @@ void test_tiled_grid( void ) {
 
     int2 periodic{1,1};
 
-    grid::tiled<float> data( ntiles, tile_dims, gc, periodic );
+    grid::tiled2d<float> data( ntiles, tile_dims, gc, periodic );
     data.name = "Test grid";
 
     std::cout << "Setting values...\n";
@@ -92,7 +92,7 @@ namespace kernel {
 
 __global__
 void test_vec3( 
-    grid::tiled_vec3_view<float> tiles,
+    grid::tiled2d_vec3_view<float> tiles,
     uint2 const ntiles )
 {
     const uint2  tile_idx = { blockIdx.x, blockIdx.y };
@@ -127,7 +127,7 @@ void test_tiled_vec3_grid( ) {
 
     int2 periodic{1,1};
 
-    grid::tiled_vec3< float > data( ntiles, tile_dims, gc, periodic );
+    grid::tiled2d_vec3< float > data( ntiles, tile_dims, gc, periodic );
 
     // Set zero
     data.zero( );

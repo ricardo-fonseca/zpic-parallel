@@ -20,7 +20,7 @@ namespace grid {
  * @tparam T    grid datatype
  */
 template <class T>
-class halo{
+class halo2d{
 
     protected:
 
@@ -54,7 +54,7 @@ class halo{
      * @param gc            Number of guard cells
      * @param periodic      Periodic boundaries
      */
-    halo( uint2 const dims, bounds_2d<unsigned int> const gc, int2 const periodic ):
+    halo2d( uint2 const dims, bounds_2d<unsigned int> const gc, int2 const periodic ):
         grid_dims( dims ),
         grid_periodic( periodic ),
         d_buffer( nullptr ), 
@@ -79,8 +79,8 @@ class halo{
      * @param dims          Grid dimensions
      * @param periodic      Periodic boundaries
      */
-    halo( uint2 const dims, int2 const periodic ) :
-        halo( dims, bounds_2d<unsigned int>{0}, periodic ) { }
+    halo2d( uint2 const dims, int2 const periodic ) :
+        halo2d( dims, bounds_2d<unsigned int>{0}, periodic ) { }
 
     /**
      * @brief Move constructor
@@ -91,7 +91,7 @@ class halo{
      *
      * @param other     Source grid (will be left empty)
      */
-    halo( halo && other ) noexcept :
+    halo2d( halo2d && other ) noexcept :
         grid_dims( other.grid_dims ),
         grid_ext_dims( other.grid_ext_dims ),
         grid_periodic( other.grid_periodic ),
@@ -108,7 +108,7 @@ class halo{
      * @brief Destroy the basic grid object
      * 
      */
-    ~halo() {
+    ~halo2d() {
         if ( d_buffer != nullptr ) memory::free( d_buffer );
     }
 
@@ -116,13 +116,13 @@ class halo{
      * @brief Delete default copy constructor
      * 
      */
-    halo(const halo&) = delete;
+    halo2d(const halo2d&) = delete;
 
     /**
      * @brief Delete default copy constructor
      * 
      */
-    halo& operator=(const halo&) = delete;
+    halo2d& operator=(const halo2d&) = delete;
 
     /**
      * @brief Get a pointer to the data buffer
@@ -182,7 +182,7 @@ class halo{
      * @param obj 
      * @return std::ostream& 
      */
-    friend std::ostream& operator<<(std::ostream& os, const halo<T>& obj) {
+    friend std::ostream& operator<<(std::ostream& os, const halo2d<T>& obj) {
         return os << obj.name << '{' << obj.grid_dims << '}';
     }
 
@@ -212,7 +212,7 @@ class halo{
      * 
      * @param rhs         Other object to add
      */
-    void add( const halo<T> &rhs ) {
+    void add( const halo2d<T> &rhs ) {
         if ( rhs.grid_ext_dims != grid_ext_dims ) {
             util::fatal( 
                 "add(): incompatible grid sizes (" + name + ": " + to_string(grid_ext_dims) +
@@ -231,7 +231,7 @@ class halo{
      * @param rhs           Other grid to add
      * @return halo<T>& 
      */
-    halo<T>& operator+=(const halo<T>& rhs) {
+    halo2d<T>& operator+=(const halo2d<T>& rhs) {
         add( rhs );
         return *this;
     }

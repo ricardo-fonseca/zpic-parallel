@@ -6,7 +6,7 @@
 #include <string>
 
 #include "core/gpu.cuh"
-#include "grid/tiled.cuh"
+#include "grid/tiled2d.cuh"
 #include "util/memory.cuh"
 #include "util/error.hpp"
 
@@ -363,8 +363,8 @@ inline void dep_charge( float * const __restrict__ rho, const int ystride, int2 
 __global__ __launch_bounds__(opt_move_block)
 void move_deposit(
     part2d::particles_view const part,
-    grid::tiled_view<float3> current,
-    grid::tiled_view<float> charge,
+    grid::tiled2d_view<float3> current,
+    grid::tiled2d_view<float> charge,
     float2 const dt_dx, float const q,
     unsigned long long * const __restrict__ d_nmove ) 
 {
@@ -496,7 +496,7 @@ template < species::pusher type >
 __global__ __launch_bounds__(opt_push_block)
 void push ( 
     part2d::particles_view const part,
-    grid::tiled_view<float3> const E_grid, grid::tiled_view<float3> const B_grid,
+    grid::tiled2d_view<float3> const E_grid, grid::tiled2d_view<float3> const B_grid,
     float const alpha, double * __restrict__ d_energy )
 {
     const int2 tile_idx = make_int2( blockIdx.x, blockIdx.y );
@@ -803,7 +803,7 @@ void species::process_bc() {
  * @param current   current grid
  * @param charge    charge grid
  */
-void species::move( grid::tiled_vec3<float> & J, grid::tiled<float> & rho )
+void species::move( grid::tiled2d_vec3<float> & J, grid::tiled2d<float> & rho )
 {
     const float2 dt_dx = make_float2(
         dt / dx.x,
@@ -933,7 +933,7 @@ void species::move( )
  * @param E     Electric field
  * @param B     Magnetic field
  */
-void species::push( grid::tiled_vec3<float> & E, grid::tiled_vec3<float> & B )
+void species::push( grid::tiled2d_vec3<float> & E, grid::tiled2d_vec3<float> & B )
 {
     const float alpha = 0.5 * dt / m_q;
     
@@ -979,7 +979,7 @@ namespace kernel {
 __global__
 void dep_charge_all(
     part2d::particles_view const part, const float q, 
-    grid::tiled_view<float> charge )
+    grid::tiled2d_view<float> charge )
 {
     const int2 tile_idx = make_int2( blockIdx.x, blockIdx.y );
     const uint2 ntiles  = part.grid_ntiles;
@@ -1031,7 +1031,7 @@ void dep_charge_all(
  * 
  * @param charge    Charge density grid
  */
-void species::deposit_charge( grid::tiled<float> &charge ) const {
+void species::deposit_charge( grid::tiled2d<float> &charge ) const {
 
     dim3 grid( particles -> get_grid_ntiles().x, particles -> get_grid_ntiles().y );
     auto block = 64;
@@ -1241,7 +1241,7 @@ void species::save_charge() const {
     gc.y = {0,1};
 
     // Deposit charge on device
-    grid::tiled<float> charge( particles -> get_grid_ntiles(), particles -> get_tile_dims(), gc, particles -> get_periodic() );
+    grid::tiled2d<float> charge( particles -> get_grid_ntiles(), particles -> get_tile_dims(), gc, particles -> get_periodic() );
 
     charge.zero();
 

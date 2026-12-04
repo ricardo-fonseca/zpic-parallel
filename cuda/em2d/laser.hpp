@@ -130,7 +130,7 @@ class pulse {
      * @param box   Box size (simulation units)
      * @return      Returns 0 on success
      */
-    virtual int launch( grid::tiled_vec3<float>& E, grid::tiled_vec3<float>& B, const float2 box ) const = 0;
+    virtual int launch( grid::tiled2d_vec3<float>& E, grid::tiled2d_vec3<float>& B, const float2 box ) const = 0;
 
     /**
      * @brief Sets longitudinal component
@@ -142,7 +142,7 @@ class pulse {
      * @param dx    Cell size in real space
      * @return int  Returns 0 on success
      */
-    virtual int lon_x( grid::tiled_vec3<float> & E, grid::tiled_vec3<float> & B, float2 dx ) const = 0;
+    virtual int lon_x( grid::tiled2d_vec3<float> & E, grid::tiled2d_vec3<float> & B, float2 dx ) const = 0;
 
     /**
      * @brief Adds a new laser pulse onto an EMF object
@@ -164,10 +164,10 @@ class plane_wave : public pulse {
     public:
     plane_wave() : pulse() {};
 
-    int launch( grid::tiled_vec3<float> & E, grid::tiled_vec3<float>& B, const float2 box ) const override;
+    int launch( grid::tiled2d_vec3<float> & E, grid::tiled2d_vec3<float>& B, const float2 box ) const override;
 
     // No need to set longitudinal field on plane wave
-    int lon_x( grid::tiled_vec3<float> & E, grid::tiled_vec3<float> & B, float2 dx ) const override { return 0; }; 
+    int lon_x( grid::tiled2d_vec3<float> & E, grid::tiled2d_vec3<float> & B, float2 dx ) const override { return 0; }; 
 
     /**
      * @brief Stream extraction
@@ -201,8 +201,8 @@ class gaussian : public pulse {
     gaussian() : pulse(), W0(0), focus(0), axis(0) {};
 
     void validate() const override;
-    int launch( grid::tiled_vec3<float> & E, grid::tiled_vec3<float> & B, const float2 box ) const override;
-    int lon_x( grid::tiled_vec3<float> & E, grid::tiled_vec3<float> & B, float2 dx ) const override;
+    int launch( grid::tiled2d_vec3<float> & E, grid::tiled2d_vec3<float> & B, const float2 box ) const override;
+    int lon_x( grid::tiled2d_vec3<float> & E, grid::tiled2d_vec3<float> & B, float2 dx ) const override;
 
     /**
      * @brief Stream extraction

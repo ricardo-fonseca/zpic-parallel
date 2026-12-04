@@ -3,7 +3,7 @@
 #include "core/vec_types.hpp"
 #include "core/bounds.hpp"
 
-#include "grid/tiled_vec3.hpp"
+#include "grid/tiled2d_vec3.hpp"
 #include "util/error.hpp"
 #include "moving_window.hpp"
 #include "current.hpp"
@@ -159,9 +159,9 @@ class emf {
     public:
 
     /// @brief Electric field
-    grid::tiled_vec3<float> * E = nullptr;
+    grid::tiled2d_vec3<float> * E = nullptr;
     /// @brief Magnetic field
-    grid::tiled_vec3<float> * B = nullptr;
+    grid::tiled2d_vec3<float> * B = nullptr;
     /// @brief Simulation box size
     const float2 box;
 
@@ -195,10 +195,10 @@ class emf {
         gc.x = {1,2};
         gc.y = {1,2};
 
-        E = new grid::tiled_vec3<float> ( ntiles, tile_dims, gc, periodic );
+        E = new grid::tiled2d_vec3<float> ( ntiles, tile_dims, gc, periodic );
         E -> name = "Electric field";
 
-        B = new grid::tiled_vec3<float> ( ntiles, tile_dims, gc, periodic );
+        B = new grid::tiled2d_vec3<float> ( ntiles, tile_dims, gc, periodic );
         B -> name = "Magnetic field";
 
          // Zero fields

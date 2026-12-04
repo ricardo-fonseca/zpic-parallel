@@ -1,14 +1,14 @@
 #pragma once
 
 #include "cyl3.cuh"
-#include "grid/tiled.cuh"
+#include "grid/tiled2d.cuh"
 #include "core/dims.hpp"
 #include "util/error.hpp"
 
 namespace grid {
 
 template< typename S >
-using tiled_cyl3_view = grid::tiled_view< cyl3<S> >;
+using tiled_cyl3_view = grid::tiled2d_view< cyl3<S> >;
 
 namespace kernel {
 namespace tiled_cyl3 {
@@ -27,7 +27,7 @@ template< fcomp::cyl fc, typename S, typename V >
 __global__
 void gather_fcomp(
     S * const __restrict__ d_out, unsigned int const out_stride_y,
-    const tiled_view<V> tiles )
+    const tiled2d_view<V> tiles )
 {
     unsigned const tx = blockIdx.x;
     unsigned const ty = blockIdx.y;
@@ -65,7 +65,7 @@ template< fcomp::cyl fc, typename S, typename V >
 __global__
 void gather_fcomp(
     S * const __restrict__ d_out, uint2 const out_stride,
-    const tiled_view<V> tiles )
+    const tiled2d_view<V> tiles )
 {
     unsigned const tx = blockIdx.x;
     unsigned const ty = blockIdx.y;
@@ -100,7 +100,7 @@ void gather(
     S * const __restrict__ out_r,
     S * const __restrict__ out_th,
     unsigned int const out_stride_y,
-    const tiled_view<V> tiles )
+    const tiled2d_view<V> tiles )
 {
     unsigned const tx = blockIdx.x;
     unsigned const ty = blockIdx.y;
@@ -135,7 +135,7 @@ void gather(
     S * const __restrict__ out_r,
     S * const __restrict__ out_th,
     uint2 const out_stride,
-    const tiled_view<V> tiles )
+    const tiled2d_view<V> tiles )
 {
     unsigned const tx = blockIdx.x;
     unsigned const ty = blockIdx.y;
@@ -175,7 +175,7 @@ void scatter(
     const S * const __restrict__ in_th,
     const T scale,
     const unsigned int in_stride_y,
-    tiled_view<V> tiles )
+    tiled2d_view<V> tiles )
 {
     unsigned const tx = blockIdx.x;
     unsigned const ty = blockIdx.y;
@@ -212,7 +212,7 @@ void scatter(
     const S * const __restrict__ in_th,
     const T scale,
     const uint2 in_stride,
-    tiled_view<V> tiles )
+    tiled2d_view<V> tiles )
 {
     unsigned const tx = blockIdx.x;
     unsigned const ty = blockIdx.y;
@@ -252,7 +252,7 @@ void scatter(
  *              util::complex128
  */
 template < typename S >
-class tiled_cyl3 : public grid::tiled< cyl3<S> >
+class tiled_cyl3 : public grid::tiled2d< cyl3<S> >
 {
     private:
 
@@ -294,33 +294,33 @@ class tiled_cyl3 : public grid::tiled< cyl3<S> >
 
     public:
 
-    // Public in grid::tiled, listed for unqualified use and to un-hide
+    // Public in grid::tiled2d, listed for unqualified use and to un-hide
     // the base class gather() / scatter() overloads
-    using grid::tiled< V > :: name;
+    using grid::tiled2d< V > :: name;
 
-    using grid::tiled< V > :: grid_ntiles;
-    using grid::tiled< V > :: grid_dims;
-    using grid::tiled< V > :: grid_periodic;
-    using grid::tiled< V > :: tile_dims;
-    using grid::tiled< V > :: tile_ext_dims;
+    using grid::tiled2d< V > :: grid_ntiles;
+    using grid::tiled2d< V > :: grid_dims;
+    using grid::tiled2d< V > :: grid_periodic;
+    using grid::tiled2d< V > :: tile_dims;
+    using grid::tiled2d< V > :: tile_ext_dims;
 
-    using grid::tiled< V > :: gc;
-    using grid::tiled< V > :: tile_vol;
+    using grid::tiled2d< V > :: gc;
+    using grid::tiled2d< V > :: tile_vol;
 
-    using grid::tiled< V > :: set;
+    using grid::tiled2d< V > :: set;
 
-    using grid::tiled< V > :: gather;
-    using grid::tiled< V > :: scatter;
-    using grid::tiled< V > :: copy_to_gc_x;
-    using grid::tiled< V > :: copy_to_gc_y;
-    using grid::tiled< V > :: copy_to_gc;
+    using grid::tiled2d< V > :: gather;
+    using grid::tiled2d< V > :: scatter;
+    using grid::tiled2d< V > :: copy_to_gc_x;
+    using grid::tiled2d< V > :: copy_to_gc_y;
+    using grid::tiled2d< V > :: copy_to_gc;
 
-    using grid::tiled< V > :: buffer;
-    using grid::tiled< V > :: tile_data;
-    using grid::tiled< V > :: tile_buffer;
+    using grid::tiled2d< V > :: buffer;
+    using grid::tiled2d< V > :: tile_data;
+    using grid::tiled2d< V > :: tile_buffer;
 
-    using grid::tiled< V > :: view;
-    using grid::tiled< V > :: cview;
+    using grid::tiled2d< V > :: view;
+    using grid::tiled2d< V > :: cview;
 
     /**
      * @brief Construct a new tiled_cyl3 object with guard cells
@@ -332,7 +332,7 @@ class tiled_cyl3 : public grid::tiled< cyl3<S> >
      */
     tiled_cyl3( uint2 const grid_ntiles, uint2 const tile_dims,
         bounds_2d<unsigned int> const gc, int2 const periodic ) :
-        grid::tiled< V >( grid_ntiles, tile_dims, gc, periodic )
+        grid::tiled2d< V >( grid_ntiles, tile_dims, gc, periodic )
     {
         validate_cylindrical();
     }
@@ -346,7 +346,7 @@ class tiled_cyl3 : public grid::tiled< cyl3<S> >
      */
     tiled_cyl3( uint2 const grid_ntiles, uint2 const tile_dims,
         int2 const periodic ) :
-        grid::tiled< V >( grid_ntiles, tile_dims, periodic )
+        grid::tiled2d< V >( grid_ntiles, tile_dims, periodic )
     {
         validate_cylindrical();
     }

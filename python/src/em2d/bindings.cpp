@@ -285,7 +285,7 @@ NB_MODULE(_core, m) {
                 const int2 periodic = make_int2(
                     bc.x.lower == em2d::species::bc::periodic,
                     bc.y.lower == em2d::species::bc::periodic );
-                grid::tiled<float> charge( s.get_grid_ntiles(), s.get_tile_dims(), gc, periodic );
+                grid::tiled2d<float> charge( s.get_grid_ntiles(), s.get_tile_dims(), gc, periodic );
                 charge.zero();
                 s.deposit_charge( charge );
                 charge.add_from_gc();

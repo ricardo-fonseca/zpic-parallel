@@ -13,11 +13,11 @@
 #include "../parallel/parallel.hpp"
 #include "zdf-parallel.hpp"
 
-#include "tiled.hpp"
-#include "flat.hpp"
+#include "tiled2d.hpp"
+#include "flat2d.hpp"
 
-#include "tiled_vec3.hpp"
-#include "flat3.hpp"
+#include "tiled2d_vec3.hpp"
+#include "flat2d_xyz.hpp"
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -372,7 +372,7 @@ class fft_plan {
      * @param type      Transform type (r2c/c2r)
      * @param flag      Planning-rigor flag for creating the plan
      */
-    fft_plan( const grid::tiled<float> & source, const kind type, const plan::rigor flag ):
+    fft_plan( const grid::tiled2d<float> & source, const kind type, const plan::rigor flag ):
         fft_plan( source.get_global_dims(), source.get_part(), type, flag ) {
 
         // Verify that the FFT partition matches the source partition
@@ -381,13 +381,13 @@ class fft_plan {
     }
 
     /**
-     * @brief Construct a new fft plan object from a tiled_vec3 grid source
+     * @brief Construct a new fft plan object from a tiled2d_vec3 grid source
      * 
      * @param source    Tiled grid source
      * @param type      Transform type (r2c/c2r)
      * @param flag      Planning-rigor flag for creating the plan
      */
-    fft_plan( const grid::tiled_vec3<float> & source, const kind type, const plan::rigor flag ):
+    fft_plan( const grid::tiled2d_vec3<float> & source, const kind type, const plan::rigor flag ):
         fft_plan( source.get_global_dims(), source.get_part(), type, flag ) {
 
         // Verify that the FFT partition matches the source partition
@@ -445,9 +445,9 @@ class fft_plan {
      * @note The grid references the real space partition (not the plan), so
      *       it may outlive the plan
      * 
-     * @return grid::flat<complex_t> 
+     * @return grid::flat2d<complex_t> 
      */
-    inline grid::flat<complex_t> kspace_grid( ) const {
+    inline grid::flat2d<complex_t> kspace_grid( ) const {
 
         // Build buffer destructor
         auto release = [ ] ( complex_t * p ){ 
@@ -455,7 +455,7 @@ class fft_plan {
         };
 
         // Build flat grid object
-        return grid::flat<complex_t> ( 
+        return grid::flat2d<complex_t> ( 
             ::grid::fft::global_kdims( global_dims ), local_kdims, local_kstart, part, 
             kspace_buffer(), capacity, release
         );
@@ -464,21 +464,21 @@ class fft_plan {
     /**
      * @brief Allocate a new flat grid for the k-space data
      * 
-     * @return grid::flat<complex_t>* 
+     * @return grid::flat2d<complex_t>* 
      */
-    inline grid::flat<complex_t>* new_kspace_grid () const {
-        return new grid::flat<complex_t>( kspace_grid() );
+    inline grid::flat2d<complex_t>* new_kspace_grid () const {
+        return new grid::flat2d<complex_t>( kspace_grid() );
     }
 
     /**
-     * @brief Create a flat3 grid for the k-space data
+     * @brief Create a flat2d_xyz grid for the k-space data
      * 
      * @note The grid references the real space partition (not the plan), so
      *       it may outlive the plan
      * 
-     * @return grid::flat3<complex_t> 
+     * @return grid::flat2d_xyz<complex_t> 
      */
-    inline grid::flat3<complex_t> kspace_grid3( ) const {
+    inline grid::flat2d_xyz<complex_t> kspace_grid3( ) const {
 
         // Build buffer destructor
         auto release = [ ] ( complex_t * p ){ 
@@ -486,7 +486,7 @@ class fft_plan {
         };
 
         // Build flat grid object
-        return grid::flat3<complex_t> ( 
+        return grid::flat2d_xyz<complex_t> ( 
             ::grid::fft::global_kdims( global_dims ), local_kdims, local_kstart, part, 
             kspace_buffer(), kspace_buffer(), kspace_buffer(),
             capacity, release
@@ -494,12 +494,12 @@ class fft_plan {
     }
 
     /**
-     * @brief Allocate a new flat3 grid for the k-space data
+     * @brief Allocate a new flat2d_xyz grid for the k-space data
      * 
-     * @return grid::flat3<complex_t>* 
+     * @return grid::flat2d_xyz<complex_t>* 
      */
-    inline grid::flat3<complex_t>* new_kspace_grid3() const {
-        return new grid::flat3<complex_t>( kspace_grid3() );
+    inline grid::flat2d_xyz<complex_t>* new_kspace_grid3() const {
+        return new grid::flat2d_xyz<complex_t>( kspace_grid3() );
     }
 };
 
@@ -524,25 +524,25 @@ class r2c_plan : public fft_plan {
         fft_plan( global_dims, part, kind::r2c, flag ) { }
 
     /**
-     * @brief Construct an FFT plan object from a `grid::tiled<float>` object
+     * @brief Construct an FFT plan object from a `grid::tiled2d<float>` object
      * 
      * @param source    Source object. Only global dimensions and partition are
      *                  used (source data is not modified)
      * @param flag      Planning-rigor flag for creating the plan, defaults to
      *                  `plan::estimate`
      */
-    r2c_plan( const grid::tiled<float> & source, const plan::rigor flag = plan::estimate ):
+    r2c_plan( const grid::tiled2d<float> & source, const plan::rigor flag = plan::estimate ):
         fft_plan( source, kind::r2c, flag ) { }
 
     /**
-     * @brief Construct an FFT plan object from a `grid::tiled_vec3<float>` object
+     * @brief Construct an FFT plan object from a `grid::tiled2d_vec3<float>` object
      * 
      * @param source    Source object. Only global dimensions and partition are
      *                  used (source data is not modified)
      * @param flag      Planning-rigor flag for creating the plan, defaults to
      *                  `plan::estimate`
      */
-    r2c_plan( const grid::tiled_vec3<float> & source, const plan::rigor flag = plan::estimate ):
+    r2c_plan( const grid::tiled2d_vec3<float> & source, const plan::rigor flag = plan::estimate ):
         fft_plan( source, kind::r2c, flag ) { }
 
     /**
@@ -563,7 +563,7 @@ class r2c_plan : public fft_plan {
      *                      kspace_grid() / new_kspace_grid()
      * @param input         Input grid (real)
      */
-    void transform( grid::flat<complex_t> & output, const grid::tiled<float> & input ) {
+    void transform( grid::flat2d<complex_t> & output, const grid::tiled2d<float> & input ) {
 
         float * data = reinterpret_cast<float *>( output.data() );
 
@@ -581,7 +581,7 @@ class r2c_plan : public fft_plan {
      *                      kspace_grid3() / new_kspace_grid3()
      * @param input         Input grid (real)
      */
-    void transform( grid::flat3<complex_t> & output, const grid::tiled_vec3<float> & input ) {
+    void transform( grid::flat2d_xyz<complex_t> & output, const grid::tiled2d_vec3<float> & input ) {
 
         float * x_data = reinterpret_cast<float *>(output.x());
         float * y_data = reinterpret_cast<float *>(output.y());
@@ -628,25 +628,25 @@ class c2r_plan : public fft_plan {
         fft_plan( global_dims, part, kind::c2r, flag ) { }
 
     /**
-     * @brief Construct a new c2r plan object from a `grid::tiled<float>` object
+     * @brief Construct a new c2r plan object from a `grid::tiled2d<float>` object
      * 
      * @param dest      Destination object. Only global dimensions and partition
      *                  are used (data is not modified)
      * @param flag      Planning-rigor flag for creating the plan, defaults to
      *                  `plan::estimate`
      */
-    c2r_plan( const grid::tiled<float> & dest, const plan::rigor flag = plan::estimate ):
+    c2r_plan( const grid::tiled2d<float> & dest, const plan::rigor flag = plan::estimate ):
         fft_plan( dest, kind::c2r, flag ) { }
 
     /**
-     * @brief Construct a new c2r plan object from a `grid::tiled_vec3<float>` object
+     * @brief Construct a new c2r plan object from a `grid::tiled2d_vec3<float>` object
      * 
      * @param dest      Destination object. Only global dimensions and partition
      *                  are used (data is not modified)
      * @param flag      Planning-rigor flag for creating the plan, defaults to
      *                  `plan::estimate`
      */
-    c2r_plan( const grid::tiled_vec3<float> & dest, const plan::rigor flag = plan::estimate ):
+    c2r_plan( const grid::tiled2d_vec3<float> & dest, const plan::rigor flag = plan::estimate ):
         fft_plan( dest, kind::c2r, flag ) { }
 
     /**
@@ -688,7 +688,7 @@ class c2r_plan : public fft_plan {
      * @param output        Output grid (real)
      * @param input         Input grid (complex)
      */
-    void transform( grid::tiled<float> & output, const grid::flat<complex_t> & input ) {
+    void transform( grid::tiled2d<float> & output, const grid::flat2d<complex_t> & input ) {
 
         // If scratch buffer has not been allocated yet, do so now
         if ( scratch == nullptr ) scratch = kspace_buffer();
@@ -712,7 +712,7 @@ class c2r_plan : public fft_plan {
      * @param output        Output grid (real)
      * @param input         Input grid (complex)
      */
-    void transform( grid::tiled_vec3<float> & output, const grid::flat3<complex_t> & input ) {
+    void transform( grid::tiled2d_vec3<float> & output, const grid::flat2d_xyz<complex_t> & input ) {
 
         // If scratch buffers have not been allocated yet, do so now
         if ( scratch   == nullptr ) scratch   = kspace_buffer();
@@ -791,7 +791,7 @@ inline complex_t * kspace_to_host( const complex_t * const __restrict__ data,
  * @param fc    Field component
  * @return      Pointer to the component data
  */
-inline const complex_t * kspace_component( const grid::flat3<complex_t> & cf, const fcomp::cart fc ) {
+inline const complex_t * kspace_component( const grid::flat2d_xyz<complex_t> & cf, const fcomp::cart fc ) {
     switch( fc ) {
     case fcomp::cart::x : return cf.x();
     case fcomp::cart::y : return cf.y();
@@ -884,7 +884,7 @@ inline void kspace_save( const complex_t * data,
  * @param iter      Iteration metadata
  * @param path      File path
  */
-inline void kspace_save( const grid::flat<complex_t> & cf, zdf::grid_info &info, const zdf::iteration &iter, const std::string &path ) {
+inline void kspace_save( const grid::flat2d<complex_t> & cf, zdf::grid_info &info, const zdf::iteration &iter, const std::string &path ) {
     detail::kspace_save( cf.data(), 
         cf.get_global_dims(), cf.get_local_dims(), cf.get_local_start(), cf.get_part().get_comm(),
         info, iter, path );
@@ -904,7 +904,7 @@ inline void kspace_save( const grid::flat<complex_t> & cf, zdf::grid_info &info,
  * @param iter      Iteration metadata
  * @param path      File path
  */
-inline void kspace_save( const grid::flat3<complex_t> & cf, const fcomp::cart fc, zdf::grid_info &info, const zdf::iteration &iter, const std::string &path ) {
+inline void kspace_save( const grid::flat2d_xyz<complex_t> & cf, const fcomp::cart fc, zdf::grid_info &info, const zdf::iteration &iter, const std::string &path ) {
     detail::kspace_save( kspace_component( cf, fc ), 
         cf.get_global_dims(), cf.get_local_dims(), cf.get_local_start(), cf.get_part().get_comm(),
         info, iter, path );
@@ -918,7 +918,7 @@ inline void kspace_save( const grid::flat3<complex_t> & cf, const fcomp::cart fc
  * @param cf        k-space grid
  * @param filename  Output file name (includes path)
  */
-inline void kspace_save( const grid::flat<complex_t> & cf, const std::string & filename ) {
+inline void kspace_save( const grid::flat2d<complex_t> & cf, const std::string & filename ) {
     detail::kspace_save( cf.data(), 
         cf.get_global_dims(), cf.get_local_dims(), cf.get_local_start(), cf.get_part().get_comm(),
         cf.name, filename );
@@ -934,7 +934,7 @@ inline void kspace_save( const grid::flat<complex_t> & cf, const std::string & f
  * @param fc        Field component to save
  * @param filename  Output file name (includes path)
  */
-inline void kspace_save( const grid::flat3<complex_t> & cf, const fcomp::cart fc, const std::string & filename ) {
+inline void kspace_save( const grid::flat2d_xyz<complex_t> & cf, const fcomp::cart fc, const std::string & filename ) {
     detail::kspace_save( kspace_component( cf, fc ), 
         cf.get_global_dims(), cf.get_local_dims(), cf.get_local_start(), cf.get_part().get_comm(),
         cf.name, filename );

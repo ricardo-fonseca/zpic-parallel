@@ -2,8 +2,8 @@
 
 #include "util/error.hpp"
 
-#include "grid/tiled_vec3.cuh"
-#include "grid/fft.cuh"
+#include "grid/tiled2d_vec3.cuh"
+#include "grid/fft2d.cuh"
 
 #include "filter.cuh"
 
@@ -106,14 +106,14 @@ class current {
      * 
      * @note Owned by this object
      */
-    grid::tiled_vec3<float> * J = nullptr;
+    grid::tiled2d_vec3<float> * J = nullptr;
 
     /**
      * @brief Current density k-space (filtered)
      * 
      * @note Owned by this object, allocated by `fft_forward`
      */
-    grid::flat3<complex_t> * fJ = nullptr;
+    grid::flat2d_xyz<complex_t> * fJ = nullptr;
 
     /**
      * @brief Filtering parameters
@@ -140,7 +140,7 @@ class current {
         gc.x = {1,2};
         gc.y = {1,2};
 
-        J = new grid::tiled_vec3<float> ( grid_ntiles, tile_dims, gc, periodic );
+        J = new grid::tiled2d_vec3<float> ( grid_ntiles, tile_dims, gc, periodic );
         J -> name = "Current density";
 
         fft_forward = new grid::fft::r2c_plan( *J );

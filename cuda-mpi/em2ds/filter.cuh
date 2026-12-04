@@ -1,8 +1,8 @@
 #pragma once
 
-#include "grid/flat.cuh"
-#include "grid/flat3.cuh"
-#include "grid/fft.cuh"
+#include "grid/flat2d.cuh"
+#include "grid/flat2d_xyz.cuh"
+#include "grid/fft2d.cuh"
 
 #include "core/gpu.cuh"
 #include "util/complex.hpp"
@@ -16,8 +16,8 @@ using complex_t = util::complex64;
 class digital {
     public:
     virtual std::unique_ptr<digital> clone() const = 0;
-    virtual void apply( grid::flat<complex_t> & fld )  = 0;
-    virtual void apply( grid::flat3<complex_t> & fld ) = 0;
+    virtual void apply( grid::flat2d<complex_t> & fld )  = 0;
+    virtual void apply( grid::flat2d_xyz<complex_t> & fld ) = 0;
     virtual ~digital() = default;
 };
 
@@ -27,8 +27,8 @@ class none : public digital {
         return std::make_unique<none>( *this );
     }
 
-    void apply( grid::flat<complex_t> & ) override { /* do nothing */ };
-    void apply( grid::flat3<complex_t> & ) override { /* do nothing */ };
+    void apply( grid::flat2d<complex_t> & ) override { /* do nothing */ };
+    void apply( grid::flat2d_xyz<complex_t> & ) override { /* do nothing */ };
 };
 
 namespace kernel {
@@ -40,7 +40,7 @@ namespace kernel {
  *       the full ky extent locally. The mask depends only on |ky| and kx, so
  *       Hermitian symmetry of the r2c half-spectrum is preserved.
  * 
- * @tparam View     flat_view / flat3_view type
+ * @tparam View     flat2d_view / flat2d_xyz_view type
  * @param view      Grid view (uses local_start, local_dims and global_dims)
  * @param iy        Local row (ky) index
  * @param cutoff    Cutoff as a fraction of the Nyquist mode along x and y
@@ -77,7 +77,7 @@ __device__ inline int lowpass_ix0( const View & view, const int iy, const float2
  * @note Launch with one block per local ky row
  */
 __global__
-static void lowpass( grid::flat_view<complex_t> view, float2 const cutoff )
+static void lowpass( grid::flat2d_view<complex_t> view, float2 const cutoff )
 {
     const int iy  = blockIdx.x;
     const int nx  = view.local_dims.x;
@@ -97,7 +97,7 @@ static void lowpass( grid::flat_view<complex_t> view, float2 const cutoff )
  * @note Launch with one block per local ky row
  */
 __global__
-static void lowpass( grid::flat3_view<complex_t> view, float2 const cutoff )
+static void lowpass( grid::flat2d_xyz_view<complex_t> view, float2 const cutoff )
 {
     const int iy  = blockIdx.x;
     const int nx  = view.local_dims.x;
@@ -149,13 +149,13 @@ class lowpass : public digital {
     }
 
 
-    void apply( grid::flat<complex_t> & fld ) override {
+    void apply( grid::flat2d<complex_t> & fld ) override {
         const auto nrows = fld.get_local_dims().y;
         if ( nrows > 0 )
             kernel::lowpass <<< nrows, 256 >>> ( fld.view(), cutoff );
     }
     
-    void apply( grid::flat3<complex_t> & fld ) override {
+    void apply( grid::flat2d_xyz<complex_t> & fld ) override {
         const auto nrows = fld.get_local_dims().y;
         if ( nrows > 0 )
             kernel::lowpass <<< nrows, 256 >>> ( fld.view(), cutoff );

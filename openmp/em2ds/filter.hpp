@@ -4,9 +4,9 @@
 #include <memory>
 #include <algorithm>
 
-#include "grid/flat.hpp"
-#include "grid/flat3.hpp"
-#include "grid/fft.hpp"
+#include "grid/flat2d.hpp"
+#include "grid/flat2d_xyz.hpp"
+#include "grid/fft2d.hpp"
 
 #include "util/error.hpp"
 
@@ -19,8 +19,8 @@ using complex_t = util::complex<float>;
 class digital {
     public:
     virtual std::unique_ptr<digital> clone() const = 0;
-    virtual void apply( grid::flat<complex_t> & fld )  = 0;
-    virtual void apply( grid::flat3<complex_t> & fld ) = 0;
+    virtual void apply( grid::flat2d<complex_t> & fld )  = 0;
+    virtual void apply( grid::flat2d_xyz<complex_t> & fld ) = 0;
     virtual ~digital() = default;
 };
 
@@ -30,8 +30,8 @@ class none : public digital {
         return std::make_unique<none>( *this );
     }
 
-    void apply( grid::flat<complex_t> & ) override { /* do nothing */ };
-    void apply( grid::flat3<complex_t> & ) override { /* do nothing */ };
+    void apply( grid::flat2d<complex_t> & ) override { /* do nothing */ };
+    void apply( grid::flat2d_xyz<complex_t> & ) override { /* do nothing */ };
 };
 
 namespace kernel {
@@ -87,7 +87,7 @@ inline void lowpass_range( const uint2 dims, const int iy, const float2 cutoff,
  * @param fld       k-space grid
  * @param cutoff    Cutoff as a fraction of the Nyquist mode along x and y
  */
-inline void lowpass( grid::flat<complex_t> & fld, float2 const cutoff )
+inline void lowpass( grid::flat2d<complex_t> & fld, float2 const cutoff )
 {
     const auto dims = fld.get_grid_dims();
 
@@ -112,7 +112,7 @@ inline void lowpass( grid::flat<complex_t> & fld, float2 const cutoff )
  * @param fld       k-space grid
  * @param cutoff    Cutoff as a fraction of the Nyquist mode along x and y
  */
-inline void lowpass( grid::flat3<complex_t> & fld, float2 const cutoff )
+inline void lowpass( grid::flat2d_xyz<complex_t> & fld, float2 const cutoff )
 {
     const auto dims = fld.get_grid_dims();
 
@@ -167,11 +167,11 @@ class lowpass : public digital {
         return std::make_unique<lowpass>( *this );
     }
 
-    void apply( grid::flat<complex_t> & fld ) override {
+    void apply( grid::flat2d<complex_t> & fld ) override {
         kernel::lowpass( fld, cutoff );
     }
     
-    void apply( grid::flat3<complex_t> & fld ) override {
+    void apply( grid::flat2d_xyz<complex_t> & fld ) override {
         kernel::lowpass( fld, cutoff );
     }
 };

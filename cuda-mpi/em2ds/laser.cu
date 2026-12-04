@@ -1,9 +1,9 @@
 #include "core/gpu.cuh"
-#include "grid/tiled_vec3.cuh"
+#include "grid/tiled2d_vec3.cuh"
 #include "laser.hpp"
 
 
-#include "grid/fft.cuh"
+#include "grid/fft2d.cuh"
 #include "filter.cuh"
 #include "parallel/mpi.hpp"
 #include "util/complex.hpp"
@@ -102,7 +102,7 @@ inline float lon_env( const laser::envelope & env, const float z ) {
  */
 __global__
 void lon_x( 
-    grid::flat3_view<complex_t> view, const float2 dk ) {
+    grid::flat2d_xyz_view<complex_t> view, const float2 dk ) {
 
     static_assert( ! grid::fft::kspace_transposed, "Normal k-space layout expected" );
 
@@ -136,7 +136,7 @@ namespace {
 /**
  * @brief Get cell size from box size and global grid dimensions
  */
-float2 cell_size( const grid::tiled_vec3<float> & E, const float2 box ) {
+float2 cell_size( const grid::tiled2d_vec3<float> & E, const float2 box ) {
     return make_float2(
         box.x / E.get_global_dims().x,
         box.y / E.get_global_dims().y
@@ -215,8 +215,8 @@ float2 laser::pulse::get_polarization() const {
  */
 int laser::pulse::add( emf & emf ) const {
 
-    grid::tiled_vec3<float> tmp_E( emf.E -> global_ntiles, emf.E -> tile_dims, emf.E -> gc, emf.E -> part );
-    grid::tiled_vec3<float> tmp_B( emf.B -> global_ntiles, emf.B -> tile_dims, emf.B -> gc, emf.B -> part );
+    grid::tiled2d_vec3<float> tmp_E( emf.E -> global_ntiles, emf.E -> tile_dims, emf.E -> gc, emf.E -> part );
+    grid::tiled2d_vec3<float> tmp_B( emf.B -> global_ntiles, emf.B -> tile_dims, emf.B -> gc, emf.B -> part );
 
     // Get laser fields
     int ierr = launch( tmp_E, tmp_B, emf.box );
@@ -274,7 +274,7 @@ namespace kernel {
 __global__
 void plane_wave(
     plane_wave_params const p,
-    grid::tiled_vec3_view<float> E_fld, grid::tiled_vec3_view<float> B_fld, 
+    grid::tiled2d_vec3_view<float> E_fld, grid::tiled2d_vec3_view<float> B_fld, 
     float2 const dx )
 {
     const uint2  tile_idx = { blockIdx.x, blockIdx.y };
@@ -323,7 +323,7 @@ void plane_wave(
  * @param box   Box size
  * @return      Returns 0 on success
  */
-int laser::plane_wave::launch( grid::tiled_vec3<float>& E, grid::tiled_vec3<float>& B, const float2 box ) const {
+int laser::plane_wave::launch( grid::tiled2d_vec3<float>& E, grid::tiled2d_vec3<float>& B, const float2 box ) const {
 
     validate();
 
@@ -401,7 +401,7 @@ inline float gauss_phase( const gaussian_params & p, const float z, const float 
 __global__
 void gaussian( 
     gaussian_params const p, 
-    grid::tiled_vec3_view<float> E_fld, grid::tiled_vec3_view<float> B_fld, 
+    grid::tiled2d_vec3_view<float> E_fld, grid::tiled2d_vec3_view<float> B_fld, 
     uint2 const local_tile_start, float2 const dx )
 {
     const uint2  tile_idx = { blockIdx.x, blockIdx.y };
@@ -453,7 +453,7 @@ void gaussian(
  * @param box   Box size
  * @return      Returns 0 on success
  */
-int laser::gaussian::launch( grid::tiled_vec3<float>& E, grid::tiled_vec3<float>& B, const float2 box ) const {
+int laser::gaussian::launch( grid::tiled2d_vec3<float>& E, grid::tiled2d_vec3<float>& B, const float2 box ) const {
 
     validate();
 
@@ -482,7 +482,7 @@ int laser::gaussian::launch( grid::tiled_vec3<float>& E, grid::tiled_vec3<float>
  * @param dk    Cell size in k space
  * @return int  Returns 0 on success
  */
-int laser::gaussian::lon_x( grid::flat3<complex_t> & fld, const float2 dk ) const {
+int laser::gaussian::lon_x( grid::flat2d_xyz<complex_t> & fld, const float2 dk ) const {
 
     laser::kernel::lon_x <<< fld.get_local_dims().y, 64 >>> ( 
         fld.view(), dk );

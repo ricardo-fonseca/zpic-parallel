@@ -36,7 +36,7 @@ void test_tiled_grid( ) {
 
     mpi::cart2d parallel( partition );
 
-    grid::tiled<float> data( global_ntiles, tile_dims, gc, parallel );
+    grid::tiled2d<float> data( global_ntiles, tile_dims, gc, parallel );
 
     // Get local number of tiles
     const auto ntiles   = data.get_local_ntiles();
@@ -107,7 +107,7 @@ void test_tiled_vec3_grid( ) {
 
     mpi::cart2d parallel( partition );
 
-    grid::tiled_vec3< float > data( global_ntiles, tile_dims, gc, parallel );
+    grid::tiled2d_vec3< float > data( global_ntiles, tile_dims, gc, parallel );
 
     // Get local number of tiles
     const auto local_ntiles = data.get_local_ntiles();
@@ -181,7 +181,7 @@ void test_halo( ) {
 
     mpi::cart2d parallel( partition );
 
-    grid::halo<float> data( global_dims, gc, parallel );
+    grid::halo2d<float> data( global_dims, gc, parallel );
 
     const auto local_dims = data.get_local_dims();
     mpi::cout << "local dims: " << local_dims << '\n';
@@ -250,7 +250,7 @@ void test_flat( ) {
 
     mpi::cart2d parallel( partition );
 
-    grid::flat<float> data( global_dims, parallel );
+    grid::flat2d<float> data( global_dims, parallel );
 
     const auto local_dims = data.get_local_dims();
     mpi::cout << "local dims: " << local_dims << '\n';
@@ -305,7 +305,7 @@ void test_fft_tile( ) {
     gc.y = { 1, 2 };
 
     // Input grid
-    grid::tiled<float> data( 
+    grid::tiled2d<float> data( 
         global_dims / tile_dims, 
         tile_dims, 
         gc, 
@@ -367,7 +367,7 @@ void test_fft_tile( ) {
     }
 }
 
-void set_charge( grid::tiled<float> & charge, const float2 dx, const float2 center, const float r )
+void set_charge( grid::tiled2d<float> & charge, const float2 dx, const float2 center, const float r )
 {
     auto local_ntiles = charge.get_local_ntiles();
     auto tile_start = charge.get_local_tile_start();
@@ -394,7 +394,7 @@ void set_charge( grid::tiled<float> & charge, const float2 dx, const float2 cent
     }
 }
 
-void poisson( grid::flat<complex_t> & potential, const float2 dk )
+void poisson( grid::flat2d<complex_t> & potential, const float2 dk )
 {
     auto start  = potential.get_local_start();
     auto dims   = potential.get_local_dims();
@@ -436,7 +436,7 @@ void test_poisson(){
     gc.y = { 1, 2 };
 
     // Input grid
-    grid::tiled<float> charge( 
+    grid::tiled2d<float> charge( 
         global_dims / tile_dims, 
         tile_dims, 
         gc, 
@@ -444,7 +444,7 @@ void test_poisson(){
     );
     charge.name = "charge";
 
-    grid::tiled<float> potential( 
+    grid::tiled2d<float> potential( 
         global_dims / tile_dims, 
         tile_dims, 
         gc, 

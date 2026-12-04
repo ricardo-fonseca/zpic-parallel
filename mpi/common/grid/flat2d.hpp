@@ -1,9 +1,9 @@
 #pragma once
 
-#include "../util/memory.cuh"
+#include "../util/memory.hpp"
 #include "../parallel/partition.hpp"
-#include "../core/vec_types.cuh"
-#include "zdf-parallel.hpp"
+#include "../core/vec_types.hpp"
+#include "zdf.hpp"
 
 #include <sstream>
 #include <string>
@@ -11,25 +11,13 @@
 
 namespace grid {
 
-template<class T>
-struct flat_view {
-    /// @brief Data buffer
-    T * d_buffer;
-    /// @brief Local grid size
-    uint2 local_dims;
-    /// @brief Start position of local grid on global grid
-    uint2 local_start;
-    /// @brief Global grid size
-    uint2 global_dims;
-};
-
 /**
- * @brief Lambda deallocator for flat grid buffer
+ * @brief Deallocator for flat grid buffer
  * 
  * @tparam T 
  */
 template< class T >
-using flat_deleter = std::function< void( T * ) >;
+using flat2d_deleter = std::function< void( T * ) >;
 
 /**
  * @brief Flat grid class with contiguous memory layout in an parallel partition
@@ -37,7 +25,7 @@ using flat_deleter = std::function< void( T * ) >;
  * @tparam T    grid datatype
  */
 template <class T>
-class flat{
+class flat2d{
 
     protected:
 
@@ -56,19 +44,19 @@ class flat{
     /// @brief Data buffer
     T * d_buffer;
 
+    /// @brief Global grid size
+    uint2 global_dims;
+
     /// @brief Allocated buffer size (in elements), >= buffer_size()
     std::size_t capacity = 0;
 
     /// @brief Release function for d_buffer
-    flat_deleter<T> release;
-
-    /// @brief Global grid size
-    uint2 global_dims;
+    flat2d_deleter<T> release;
 
     public:
 
     /// @brief Object name
-    std::string name = "flat_grid";
+    std::string name ="flat_grid";
         
     /**
      * @brief Construct a new basic grid object
@@ -81,7 +69,7 @@ class flat{
      * @param part          Parallel partition
      * @param granularity   Granularity for splitting grid across parallel nodes
      */
-    flat( uint2 const global_dims, const mpi::cart2d & part, 
+    flat2d( uint2 const global_dims, const mpi::cart2d & part, 
         uint2 const granularity = {1,1} ):
         part( part ),
         d_buffer( nullptr ), 
@@ -121,10 +109,10 @@ class flat{
         capacity = buffer_size();
 
         // Allocate main data buffer
-        d_buffer = gpu::device::malloc<T>( capacity );
+        d_buffer = memory::malloc<T>( capacity );
 
         // Set buffer release function
-        release = []( T * ptr ) { gpu::device::free( ptr ); };
+        release = []( T * ptr ) { memory::free( ptr ); };
     }
 
     /**
@@ -136,15 +124,15 @@ class flat{
      *
      * @param other     Source grid (will be left empty)
      */
-    flat( flat && other ) noexcept :
+    flat2d( flat2d && other ) noexcept :
         part( other.part ),
         local_dims( other.local_dims ),
         local_start( other.local_start ),
         local_periodic( other.local_periodic ),
         d_buffer( other.d_buffer ),
+        global_dims( other.global_dims ),
         capacity( other.capacity ),
         release( std::move( other.release ) ),
-        global_dims( other.global_dims ),
         name( std::move( other.name ) ) {
             
         // Leave `other` in a destructible but empty state.
@@ -159,6 +147,11 @@ class flat{
      * @warning The routine does not validate if the grid is consistent across
      *          the parallel domain
      *
+     * @note The capacity parameter allows using data buffers larger than
+     *       local_dims.y * local_dims.x, so the buffer can be used with
+     *       libraries requiring some additional space (in particular, FFTW).
+     *       The grid takes ownership of the buffer.
+     * 
      * @param global_dims       Global grid dimensions
      * @param local_dims        Local grid dimensions
      * @param local_start       Start position of local grid
@@ -168,15 +161,15 @@ class flat{
      * @param release           Buffer release function (called when flat object is destroyed)
      *
      */
-    flat( uint2 const global_dims, uint2 const local_dims, uint2 const local_start, const mpi::cart2d & part, 
-        T * source, size_t capacity, flat_deleter<T> release ) :
+    flat2d( uint2 const global_dims, uint2 const local_dims, uint2 const local_start, const mpi::cart2d & part, 
+        T * source, size_t capacity, flat2d_deleter<T> release ) :
         part( part ),
         local_dims ( local_dims ),
         local_start ( local_start ),
         d_buffer( source ),
+        global_dims( global_dims ),
         capacity( capacity ),
-        release( std::move( release ) ),
-        global_dims( global_dims )
+        release( std::move( release ) )
         {
 
         // Get local periodic flag
@@ -190,7 +183,7 @@ class flat{
 
         // Check capacity
         if ( capacity < buffer_size() ) {
-            util::fatal( "Provided capacity for flat<> grid is too small, "
+            util::fatal( "Provided capacity for flat2d<> grid is too small, "
                         "must be at least " + std::to_string(buffer_size()) + " elements");
         }
     }
@@ -198,10 +191,9 @@ class flat{
     /**
      * @brief Destroy the basic grid object
      * 
-     * @note Calls the buffer release function; for custom allocators this may
-     *       be collective (e.g. NVSHMEM)
+     * @note Calls the buffer release function
      */
-    ~flat() {
+    ~flat2d() {
         if ( d_buffer != nullptr && release ) release( d_buffer );
     }
 
@@ -209,45 +201,13 @@ class flat{
      * @brief Delete default copy constructor
      * 
      */
-    flat(const flat&) = delete;
+    flat2d(const flat2d&) = delete;
 
     /**
      * @brief Delete default copy constructor
      * 
      */
-    flat& operator=(const flat&) = delete;
-
-    /**
-     * @brief Returns a view of the tiled grid
-     * 
-     * @return tiled_view<T> 
-     */
-    flat_view<T> view() noexcept {
-        return { 
-            d_buffer, 
-            local_dims,
-            local_start,
-            global_dims
-        };
-    }
-
-    /**
-     * @brief Returns a read-only view of the tiled grid
-     * 
-     * @note const qualified so that a const tiled grid can still hand a view
-     *       to a read-only kernel. view() stays non-const: handing out a
-     *       mutable view is a mutating operation on the grid.
-     * 
-     * @return tiled_view<const T> 
-     */
-    flat_view<const T> cview() const noexcept {
-        return { 
-            d_buffer, 
-            local_dims,
-            local_start,
-            global_dims
-        };
-    }
+    flat2d& operator=(const flat2d&) = delete;
 
     /**
      * @brief Get a pointer to the data buffer
@@ -300,8 +260,8 @@ class flat{
      * @param obj 
      * @return std::ostream& 
      */
-    friend std::ostream& operator<<(std::ostream& os, const flat<T>& obj) {
-        return os << obj.name << " {"
+    friend std::ostream& operator<<(std::ostream& os, const flat2d<T>& obj) {
+        return os << obj.name << '{'
            << "local: " << obj.local_dims
            << ", start: " << obj.local_start
            << ", global: " << obj.global_dims
@@ -313,7 +273,7 @@ class flat{
      * 
      */
     void zero( ) {
-        gpu::device::zero( d_buffer, buffer_size() );
+        memory::zero( d_buffer, buffer_size() );
     };
 
     /**
@@ -322,7 +282,10 @@ class flat{
      * @param val       Value
      */
     void set( T const & val ){
-        gpu::device::set( d_buffer, buffer_size(), val );
+        #pragma omp parallel for
+        for( size_t i = 0; i < buffer_size(); i++ ) {
+            d_buffer[i] = val;
+        }
     };
 
     /**
@@ -330,15 +293,17 @@ class flat{
      * 
      * @param rhs         Other object to add
      */
-    void add( const flat<T> &rhs ) {
+    void add( const flat2d<T> &rhs ) {
         if ( rhs.local_dims != local_dims ) {
             std::ostringstream msg;
             msg << "add(): incompatible grid sizes (" << name << ": " << local_dims
-                << " vs " << rhs.name << ": " << rhs.local_dims << ')';
+                      << " vs " << rhs.name << ": " << rhs.local_dims << ')';
             util::fatal(msg.str());
         }
         
-        gpu::device::add( d_buffer, rhs.d_buffer, buffer_size() );
+        size_t const size = buffer_size( );
+        #pragma omp parallel for
+        for( size_t i = 0; i < size; i++ ) d_buffer[i] += rhs.d_buffer[i];
     };
 
     /**
@@ -347,9 +312,79 @@ class flat{
      * @param rhs           Other grid to add
      * @return flat<T>& 
      */
-    flat<T>& operator+=(const flat<T>& rhs) {
+    flat2d<T>& operator+=(const flat2d<T>& rhs) {
         add( rhs );
         return *this;
+    }
+
+    /**
+     * @brief Transpose the grid
+     * 
+     * @note The operation requires a temporary buffer that must be at least
+     *       local_dim.x * local_dim.y size
+     * 
+     * @param send_buffer   Temporary buffer for transpose operation
+     */
+    void transpose( T * send_buffer) {
+        // Check parallel partition
+        if ( part.dims.x != 1 ) {
+            util::fatal( "only 1D parallel partitions along y are supported" );
+        }
+
+        if ( local_dims.x % part.dims.y != 0 ) {
+            util::fatal( "The x dimension must divide evenly by the number of y parallel nodes" );
+        }
+
+        int2 block_dims = make_int2( local_dims.x / part.dims.y, local_dims.y );
+        std::size_t block_size = static_cast<std::size_t> ( block_dims.x ) * block_dims.y;
+
+        // Transpose data and pack send message buffer
+        const T* __restrict__ data = &d_buffer[ 0 ];
+        for( int p = 0; p < part.dims.y; p++ ) {
+            // The loop order is optimized for the memory writes to be contiguous
+            for( int ix = 0; ix < block_dims.x; ix++ ) {
+                for( int iy = 0; iy < block_dims.y; iy++ ) {
+                    send_buffer[ p * block_size + ix * block_dims.y + iy ] = 
+                        data[ iy * local_dims.x + ( p * block_dims.x + ix ) ];
+                }
+            }
+        }
+
+        // Reshape grid - only grid parameters are modified, the data buffer remains unchanged
+        local_start.y = (local_start.y * global_dims.x ) / global_dims.y;
+        global_dims = { global_dims.y, global_dims.x };
+        local_dims  = make_uint2( global_dims.x, block_dims.x );       
+
+        // Prepare receive MPI type
+        MPI_Datatype tmp_type, recv_type;
+        MPI_Type_vector( block_dims.x, block_dims.y, local_dims.x, mpi::data_type<T>(), &tmp_type);
+        MPI_Type_create_resized( tmp_type, 0, block_dims.y * sizeof(T), &recv_type );
+        MPI_Type_free( &tmp_type );
+        MPI_Type_commit( &recv_type );
+        
+        // Exchange data and unpack
+        auto * __restrict__ out_data = & d_buffer[ 0 ];
+        MPI_Alltoall( 
+            send_buffer, block_size, mpi::data_type<T>(), 
+            out_data, 1, recv_type, 
+            part.get_comm()
+        );
+
+        // Free receive type
+        MPI_Type_free( &recv_type );
+    }
+
+    /**
+     * @brief Transpose the data
+     * 
+     * @note Guard cells are not correct after transpose, if required call
+     *       copy_to_gc().
+     * 
+     */
+    void transpose() {
+        T* tmp = memory::malloc<T>( buffer_size() );
+        transpose( tmp );
+        memory::free( tmp );
     }
 
     /**
@@ -362,12 +397,7 @@ class flat{
         uint64_t start[2]  = { local_start.x, local_start.y };
         uint64_t local[2]  = { local_dims.x, local_dims.y };
 
-        T * h_buffer = gpu::host::malloc<T>( buffer_size() );
-        gpu::device::memcpy_tohost( h_buffer, d_buffer, buffer_size() );
-
-        zdf::save_grid( h_buffer, 2, global, start, local, name, filename, part.get_comm() );
-
-        gpu::host::free( h_buffer );
+        zdf::save_grid( d_buffer, 2, global, start, local, name, filename, part.get_comm() );
     }
 
     /**
@@ -390,13 +420,9 @@ class flat{
         chunk.start[0] = local_start.x;
         chunk.start[1] = local_start.y;
         chunk.stride[0] = chunk.stride[1] = 1;
-        
-        chunk.data = gpu::host::malloc<T>( buffer_size() );
-        gpu::device::memcpy_tohost( reinterpret_cast<T*>(chunk.data), d_buffer, buffer_size() );
+        chunk.data = d_buffer;
 
         zdf::save_grid<T>( chunk, info, iter, path, part.get_comm() );
-
-        gpu::host::free( chunk.data );
     }
 };
 

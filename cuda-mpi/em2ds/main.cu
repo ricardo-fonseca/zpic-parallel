@@ -1,8 +1,8 @@
 #include <iostream>
 
 #include "core/gpu.cuh"
-#include "grid/tiled.cuh"
-#include "grid/tiled_vec3.cuh"
+#include "grid/tiled2d.cuh"
+#include "grid/tiled2d_vec3.cuh"
 
 #include "parallel/mpi.hpp"
 #include "util/term.hpp"
@@ -18,7 +18,7 @@ namespace kernel {
 
 __global__
 void test_tiled( 
-    grid::tiled_view<float> tiles,
+    grid::tiled2d_view<float> tiles,
     uint2 const global_ntiles )
 {
     const uint2  tile_idx = { blockIdx.x, blockIdx.y };
@@ -64,7 +64,7 @@ void test_tiled_grid( ) {
 
     mpi::cart2d parallel( partition );
 
-    grid::tiled<float> data( global_ntiles, tile_dims, gc, parallel );
+    grid::tiled2d<float> data( global_ntiles, tile_dims, gc, parallel );
     data.name = "Test grid";
 
     // Get local number of tiles
@@ -110,7 +110,7 @@ namespace kernel {
 
 __global__
 void test_vec3( 
-    grid::tiled_vec3_view<float> tiles,
+    grid::tiled2d_vec3_view<float> tiles,
     uint2 const global_ntiles, uint2 const local_tile_start )
 {
     const uint2  tile_idx = { blockIdx.x, blockIdx.y };
@@ -151,7 +151,7 @@ void test_tiled_vec3_grid( ) {
 
     mpi::cart2d parallel( partition );
 
-    grid::tiled_vec3< float > data( global_ntiles, tile_dims, gc, parallel );
+    grid::tiled2d_vec3< float > data( global_ntiles, tile_dims, gc, parallel );
 
     // Get local number of tiles
     const auto local_ntiles = data.get_local_ntiles();
@@ -220,7 +220,7 @@ void test_halo( ) {
 
     mpi::cart2d parallel( partition );
 
-    grid::halo<float> data( global_dims, gc, parallel );
+    grid::halo2d<float> data( global_dims, gc, parallel );
 
     const auto local_dims = data.get_local_dims();
     mpi::cout << "local dims: " << local_dims << '\n';
@@ -313,7 +313,7 @@ void test_flat( ) {
 
     mpi::cart2d parallel( partition );
 
-    grid::flat<float> data( global_dims, parallel );
+    grid::flat2d<float> data( global_dims, parallel );
 
     const auto local_dims = data.get_local_dims();
     mpi::cout << "local dims: " << local_dims << '\n';
@@ -346,11 +346,11 @@ void test_flat( ) {
     }      
 }
 
-#include "grid/fft.cuh"
+#include "grid/fft2d.cuh"
 
 namespace kernel {
 __global__
-void test_fft_tile( grid::tiled_view<float> tiles, uint2 const tile_start ) {
+void test_fft_tile( grid::tiled2d_view<float> tiles, uint2 const tile_start ) {
 
     auto tx = blockIdx.x;
     auto ty = blockIdx.y;
@@ -392,7 +392,7 @@ void test_fft_tile( ) {
     gc.y = { 1, 2 };
 
     // Input grid
-    grid::tiled<float> data( 
+    grid::tiled2d<float> data( 
         global_dims / tile_dims, 
         tile_dims, 
         gc, 
@@ -442,7 +442,7 @@ void test_fft_tile( ) {
 
 namespace kernel {
 __global__
-void set_charge( grid::tiled_view<float> tiles, uint2 const local_tile_start,
+void set_charge( grid::tiled2d_view<float> tiles, uint2 const local_tile_start,
     const float2 dx, const float2 center, const float r )
 {
     auto tile_dims = tiles.tile_dims;
@@ -520,7 +520,7 @@ void test_poisson(){
     gc.y = { 1, 2 };
 
     // Input grid
-    grid::tiled<float> charge( 
+    grid::tiled2d<float> charge( 
         global_dims / tile_dims, 
         tile_dims, 
         gc, 
@@ -528,7 +528,7 @@ void test_poisson(){
     );
     charge.name = "charge";
 
-    grid::tiled<float> potential( 
+    grid::tiled2d<float> potential( 
         global_dims / tile_dims, 
         tile_dims, 
         gc, 

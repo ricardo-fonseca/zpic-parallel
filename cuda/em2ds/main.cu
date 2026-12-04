@@ -1,8 +1,8 @@
 #include <iostream>
 
 #include "core/gpu.cuh"
-#include "grid/tiled.cuh"
-#include "grid/tiled_vec3.cuh"
+#include "grid/tiled2d.cuh"
+#include "grid/tiled2d_vec3.cuh"
 
 #include "util/term.hpp"
 #include "util/complex.hpp"
@@ -17,7 +17,7 @@ namespace kernel {
 
 __global__
 void test_tiled( 
-    grid::tiled_view<float> tiles,
+    grid::tiled2d_view<float> tiles,
     uint2 const ntiles )
 {
     const uint2  tile_idx = { blockIdx.x, blockIdx.y };
@@ -54,7 +54,7 @@ void test_tiled_grid( ) {
 
     int2 periodic{1,1};
 
-    grid::tiled<float> data( ntiles, tile_dims, gc, periodic );
+    grid::tiled2d<float> data( ntiles, tile_dims, gc, periodic );
     data.name = "Test grid";
 
     std::cout << "Setting values...\n";
@@ -91,7 +91,7 @@ namespace kernel {
 
 __global__
 void test_vec3( 
-    grid::tiled_vec3_view<float> tiles,
+    grid::tiled2d_vec3_view<float> tiles,
     uint2 const ntiles )
 {
     const uint2  tile_idx = { blockIdx.x, blockIdx.y };
@@ -126,7 +126,7 @@ void test_tiled_vec3_grid( ) {
 
     int2 periodic{1,1};
 
-    grid::tiled_vec3< float > data( ntiles, tile_dims, gc, periodic );
+    grid::tiled2d_vec3< float > data( ntiles, tile_dims, gc, periodic );
 
     // Set zero
     data.zero( );
@@ -199,7 +199,7 @@ void test_flat( ) {
     // Grid dimensions
     const uint2 dims = { 1024, 512 };
 
-    grid::flat<float> data( dims );
+    grid::flat2d<float> data( dims );
 
     std::cout << "Setting values...\n";
 
@@ -219,11 +219,11 @@ void test_flat( ) {
     std::cout << ansi::reset;
 }
 
-#include "grid/fft.cuh"
+#include "grid/fft2d.cuh"
 
 namespace kernel {
 __global__
-void test_fft_tile( grid::tiled_view<float> tiles ) {
+void test_fft_tile( grid::tiled2d_view<float> tiles ) {
 
     auto tx = blockIdx.x;
     auto ty = blockIdx.y;
@@ -262,7 +262,7 @@ void test_fft_tile( ) {
     gc.y = { 1, 2 };
 
     // Input grid
-    grid::tiled<float> data( 
+    grid::tiled2d<float> data( 
         dims / tile_dims, 
         tile_dims, 
         gc, 
@@ -309,7 +309,7 @@ void test_fft_tile( ) {
 
 namespace kernel {
 __global__
-void set_charge( grid::tiled_view<float> tiles,
+void set_charge( grid::tiled2d_view<float> tiles,
     const float2 dx, const float2 center, const float r )
 {
     auto tile_dims = tiles.tile_dims;
@@ -381,7 +381,7 @@ void test_poisson(){
     gc.y = { 1, 2 };
 
     // Input grid
-    grid::tiled<float> charge( 
+    grid::tiled2d<float> charge( 
         dims / tile_dims, 
         tile_dims, 
         gc, 
@@ -389,7 +389,7 @@ void test_poisson(){
     );
     charge.name = "charge";
 
-    grid::tiled<float> potential( 
+    grid::tiled2d<float> potential( 
         dims / tile_dims, 
         tile_dims, 
         gc, 

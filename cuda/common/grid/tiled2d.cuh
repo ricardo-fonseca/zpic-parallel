@@ -10,19 +10,19 @@
 
 #include "../core/vec_types.cuh"
 #include "../core/bounds.hpp"
-#include "../parallel/parallel.hpp"
-#include "zdf-parallel.hpp"
+#include "zdf.hpp"
 
 #include "../util/memory.cuh"
 #include "../util/math.hpp"
+#include "../util/error.hpp"
 
 namespace grid {
 
 template <class T>
-struct tiled_view {
+struct tiled2d_view {
 
-    /// @brief Local number of tiles
-    const uint2 local_ntiles;
+    /// @brief Number of tiles
+    const uint2 grid_ntiles;
 
     /// @brief Data buffer
     T * d_buffer;
@@ -42,9 +42,6 @@ struct tiled_view {
     /// @brief Tile volume (may be larger than tile_ext_dim.x * tile_ext_dim.y for alignment)
     const std::size_t tile_vol;
 
-    /// @brief Start position of local tiles in global tile grid
-    uint2 local_tile_start;
-
     /**
      * @brief Buffer size
      * 
@@ -52,7 +49,7 @@ struct tiled_view {
      */
     __host__ __device__
     inline std::size_t buffer_size() const noexcept {
-        return tile_vol * static_cast<std::size_t>(local_ntiles.x) * local_ntiles.y;
+        return tile_vol * static_cast<std::size_t>(grid_ntiles.x) * grid_ntiles.y;
     };
 
     /**
@@ -83,7 +80,7 @@ struct tiled_view {
      */
     __host__ __device__
     inline T * tile_buffer( const unsigned int tx, const unsigned int ty ) const noexcept {
-        return & d_buffer[ (ty * local_ntiles.x + tx) * tile_vol ];
+        return & d_buffer[ (ty * grid_ntiles.x + tx) * tile_vol ];
     }
 
     /**
@@ -98,7 +95,7 @@ struct tiled_view {
      */
     __host__ __device__
     inline  T * tile_buffer( const uint2 tid ) const noexcept {
-        return & d_buffer[ (tid.y * local_ntiles.x + tid.x) * tile_vol ];
+        return & d_buffer[ (tid.y * grid_ntiles.x + tid.x) * tile_vol ];
     }
 
     /**
@@ -129,7 +126,7 @@ struct tiled_view {
      */
     __host__ __device__
     inline T * tile_data( const unsigned int tx, const unsigned int ty ) const noexcept {
-        return & d_buffer[ (ty * local_ntiles.x + tx) * tile_vol + inner_offset ];
+        return & d_buffer[ (ty * grid_ntiles.x + tx) * tile_vol + inner_offset ];
     }
 
     /**
@@ -144,7 +141,7 @@ struct tiled_view {
      */
     __host__ __device__
     inline T * tile_data( const uint2 tid ) const noexcept {
-        return & d_buffer[ (tid.y * local_ntiles.x + tid.x) * tile_vol + inner_offset ];
+        return & d_buffer[ (tid.y * grid_ntiles.x + tid.x) * tile_vol + inner_offset ];
     }
 
     /**
@@ -186,7 +183,7 @@ template< class T2, class T1 >
 __global__
 void gather( 
     T2 * const __restrict__ d_out, const unsigned int out_stride_y,
-    const tiled_view<T1> tiles )
+    const tiled2d_view<T1> tiles )
 {
     unsigned const tx = blockIdx.x;
     unsigned const ty = blockIdx.y;
@@ -213,7 +210,7 @@ template< class T2, class T1 >
 __global__
 void gather( 
     T2 * const __restrict__ d_out, const uint2 out_stride,
-    const tiled_view<T1> tiles )
+    const tiled2d_view<T1> tiles )
 {
     unsigned const tx = blockIdx.x;
     unsigned const ty = blockIdx.y;
@@ -238,7 +235,7 @@ void gather(
 template< class T2, class T1 >
 __global__
 void scatter( 
-    tiled_view<T1> tiles, 
+    tiled2d_view<T1> tiles, 
     T2 const * const __restrict__ d_in, const unsigned int in_stride_y
 ){
     unsigned const tx = blockIdx.x;
@@ -264,7 +261,7 @@ void scatter(
 template< class T2, class T1 >
 __global__
 void scatter( 
-    tiled_view<T1> tiles, 
+    tiled2d_view<T1> tiles, 
     T2 const * const __restrict__ d_in, const uint2 in_stride
 ){
     unsigned const tx = blockIdx.x;
@@ -290,7 +287,7 @@ void scatter(
 template< class T3, class T2, class T1 >
 __global__
 void scatter( 
-    tiled_view<T1> tiles, 
+    tiled2d_view<T1> tiles, 
     T2 const * const __restrict__ d_in, unsigned int const in_stride_y, T3 const scale
 ){
     unsigned const tx = blockIdx.x;
@@ -316,7 +313,7 @@ void scatter(
 template< class T3, class T2, class T1 >
 __global__
 void scatter( 
-    tiled_view<T1> tiles, 
+    tiled2d_view<T1> tiles, 
     T2 const * const __restrict__ d_in, uint2 const in_stride, T3 const scale
 ){
     unsigned const tx = blockIdx.x;
@@ -341,7 +338,7 @@ void scatter(
 
 template< typename T >
 __global__
-void local_copy_to_gc_x( tiled_view<T> tiles, const int periodic_x )
+void copy_to_gc_x( tiled2d_view<T> tiles, const int periodic_x )
 {
     const uint2  tile_idx = { blockIdx.x, blockIdx.y };
 
@@ -351,10 +348,10 @@ void local_copy_to_gc_x( tiled_view<T> tiles, const int periodic_x )
     auto const gc_x_upper = tiles.gc.x.upper;
     auto const dims_x = tiles.tile_dims.x;
 
-    {   // Copy from lower neighbour
+    {   // Copy from lower neighbor
         int neighbor_tx = tile_idx.x - 1;
         if ( periodic_x && neighbor_tx < 0 )
-            neighbor_tx += tiles.local_ntiles.x;
+            neighbor_tx += tiles.grid_ntiles.x;
 
         if ( neighbor_tx >= 0 ) {
             T * __restrict__ x_lower = tiles.tile_buffer( neighbor_tx, tile_idx.y );
@@ -366,12 +363,12 @@ void local_copy_to_gc_x( tiled_view<T> tiles, const int periodic_x )
         }
     }
 
-    {   // Copy from upper neighbour
+    {   // Copy from upper neighbor
         int neighbor_tx = tile_idx.x + 1;
-        if ( periodic_x && neighbor_tx >= static_cast<int>(tiles.local_ntiles.x) )
-            neighbor_tx -= tiles.local_ntiles.x;
+        if ( periodic_x && neighbor_tx >= static_cast<int>(tiles.grid_ntiles.x) )
+            neighbor_tx -= tiles.grid_ntiles.x;
 
-        if ( neighbor_tx < static_cast<int>(tiles.local_ntiles.x) ) {
+        if ( neighbor_tx < static_cast<int>(tiles.grid_ntiles.x) ) {
             T * __restrict__ x_upper = tiles.tile_buffer( neighbor_tx, tile_idx.y );
             for( unsigned idx = gpu::block::thread_rank(); idx < tiles.tile_ext_dims.y * gc_x_upper; idx += gpu::block::num_threads() ) {
                 const auto i = idx % gc_x_upper;
@@ -385,7 +382,7 @@ void local_copy_to_gc_x( tiled_view<T> tiles, const int periodic_x )
 
 template< typename T >
 __global__
-void local_copy_to_gc_y( tiled_view<T> tiles, const int periodic_y )
+void copy_to_gc_y( tiled2d_view<T> tiles, const int periodic_y )
 {
     const uint2  tile_idx = { blockIdx.x, blockIdx.y };
 
@@ -396,10 +393,10 @@ void local_copy_to_gc_y( tiled_view<T> tiles, const int periodic_y )
     auto const ext_dims_x = tiles.tile_ext_dims.x;
     auto const dims_y = tiles.tile_dims.y;
 
-    {   // Copy from lower neighbour
+    {   // Copy from lower neighbor
         int neighbor_ty = tile_idx.y - 1;
         if ( periodic_y && neighbor_ty < 0 )
-            neighbor_ty += tiles.local_ntiles.y;
+            neighbor_ty += tiles.grid_ntiles.y;
 
         if ( neighbor_ty >= 0 ) {
             T * __restrict__ y_lower = tiles.tile_buffer( tile_idx.x, neighbor_ty );
@@ -412,12 +409,12 @@ void local_copy_to_gc_y( tiled_view<T> tiles, const int periodic_y )
         }
     }
 
-    {   // Copy from upper neighbour
+    {   // Copy from upper neighbor
         int neighbor_ty = tile_idx.y + 1;
-        if ( periodic_y && neighbor_ty >= static_cast<int>(tiles.local_ntiles.y) )
-            neighbor_ty -= tiles.local_ntiles.y;
+        if ( periodic_y && neighbor_ty >= static_cast<int>(tiles.grid_ntiles.y) )
+            neighbor_ty -= tiles.grid_ntiles.y;
 
-        if ( neighbor_ty < static_cast<int>(tiles.local_ntiles.y) ) {
+        if ( neighbor_ty < static_cast<int>(tiles.grid_ntiles.y) ) {
             T * __restrict__ y_upper = tiles.tile_buffer( tile_idx.x, neighbor_ty );
             for( unsigned idx = gpu::block::thread_rank(); idx < gc_y_upper * ext_dims_x; idx += gpu::block::num_threads() ) {
                 const auto i = idx % ext_dims_x;
@@ -431,7 +428,7 @@ void local_copy_to_gc_y( tiled_view<T> tiles, const int periodic_y )
 
 template< typename T >
 __global__
-void local_add_from_gc_x( tiled_view<T> tiles, const int periodic_x )
+void add_from_gc_x( tiled2d_view<T> tiles, const int periodic_x )
 {
     const uint2  tile_idx = { blockIdx.x, blockIdx.y };
     T * __restrict__ local = tiles.tile_buffer( tile_idx );
@@ -440,10 +437,10 @@ void local_add_from_gc_x( tiled_view<T> tiles, const int periodic_x )
     auto const gc_x_upper = tiles.gc.x.upper;
     auto const dims_x = tiles.tile_dims.x;
 
-    {   // Add from lower neighbour
+    {   // Add from lower neighbor
         int neighbor_tx = tile_idx.x - 1;
         if ( periodic_x && neighbor_tx < 0 )
-            neighbor_tx += tiles.local_ntiles.x;
+            neighbor_tx += tiles.grid_ntiles.x;
 
         if ( neighbor_tx >= 0 ) {
             T * __restrict__ x_lower = tiles.tile_buffer( neighbor_tx, tile_idx.y );
@@ -455,12 +452,12 @@ void local_add_from_gc_x( tiled_view<T> tiles, const int periodic_x )
         }
     }
 
-    {   // Add from upper neighbour
+    {   // Add from upper neighbor
         int neighbor_tx = tile_idx.x + 1;
-        if ( periodic_x && neighbor_tx >= static_cast<int>(tiles.local_ntiles.x) )
-            neighbor_tx -= tiles.local_ntiles.x;
+        if ( periodic_x && neighbor_tx >= static_cast<int>(tiles.grid_ntiles.x) )
+            neighbor_tx -= tiles.grid_ntiles.x;
 
-        if ( neighbor_tx < static_cast<int>(tiles.local_ntiles.x) ) {
+        if ( neighbor_tx < static_cast<int>(tiles.grid_ntiles.x) ) {
             T * __restrict__ x_upper = tiles.tile_buffer( neighbor_tx, tile_idx.y );
             for( unsigned idx = gpu::block::thread_rank(); idx < tiles.tile_ext_dims.y * gc_x_lower; idx += gpu::block::num_threads() ) {
                 const auto i = idx % gc_x_lower;
@@ -473,7 +470,7 @@ void local_add_from_gc_x( tiled_view<T> tiles, const int periodic_x )
 
 template< typename T >
 __global__
-void local_add_from_gc_y( tiled_view<T> tiles, const int periodic_y )
+void add_from_gc_y( tiled2d_view<T> tiles, const int periodic_y )
 {
     const uint2 tile_idx = { blockIdx.x, blockIdx.y };
 
@@ -484,10 +481,10 @@ void local_add_from_gc_y( tiled_view<T> tiles, const int periodic_y )
     auto const ext_dims_x = tiles.tile_ext_dims.x;
     auto const dims_y = tiles.tile_dims.y;
 
-    {   // Add from lower neighbour
+    {   // Add from lower neighbor
         int neighbor_ty = tile_idx.y - 1;
         if ( periodic_y && neighbor_ty < 0 )
-            neighbor_ty += tiles.local_ntiles.y;
+            neighbor_ty += tiles.grid_ntiles.y;
 
         if ( neighbor_ty >= 0 ) {
             T * __restrict__ y_lower = tiles.tile_buffer( tile_idx.x, neighbor_ty );
@@ -500,12 +497,12 @@ void local_add_from_gc_y( tiled_view<T> tiles, const int periodic_y )
         }
     }
 
-    {   // Add from upper neighbour
+    {   // Add from upper neighbor
         int neighbor_ty = tile_idx.y + 1;
-        if ( periodic_y && neighbor_ty >= static_cast<int>(tiles.local_ntiles.y) )
-            neighbor_ty -= tiles.local_ntiles.y;
+        if ( periodic_y && neighbor_ty >= static_cast<int>(tiles.grid_ntiles.y) )
+            neighbor_ty -= tiles.grid_ntiles.y;
 
-        if ( neighbor_ty < static_cast<int>(tiles.local_ntiles.y) ) {
+        if ( neighbor_ty < static_cast<int>(tiles.grid_ntiles.y) ) {
             auto * __restrict__ y_upper = tiles.tile_buffer( tile_idx.x, neighbor_ty );
             for( unsigned idx = gpu::block::thread_rank(); idx < gc_y_lower * ext_dims_x; idx += gpu::block::num_threads() ) {
                 const auto i = idx % ext_dims_x;
@@ -519,7 +516,7 @@ void local_add_from_gc_y( tiled_view<T> tiles, const int periodic_y )
 
 template< typename T >
 __global__
-void x_shift_left( tiled_view<T> tiles, const unsigned shift )
+void x_shift_left( tiled2d_view<T> tiles, const unsigned shift )
 {
 
     auto * local = gpu::block::shared_mem<T>();
@@ -564,7 +561,7 @@ void x_shift_left( tiled_view<T> tiles, const unsigned shift )
  */
 template< typename T, typename S >
 __global__
-void kernel3_x( tiled_view<T> tiles, S const a, S const b, S const c, int const ext )
+void kernel3_x( tiled2d_view<T> tiles, S const a, S const b, S const c, int const ext )
 {
     auto * __restrict__ A = gpu::block::shared_mem<T>();
 
@@ -608,7 +605,7 @@ void kernel3_x( tiled_view<T> tiles, S const a, S const b, S const c, int const 
  */
 template< typename T, typename S >
 __global__
-void kernel3_y( tiled_view<T> tiles, S const a, S const b, S const c, int const ext )
+void kernel3_y( tiled2d_view<T> tiles, S const a, S const b, S const c, int const ext )
 {
     auto * __restrict__ A = gpu::block::shared_mem<T>();
 
@@ -657,7 +654,7 @@ void kernel3_y( tiled_view<T> tiles, S const a, S const b, S const c, int const 
  */
 template< typename T, typename S >
 __global__
-void kernel3_xy( tiled_view<T> tiles, S const a, S const b, S const c, int const ext )
+void kernel3_xy( tiled2d_view<T> tiles, S const a, S const b, S const c, int const ext )
 {
     auto * shm = gpu::block::shared_mem<T>();
 
@@ -702,417 +699,30 @@ void kernel3_xy( tiled_view<T> tiles, S const a, S const b, S const c, int const
     }
 }
 
-template< typename T >
-__global__
-void copy_to_gc_x_send( 
-    T * const __restrict__ lower, T * const __restrict__ upper,
-    tiled_view<T> tiles ) {
-    
-    auto const ext_dims = tiles.tile_ext_dims;
-    auto const gc_x_lower = tiles.gc.x.lower;
-    auto const gc_x_upper = tiles.gc.x.upper;
-    auto const ystride = tiles.tile_ystride();
-    auto const dims_x = tiles.tile_dims.x;
-    auto const ty = blockIdx.y;
-
-    // Note that blockIdx.x is constant inside a block so there is no thread divergence
-    if ( blockIdx.x == 0 ) {
-        // lower message
-        if ( lower != nullptr ) {
-            const unsigned int tx = 0;
-            T * __restrict__ local = tiles.tile_buffer( tx, ty );
-            T * __restrict__ msg = & lower [ ty * ext_dims.y * gc_x_upper ];
-            for( int idx = gpu::block::thread_rank(); idx < ext_dims.y * gc_x_upper; idx += gpu::block::num_threads() ) {
-                const int i = idx % gc_x_upper;
-                const int j = idx / gc_x_upper;
-                msg[ j * gc_x_upper + i ] = local[ j * ystride + gc_x_lower + i ];
-            }
-        }
-    } else {
-        // upper message
-        if ( upper != nullptr ) {
-            const unsigned int tx = tiles.local_ntiles.x - 1;
-            T * __restrict__ local = tiles.tile_buffer( tx, ty );
-            T * __restrict__ msg = & upper[ ty * ext_dims.y * gc_x_lower ];
-            for( int idx = gpu::block::thread_rank(); idx < ext_dims.y * gc_x_lower; idx += gpu::block::num_threads() ) {
-                const int i = idx % gc_x_lower;
-                const int j = idx / gc_x_lower;
-                msg[ j * gc_x_lower + i ] = local[ j * ystride + dims_x + i ];
-            }
-        }
-    }
-}
-
-template< typename T >
-__global__
-void copy_to_gc_x_recv( 
-    T * const __restrict__ lower, T * const __restrict__ upper,
-    tiled_view<T> tiles ) {
-
-    auto const ext_dims = tiles.tile_ext_dims;
-    auto const gc_x_lower = tiles.gc.x.lower;
-    auto const gc_x_upper = tiles.gc.x.upper;
-    auto const ystride = tiles.tile_ystride();
-    auto const dims_x = tiles.tile_dims.x;
-    auto const ty = blockIdx.y;
-
-    if ( blockIdx.x == 0 ) {
-        // lower message
-        if ( lower != nullptr ) {
-            const unsigned int tx = 0;
-            T * __restrict__ local = tiles.tile_buffer( tx, ty );
-            T * __restrict__ msg = & lower [ ty * ext_dims.y * gc_x_lower ];
-            for( int idx = gpu::block::thread_rank(); idx < ext_dims.y * gc_x_lower; idx += gpu::block::num_threads() ) {
-                const int i = idx % gc_x_lower;
-                const int j = idx / gc_x_lower;
-                local[ j * ystride + i ] = msg[ j * gc_x_lower + i ];
-            }
-        }
-    } else {
-        // upper message
-        if ( upper != nullptr ) {
-            const unsigned int tx = tiles.local_ntiles.x-1;
-            T * __restrict__ local = tiles.tile_buffer( tx, ty );
-            T * __restrict__ msg = & upper[ ty * ext_dims.y * gc_x_upper ];
-            for( int idx = gpu::block::thread_rank(); idx < ext_dims.y * gc_x_upper; idx += gpu::block::num_threads() ) {
-                const int i = idx % gc_x_upper;
-                const int j = idx / gc_x_upper;
-                local[ j * ystride + gc_x_lower + dims_x + i ] = msg[ j * gc_x_upper + i ];
-            }
-        }
-    }
-}
-
-template< typename T >
-__global__
-void copy_to_gc_y_send(  
-    T * const __restrict__ lower, T * const __restrict__ upper,
-    tiled_view<T> tiles ) {
-
-    auto const ext_dims = tiles.tile_ext_dims;
-    auto const gc_y_lower = tiles.gc.y.lower;
-    auto const gc_y_upper = tiles.gc.y.upper;
-    auto const ystride = tiles.tile_ystride();
-    auto const dims_y = tiles.tile_dims.y;
-    auto const tx = blockIdx.x;
-
-    if ( blockIdx.y == 0 ) {
-        // lower message
-        if ( lower != nullptr ) {
-            const unsigned int ty = 0;
-            T * __restrict__ local = tiles.tile_buffer( tx, ty );
-            T * __restrict__ msg = & lower [ tx * ext_dims.x * gc_y_upper ];
-            for( int idx = gpu::block::thread_rank(); idx < gc_y_upper * ext_dims.x; idx += gpu::block::num_threads() ) {
-                const int i = idx % ext_dims.x;
-                const int j = idx / ext_dims.x;
-                msg[ j * ext_dims.x + i ] = local[ ( gc_y_lower + j ) * ystride + i ];
-            }
-        }
-    } else {
-        // upper message
-        if ( upper != nullptr ) {
-            const unsigned int ty = tiles.local_ntiles.y - 1;
-            T * __restrict__ local = tiles.tile_buffer( tx, ty );
-            T * __restrict__ msg = & upper[ tx * ext_dims.x * gc_y_lower ];
-            for( int idx = gpu::block::thread_rank(); idx < gc_y_lower * ext_dims.x; idx += gpu::block::num_threads() ) {
-                const int i = idx % ext_dims.x;
-                const int j = idx / ext_dims.x;
-                msg[ j * ext_dims.x + i ] = local[ ( dims_y + j ) * ystride + i ];
-            }
-        }
-    }
-}
-
-template< typename T >
-__global__
-void copy_to_gc_y_recv( 
-    T * const __restrict__ lower, T * const __restrict__ upper,
-    tiled_view<T> tiles ) {
-
-    auto const ext_dims = tiles.tile_ext_dims;
-    auto const gc_y_lower = tiles.gc.y.lower;
-    auto const gc_y_upper = tiles.gc.y.upper;
-    auto const ystride = tiles.tile_ystride();
-    auto const dims_y = tiles.tile_dims.y;
-    auto const tx = blockIdx.x;
-    
-    if ( blockIdx.y == 0 ) {
-        // lower message
-        if ( lower != nullptr ) {
-            const unsigned int ty = 0;
-            T * __restrict__ local = tiles.tile_buffer( tx, ty );
-            T * __restrict__ msg = & lower [ tx * ext_dims.x * gc_y_lower ];
-            for( int idx = gpu::block::thread_rank(); idx < gc_y_lower * ext_dims.x; idx += gpu::block::num_threads() ) {
-                const int i = idx % ext_dims.x;
-                const int j = idx / ext_dims.x;
-                local[ j * ystride + i ] =  msg[ j * ext_dims.x + i ];
-            }
-        }
-    } else {
-        // upper message
-        if ( upper != nullptr ) {
-            const unsigned int ty = tiles.local_ntiles.y - 1;
-            T * __restrict__ local = tiles.tile_buffer( tx, ty );
-            T * __restrict__ msg = & upper[ tx * ext_dims.x * gc_y_upper ];
-            for( int idx = gpu::block::thread_rank(); idx < gc_y_upper * ext_dims.x; idx += gpu::block::num_threads() ) {
-                const int i = idx % ext_dims.x;
-                const int j = idx / ext_dims.x;
-                local[ ( gc_y_lower + dims_y + j ) * ystride + i ] =  msg[ j * ext_dims.x + i ];
-            }
-        }
-    }
-}
-
-template< typename T >
-__global__
-void add_from_gc_x_send( 
-    T * const __restrict__ lower, T * const __restrict__ upper,
-    tiled_view<T> tiles ) {
-
-    auto const ext_dims = tiles.tile_ext_dims;
-    auto const gc_x_lower = tiles.gc.x.lower;
-    auto const gc_x_upper = tiles.gc.x.upper;
-    auto const ystride = tiles.tile_ystride();
-    auto const dims_x = tiles.tile_dims.x;
-    auto const ty = blockIdx.y;
-    
-    if ( blockIdx.x == 0 ) {
-        // lower message
-        if ( lower != nullptr ) {
-            const unsigned int tx = 0;
-            T * __restrict__ local = tiles.tile_buffer( tx, ty );
-            T * __restrict__ msg = & lower [ ty * ext_dims.y * gc_x_lower ];
-            for( int idx = gpu::block::thread_rank(); idx < ext_dims.y * gc_x_lower; idx += gpu::block::num_threads() ) {
-                const int i = idx % gc_x_lower;
-                const int j = idx / gc_x_lower;
-                msg[ j * gc_x_lower + i ] = local[ j * ystride + i ];
-            }
-        }
-    } else {
-        // upper message
-        if ( upper != nullptr ) {
-            const unsigned int tx = tiles.local_ntiles.x - 1;
-            T * __restrict__ local = tiles.tile_buffer( tx, ty );
-            T * __restrict__ msg = & upper[ ty * ext_dims.y * gc_x_upper ];
-            for( int idx = gpu::block::thread_rank(); idx < ext_dims.y * gc_x_upper; idx += gpu::block::num_threads() ) {
-                const int i = idx % gc_x_upper;
-                const int j = idx / gc_x_upper;
-                msg[ j * gc_x_upper + i ] = local[ j * ystride + gc_x_lower + dims_x + i ];
-            }
-        }
-    }
-}
-
-template< typename T >
-__global__
-void add_from_gc_x_recv( 
-    T * const __restrict__ lower, T * const __restrict__ upper,
-    tiled_view<T> tiles ) {
-
-    auto const ext_dims = tiles.tile_ext_dims;
-    auto const gc_x_lower = tiles.gc.x.lower;
-    auto const gc_x_upper = tiles.gc.x.upper;
-    auto const ystride = tiles.tile_ystride();
-    auto const dims_x = tiles.tile_dims.x;
-    auto const ty = blockIdx.y;
-    
-    if ( blockIdx.x == 0 ) {
-        // lower message
-        if ( lower != nullptr ) {
-            const unsigned int tx = 0;
-            T * __restrict__ local = tiles.tile_buffer( tx, ty );
-            T * __restrict__ msg = & lower [ ty * ext_dims.y * gc_x_upper ];
-            for( int idx = gpu::block::thread_rank(); idx < ext_dims.y * gc_x_upper; idx += gpu::block::num_threads() ) {
-                const int i = idx % gc_x_upper;
-                const int j = idx / gc_x_upper;
-                local[ j * ystride + gc_x_lower + i ] += msg[ j * gc_x_upper + i ] ;
-            }
-        }
-    } else {
-        // upper message
-        if ( upper != nullptr ) {
-            const unsigned int tx = tiles.local_ntiles.x - 1;
-            T * __restrict__ local = tiles.tile_buffer( tx, ty );
-            T * __restrict__ msg = & upper[ ty * ext_dims.y * gc_x_lower ];
-            for( int idx = gpu::block::thread_rank(); idx < ext_dims.y * gc_x_lower; idx += gpu::block::num_threads() ) {
-                const int i = idx % gc_x_lower;
-                const int j = idx / gc_x_lower;
-                local[ j * ystride + dims_x + i ] += msg[ j * gc_x_lower + i ] ;
-            }
-        }
-    }
-}
-
-template< typename T >
-__global__
-void add_from_gc_y_send( 
-    T * const __restrict__ lower, T * const __restrict__ upper,
-    tiled_view<T> tiles ) {
-
-    auto const ext_dims = tiles.tile_ext_dims;
-    auto const gc_y_lower = tiles.gc.y.lower;
-    auto const gc_y_upper = tiles.gc.y.upper;
-    auto const ystride = tiles.tile_ystride();
-    auto const dims_y = tiles.tile_dims.y;
-    auto const tx = blockIdx.x;
-
-    if ( blockIdx.y == 0 ) {
-        // lower message
-        if ( lower != nullptr ) {
-            const unsigned int ty = 0;
-            T * __restrict__ local = tiles.tile_buffer( tx, ty );
-            T * __restrict__ msg = & lower [ tx * ( ext_dims.x * gc_y_lower ) ];
-            for( int idx = gpu::block::thread_rank(); idx < gc_y_lower * ext_dims.x; idx += gpu::block::num_threads() ) {
-                const int i = idx % ext_dims.x;
-                const int j = idx / ext_dims.x;
-                msg[ j * ext_dims.x + i ] = local[ j * ystride + i ];
-            }
-        }
-    } else {
-        // upper message
-        if ( upper != nullptr ) {
-            const unsigned int ty = tiles.local_ntiles.y-1;
-            T * __restrict__ local = tiles.tile_buffer( tx, ty );
-            T * __restrict__ msg = & upper[ tx * gc_y_upper * ext_dims.x ];
-            for( int idx = gpu::block::thread_rank(); idx < gc_y_upper * ext_dims.x; idx += gpu::block::num_threads() ) {
-                const int i = idx % ext_dims.x;
-                const int j = idx / ext_dims.x;
-                msg[ j * ext_dims.x + i ] = local[ ( gc_y_lower + dims_y + j ) * ystride + i ];
-            }
-        }
-    }
-}
-
-template< typename T >
-__global__
-void add_from_gc_y_recv( 
-    T * const __restrict__ lower, T * const __restrict__ upper,
-    tiled_view<T> tiles ) {
-
-    auto const ext_dims = tiles.tile_ext_dims;
-    auto const gc_y_lower = tiles.gc.y.lower;
-    auto const gc_y_upper = tiles.gc.y.upper;
-    auto const ystride = tiles.tile_ystride();
-    auto const dims_y = tiles.tile_dims.y;
-    auto const tx = blockIdx.x;
-    
-    if ( blockIdx.y == 0 ) {
-        // lower message
-        if ( lower != nullptr ) {
-            const unsigned int ty = 0;
-            T * __restrict__ local = tiles.tile_buffer( tx, ty );
-            T * __restrict__ msg = & lower [ tx * gc_y_upper * ext_dims.x ];
-            for( int idx = gpu::block::thread_rank(); idx < gc_y_upper * ext_dims.x; idx += gpu::block::num_threads() ) {
-                const int i = idx % ext_dims.x;
-                const int j = idx / ext_dims.x;
-                local[ ( gc_y_lower + j ) * ystride + i ] += msg[ j * ext_dims.x + i ];
-            }
-        }
-    } else {
-        // upper message
-        if ( upper != nullptr ) {
-            const unsigned int ty = tiles.local_ntiles.y - 1;
-            T * __restrict__ local = tiles.tile_buffer( tx, ty );
-            T * __restrict__ msg = & upper[ tx * gc_y_lower * ext_dims.x ];
-            for( int idx = gpu::block::thread_rank(); idx < gc_y_lower * ext_dims.x; idx += gpu::block::num_threads() ) {
-                const int i = idx % ext_dims.x;
-                const int j = idx / ext_dims.x;
-                local[ ( dims_y + j ) * ystride + i ] +=  msg[ j * ext_dims.x + i ];
-            }
-        }
-    }
-}
-
 } // namespace kernel
 
 /**
- * @brief Tiled grid class with MPI support
+ * @brief Tiled grid class
  * 
  */
 template <class T>
-class tiled {
+class tiled2d {
     protected:
-
-    // Tags are paired so that a message sent with dest::lower is received with
-    // source::upper (both have the same value). This ensures MPI tag matching
-    // between sender and receiver without extra bookkeeping.
-
-    /// @brief tags for outgoing messages
-    struct source { enum tag { lower = 0, upper = 1 }; };
-    /// @brief tags for incoming messages
-    struct dest   { enum tag { upper = 0, lower = 1 }; };
-
-    /// @brief Parallel partition
-    const mpi::cart2d & part;
-
-    /// @brief Local number of tiles
-    uint2 local_ntiles;
-
-    /// @brief Start position of local tiles in global tile grid
-    uint2 local_tile_start;
-
-    /// @brief Consider local boundaries periodic
-    int2 local_periodic;
-
-    /// @brief Local grid dimensions (all local tiles)
-    uint2 local_dims;
-
-    /// @brief Buffers for sending messages
-    bounds< mpi::message<T>* > msg_send;
-
-    /// @brief Buffers for receiving messages
-    bounds< mpi::message<T>* > msg_recv;
 
     /// @brief Data buffer
     T * d_buffer;
 
-    /**
-     * @brief Set the local node information. This information will (may) be
-     * different for each parallel node
-     * 
-     * @note Global periodic information is taken from the parallel partition
-     * 
-     */
-    void initialize( ) {
-
-        // Get local number of tiles and position
-        part.grid_local( global_ntiles, local_ntiles, local_tile_start );
-
-        // Get local grid size
-        local_dims = local_ntiles * tile_dims;
-
-        // Get local periodic flag
-        local_periodic.x = part.periodic.x && (part.dims.x == 1);
-        local_periodic.y = part.periodic.y && (part.dims.y == 1);
-
-        // Allocate main data buffer
-        d_buffer = gpu::device::malloc<T>( buffer_size() );
-
-        // Get maximum message size
-        int max_msg_size = std::max(
-            ( local_ntiles.y * tile_ext_dims.y ) * std::max( gc.x.lower, gc.x.upper ),
-            std::max( gc.y.lower, gc.y.upper ) * ( local_ntiles.x * tile_ext_dims.x )
-        );
-
-        // Allocate message buffers
-        msg_recv.lower = new mpi::message<T>( max_msg_size, part.get_comm() );
-        msg_recv.upper = new mpi::message<T>( max_msg_size, part.get_comm() );
-        msg_send.lower = new mpi::message<T>( max_msg_size, part.get_comm() );
-        msg_send.upper = new mpi::message<T>( max_msg_size, part.get_comm() );
-
-    }
-
     private:
 
     /**
-     * @brief Validate grid / parallel parameters. The execution will stop if
-     * errors are found.
+     * @brief Validate grid parameters. The execution will stop if errors are
+     * found.
      * 
      */
     void validate_parameters() {
         // Grid parameters
-        if ( global_ntiles.x == 0 || global_ntiles.y == 0 ) {
-            util::fatal( "Invalid number of tiles: " + to_string(global_ntiles) );
+        if ( grid_ntiles.x == 0 || grid_ntiles.y == 0 ) {
+            util::fatal( "Invalid number of tiles: " + to_string(grid_ntiles) );
         }
 
         if ( tile_dims.x == 0 || tile_dims.y == 0 ) {
@@ -1124,27 +734,12 @@ class tiled {
 
         if ( gc.y.lower > tile_dims.y || gc.y.upper > tile_dims.y )
             util::fatal( "Number of y guard cells exceeds tile size along y" );
-
-        // Parallel partition
-        if ( part.dims.x > global_ntiles.x ) {
-            util::fatal ( "Number of parallel nodes along x (" +
-                         std::to_string(part.dims.x) +
-                         ") is larger than number of tiles along x(" +
-                         std::to_string(global_ntiles.x) + ')');
-        }
-
-        if ( part.dims.y > global_ntiles.y ) {
-            util::fatal ( "Number of parallel nodes along y (" +
-                         std::to_string(part.dims.y) +
-                         ") is larger than number of tiles along y(" +
-                         std::to_string(global_ntiles.y) + ')');
-        }
     }
 
     public:
 
-    /// @brief Global number of tiles
-    const uint2 global_ntiles;
+    /// @brief Number of tiles
+    const uint2 grid_ntiles;
 
     /// @brief Tile grid dimensions
     const uint2 tile_dims;
@@ -1161,34 +756,41 @@ class tiled {
     /// @brief Tile volume (may be larger than tile_ext_dim.x * tile_ext_dim.y for alignment)
     const std::size_t tile_vol;
 
+    /// @brief Grid dimensions (all tiles, excluding guard cells)
+    const uint2 grid_dims;
+
+    /// @brief Periodic boundaries
+    const int2 grid_periodic;
+
     /// @brief Object name
     std::string name;
 
     /**
      * @brief Construct a new grid object
      * 
-     * @param global_ntiles     Global number of tiles
-     * @param tile_dims         Individual tile size
-     * @param gc                Number of guard cells
-     * @param part              Parallel partition
+     * @param ntiles        Number of tiles
+     * @param tile_dims     Individual tile size
+     * @param gc            Number of guard cells
+     * @param periodic      Periodic boundaries
      */
-    tiled( uint2 const global_ntiles, uint2 const tile_dims, bounds_2d<unsigned int> const gc, const mpi::cart2d & part ):
-        part( part ),
+    tiled2d( uint2 const ntiles, uint2 const tile_dims, bounds_2d<unsigned int> const gc, int2 const periodic ):
         d_buffer( nullptr ), 
-        global_ntiles( global_ntiles ),
+        grid_ntiles( ntiles ),
         tile_dims( tile_dims ),
         gc(gc),
         tile_ext_dims( make_uint2( gc.x.lower + tile_dims.x + gc.x.upper,
                             gc.y.lower + tile_dims.y + gc.y.upper )),
         inner_offset( gc.y.lower * tile_ext_dims.x + gc.x.lower ),
         tile_vol( roundup<4>( tile_ext_dims.x * tile_ext_dims.y ) ),
+        grid_dims( ntiles * tile_dims ),
+        grid_periodic( periodic ),
         name( "tiled grid" )
     {
         // Validate parameters
         validate_parameters();
 
-        // Set local information (ntiles, tile_start and local_periodic)
-        initialize();
+        // Allocate main data buffer
+        d_buffer = gpu::device::malloc<T>( buffer_size() );
     };
 
     /**
@@ -1196,72 +798,58 @@ class tiled {
      * 
      * @note: The number of guard cells is set to 0
      * 
-     * @param global_ntiles     Global number of tiles
-     * @param tile_dims                Individual tile size
-     * @param part              Parallel partition
+     * @param ntiles        Number of tiles
+     * @param tile_dims     Individual tile size
+     * @param periodic      Periodic boundaries
      */
-    tiled( uint2 const global_ntiles, uint2 const tile_dims, const mpi::cart2d & part ):
-        part( part ),
+    tiled2d( uint2 const ntiles, uint2 const tile_dims, int2 const periodic ):
         d_buffer( nullptr ),
-        global_ntiles( global_ntiles ),
+        grid_ntiles( ntiles ),
         tile_dims( tile_dims ),
         gc( 0 ),
         tile_ext_dims( make_uint2( tile_dims.x, tile_dims.y )),
         inner_offset( 0 ),
         tile_vol( roundup<4>( tile_dims.x * tile_dims.y )),
+        grid_dims( ntiles * tile_dims ),
+        grid_periodic( periodic ),
         name( "tiled grid" )
     {
         // Validate parameters
         validate_parameters();
 
-        // Set local information (ntiles, tile_start and periodic)
-        initialize();
+        // Allocate main data buffer
+        d_buffer = gpu::device::malloc<T>( buffer_size() );
     };
 
     /**
     * @brief Move constructor
     *
-    * @note Steals the data buffer and message buffers from `other`, leaving
-    *       it in a valid but empty state (safe to destruct).
+    * @note Steals the data buffer from `other`, leaving it in a valid but
+    *       empty state (safe to destruct).
     *
     * @param other     tiled grid to move from
     */
-    tiled( tiled && other ) noexcept :
-        part( other.part ),
-        local_ntiles( other.local_ntiles ),
-        local_tile_start( other.local_tile_start ),
-        local_periodic( other.local_periodic ),
-        local_dims( other.local_dims ),
-        msg_send( other.msg_send ),
-        msg_recv( other.msg_recv ),
+    tiled2d( tiled2d && other ) noexcept :
         d_buffer( other.d_buffer ),
-        global_ntiles( other.global_ntiles ),
+        grid_ntiles( other.grid_ntiles ),
         tile_dims( other.tile_dims ),
         gc( other.gc ),
         tile_ext_dims( other.tile_ext_dims ),
         inner_offset( other.inner_offset ),
         tile_vol( other.tile_vol ),
+        grid_dims( other.grid_dims ),
+        grid_periodic( other.grid_periodic ),
         name( std::move( other.name ) )
     {
         // Null out other's owned resources so its destructor is a no-op
         other.d_buffer = nullptr;
-
-        other.msg_send.lower = nullptr;
-        other.msg_send.upper = nullptr;
-        other.msg_recv.lower = nullptr;
-        other.msg_recv.upper = nullptr;
     }
 
     /**
      * @brief tiled grid destructor
      * 
      */
-    ~tiled(){
-        delete msg_recv.lower;
-        delete msg_recv.upper;
-        delete msg_send.lower;
-        delete msg_send.upper;
-
+    ~tiled2d(){
         if ( d_buffer != nullptr ) gpu::device::free( d_buffer );
     };
 
@@ -1269,29 +857,28 @@ class tiled {
      * @brief Delete default copy constructor
      * 
      */
-    tiled(const tiled&) = delete;
+    tiled2d(const tiled2d&) = delete;
 
     /**
      * @brief Delete default copy assignment
      * 
      */
-    tiled& operator=(const tiled&) = delete;
+    tiled2d& operator=(const tiled2d&) = delete;
 
     /**
      * @brief Returns a view of the tiled grid
      * 
-     * @return tiled_view<T> 
+     * @return tiled2d_view<T> 
      */
-    tiled_view<T> view() noexcept {
+    tiled2d_view<T> view() noexcept {
         return { 
-            local_ntiles, 
+            grid_ntiles, 
             d_buffer, 
             tile_dims,
             tile_ext_dims, 
             inner_offset, 
             gc,
-            tile_vol,
-            local_tile_start };
+            tile_vol };
     }
 
     /**
@@ -1301,18 +888,17 @@ class tiled {
      *       to a read-only kernel. view() stays non-const: handing out a
      *       mutable view is a mutating operation on the grid.
      * 
-     * @return tiled_view<const T> 
+     * @return tiled2d_view<const T> 
      */
-    tiled_view<const T> cview() const noexcept {
+    tiled2d_view<const T> cview() const noexcept {
         return { 
-            local_ntiles, 
+            grid_ntiles, 
             d_buffer, 
             tile_dims,
             tile_ext_dims, 
             inner_offset, 
             gc,
-            tile_vol,
-            local_tile_start };
+            tile_vol };
     }
 
     /**
@@ -1348,7 +934,7 @@ class tiled {
      * @return T* 
      */
     T * tile_buffer( const unsigned int tx, const unsigned int ty ) const noexcept {
-        return & d_buffer[ (ty * local_ntiles.x + tx) * tile_vol ];
+        return & d_buffer[ (ty * grid_ntiles.x + tx) * tile_vol ];
     }
 
     /**
@@ -1362,7 +948,7 @@ class tiled {
      * @return T* 
      */
     T * tile_buffer( const uint2 tid ) const noexcept {
-        return & d_buffer[ (tid.y * local_ntiles.x + tid.x) * tile_vol ];
+        return & d_buffer[ (tid.y * grid_ntiles.x + tid.x) * tile_vol ];
     }
 
     /**
@@ -1391,7 +977,7 @@ class tiled {
      * @return T* 
      */
     T * tile_data( const unsigned int tx, const unsigned int ty ) const noexcept {
-        return & d_buffer[ (ty * local_ntiles.x + tx) * tile_vol + inner_offset ];
+        return & d_buffer[ (ty * grid_ntiles.x + tx) * tile_vol + inner_offset ];
     }
 
     /**
@@ -1405,43 +991,29 @@ class tiled {
      * @return T* 
      */
     T * tile_data( const uint2 tid ) const noexcept {
-        return & d_buffer[ (tid.y * local_ntiles.x + tid.x) * tile_vol + inner_offset ];
+        return & d_buffer[ (tid.y * grid_ntiles.x + tid.x) * tile_vol + inner_offset ];
     }
 
     /**
-     * @brief Get the local number of tiles
+     * @brief Get the number of tiles
      * 
      * @return uint2 
      */
-    uint2 get_local_ntiles() const noexcept { return local_ntiles; };
+    uint2 get_grid_ntiles() const noexcept { return grid_ntiles; };
 
     /**
-     * @brief Returns the local tile offset in the global MPI tile grid
+     * @brief Get the grid dimensions (all tiles, excluding guard cells)
      * 
      * @return uint2 
      */
-    uint2 get_local_tile_start() const noexcept { return local_tile_start; };
+    uint2 get_grid_dims() const noexcept { return grid_dims; }
 
     /**
-     * @brief Get the global grid dimensions
+     * @brief Get the periodic boundaries flags
      * 
-     * @return uint2 
+     * @return int2 
      */
-    uint2 get_global_dims() const noexcept { return global_ntiles  * tile_dims; }
-
-    /**
-     * @brief Get the local dims object
-     * 
-     * @return uint2 
-     */
-    uint2 get_local_dims() const noexcept { return local_dims; }
-
-    /**
-     * @brief Get the parallel 
-     * 
-     * @return const mpi::cart2d& 
-     */
-    const mpi::cart2d & get_part() const noexcept { return  part; }
+    int2 get_grid_periodic() const noexcept { return grid_periodic; }
 
     /**
      * @brief Stream extraction
@@ -1450,12 +1022,10 @@ class tiled {
      * @param obj 
      * @return std::ostream& 
      */
-    friend std::ostream& operator<<(std::ostream& os, const tiled & obj) {
+    friend std::ostream& operator<<(std::ostream& os, const tiled2d & obj) {
         return os 
             << obj.name << "{ " 
-            << obj.local_ntiles << " local tiles, "
-            << obj.local_tile_start << " local start, "
-            << obj.global_ntiles << " global tiles, "
+            << obj.grid_ntiles << " tiles, "
             << obj.tile_dims << " points/tile }";
     }
 
@@ -1466,7 +1036,7 @@ class tiled {
      * @return total size of data buffers (in elements)
      */
     std::size_t buffer_size() const noexcept {
-        return (static_cast <std::size_t> (tile_vol)) * ( local_ntiles.x * local_ntiles.y ) ;
+        return (static_cast <std::size_t> (tile_vol)) * ( grid_ntiles.x * grid_ntiles.y ) ;
     };
 
     /**
@@ -1491,9 +1061,9 @@ class tiled {
      * 
      * @param rhs         Other object to add
      */
-    void add( const tiled &rhs ) {
+    void add( const tiled2d &rhs ) {
         // Check that the objects are compatible
-        assert(( local_ntiles == rhs.get_local_ntiles() && tile_vol == rhs.tile_vol ));
+        assert(( grid_ntiles == rhs.get_grid_ntiles() && tile_vol == rhs.tile_vol ));
 
         size_t const size = buffer_size( );
         int const block = 512;
@@ -1508,7 +1078,7 @@ class tiled {
      * @param rhs           Other grid to add
      * @return grid<T>& 
      */
-    tiled & operator+=(const tiled & rhs) {
+    tiled2d & operator+=(const tiled2d & rhs) {
         add( rhs );
         return *this;
     }
@@ -1518,7 +1088,7 @@ class tiled {
      * 
      * @note
      * The default behavior is to output data into a contiguous array of 
-     * dimensions local_dims.y * local_dims.x. The stride parameter can be used
+     * dimensions grid_dims.y * grid_dims.x. The stride parameter can be used
      * to specify different memory layouts.
      * 
      * @tparam T2               Output buffer datatype, must support T2 = T assignment
@@ -1532,14 +1102,14 @@ class tiled {
 
         // Default to contiguous memory layout
         if ( stride.x == 0 ) {
-            stride = make_uint2( 1, local_dims.x );
+            stride = make_uint2( 1, grid_dims.x );
         }
 
         // Check that y stride is valid
         assert(( stride.y > 0 ));
 
         dim3 block( 64 );
-        dim3 grid( local_ntiles.x, local_ntiles.y );
+        dim3 grid( grid_ntiles.x, grid_ntiles.y );
 
         if ( stride.x == 1 ) {
             // Optimized version for x stride == 1
@@ -1553,7 +1123,7 @@ class tiled {
             );
         }
 
-        return local_dims.x * local_dims.y;
+        return grid_dims.x * grid_dims.y;
     }
 
     /**
@@ -1561,7 +1131,7 @@ class tiled {
      * 
      * @note
      * The default behavior is consider that the input data is a contiguous
-     * array of dimensions local_dims.y * local_dims.x. The stride parameter
+     * array of dimensions grid_dims.y * grid_dims.x. The stride parameter
      * can be used to specify different memory layouts.
      * 
      * @tparam T2               Input buffer datatype
@@ -1575,14 +1145,14 @@ class tiled {
 
         // Default to contiguous memory layout
         if ( stride.x == 0 ) {
-            stride = make_uint2( 1, local_dims.x );
+            stride = make_uint2( 1, grid_dims.x );
         }
 
         // Check that y stride is valid
         assert(( stride.y > 0 ));
 
         dim3 block( 64 );
-        dim3 grid( local_ntiles.x, local_ntiles.y );
+        dim3 grid( grid_ntiles.x, grid_ntiles.y );
 
         if ( stride.x == 1 ) {
             // Optimized version for x stride == 1
@@ -1600,7 +1170,7 @@ class tiled {
         // Update guard cell values
         copy_to_gc();
 
-        return local_dims.x * local_dims.y;
+        return grid_dims.x * grid_dims.y;
     }
 
     /**
@@ -1608,7 +1178,7 @@ class tiled {
      * 
      * @note
      * The default behavior is consider that the input data is a contiguous
-     * array of dimensions local_dims.y * local_dims.x. The stride parameter
+     * array of dimensions grid_dims.y * grid_dims.x. The stride parameter
      * can be used to specify different memory layouts.
      *
      * The operation T2 = T3 * T must be supported.
@@ -1627,14 +1197,14 @@ class tiled {
 
         // Default to contiguous memory layout
         if ( stride.x == 0 ) {
-            stride = make_uint2( 1, local_dims.x );
+            stride = make_uint2( 1, grid_dims.x );
         }
 
         // Check that y stride is valid
         assert(( stride.y > 0 ));
 
         dim3 block( 64 );
-        dim3 grid( local_ntiles.x, local_ntiles.y );
+        dim3 grid( grid_ntiles.x, grid_ntiles.y );
 
         if ( stride.x == 1 ) {
             // Optimized version for x stride == 1
@@ -1651,209 +1221,37 @@ class tiled {
         // Update guard cell values
         copy_to_gc();
 
-        return local_dims.x * local_dims.y;
+        return grid_dims.x * grid_dims.y;
     }
-
-    protected:
-
-    // The local_* guard cell routines below only handle tile-to-tile copies
-    // inside this node. Used on their own in a multi-node run they leave the
-    // guard cells on the node boundary stale, with no diagnostic. They are
-    // implementation details of copy_to_gc_x() / copy_to_gc_y(); external
-    // callers should use those instead.
 
     /**
      * @brief Copies edge values to X neighboring guard cells
-     * 
-     * @note Node local operation, does not exchange data with other parallel
-     *       nodes. Use copy_to_gc_x() instead.
      */
-    void local_copy_to_gc_x() {
+    void copy_to_gc_x() {
 
-        dim3 grid( local_ntiles.x, local_ntiles.y );
+        dim3 grid( grid_ntiles.x, grid_ntiles.y );
         dim3 block( 64 );
 
-        kernel::local_copy_to_gc_x <<< grid, block >>> (
-            view(), local_periodic.x
+        kernel::copy_to_gc_x <<< grid, block >>> (
+            view(), grid_periodic.x
         );
     }
 
     /**
      * @brief Copies edge values to Y neighboring guard cells
-     * 
-     * @note Node local operation, does not exchange data with other parallel
-     *       nodes. Use copy_to_gc_y() instead.
-     */
-    void local_copy_to_gc_y() {
-
-        dim3 grid( local_ntiles.x, local_ntiles.y );
-        dim3 block( 64 );
-
-        kernel::local_copy_to_gc_y <<< grid, block >>> (
-            view(), local_periodic.y
-        );
-    }
-
-    public:
-
-    /**
-     * @brief Copies x values to neighboring guard cells, including cells on 
-     *        other parallel nodes
-     * 
-     * @warning Collective operation, must be called by all parallel nodes.
-     */
-    void copy_to_gc_x() {
-
-        // Get x neighbors
-        int lnode = part.get_neighbor(-1, 0 );
-        int unode = part.get_neighbor(+1, 0 );
-
-        // Disable messages if only 1 node along  x direction
-        if ( part.dims.x == 1 ) lnode = unode = -1;
-
-        // Active messages
-        const bool send_lower = lnode >= 0 && gc.x.upper > 0;
-        const bool send_upper = unode >= 0 && gc.x.lower > 0;
-        const bool recv_lower = lnode >= 0 && gc.x.lower > 0;
-        const bool recv_upper = unode >= 0 && gc.x.upper > 0;
-
-        // Post message receives
-        if ( recv_lower ) msg_recv.lower->irecv( lnode, source::lower );
-        if ( recv_upper ) msg_recv.upper->irecv( unode, source::upper );
-
-        // Pack send messages
-        if ( send_lower || send_upper ) {
-            dim3 grid( 2, local_ntiles.y );
-            dim3 block( 64 );
-
-            T * lower = ( send_lower ) ? msg_send.lower -> buffer : nullptr;
-            T * upper = ( send_upper ) ? msg_send.upper -> buffer : nullptr;
-
-            kernel::copy_to_gc_x_send <<< grid, block >>> (
-                lower, upper, view()
-            );
-            gpu::device::sync();
-        }
-
-        // Send message - lower neighbor
-        if ( send_lower ) {
-            const int msg_size = ( tile_ext_dims.y * local_ntiles.y ) * gc.x.upper;
-            msg_send.lower->isend( msg_size, lnode, dest::lower );
-        }
-
-        // Send message - upper neighbor
-        if ( send_upper ) {
-            const int msg_size = ( tile_ext_dims.y * local_ntiles.y ) * gc.x.lower;
-            msg_send.upper->isend( msg_size, unode, dest::upper );
-        }
-
-        // Process local tiles
-        local_copy_to_gc_x();
-
-        // Wait for receive messages
-        if ( recv_lower ) msg_recv.lower-> wait();
-        if ( recv_upper ) msg_recv.upper-> wait();
-
-        // Unpack receive messages
-        if ( recv_lower || recv_upper ) {
-            dim3 grid( 2, local_ntiles.y );
-            dim3 block( 64 );
-
-            T * lower = ( recv_lower ) ? msg_recv.lower -> buffer : nullptr;
-            T * upper = ( recv_upper ) ? msg_recv.upper -> buffer : nullptr;
-
-            kernel::copy_to_gc_x_recv <<< grid, block >>>(
-                lower, upper, view()
-            );
-            gpu::device::sync();
-        }
-
-
-        // Wait for send messages to complete
-        if ( send_lower ) msg_send.lower->wait( );
-        if ( send_upper ) msg_send.upper->wait( );
-    }
-
-    /**
-     * @brief Copies y values to neighboring guard cells, including cells on 
-     *        other parallel nodes
-     * 
-     * @warning Collective operation, must be called by all parallel nodes.
      */
     void copy_to_gc_y() {
 
-        // Get y neighbors
-        int lnode = part.get_neighbor(0, -1);
-        int unode = part.get_neighbor(0, +1);
+        dim3 grid( grid_ntiles.x, grid_ntiles.y );
+        dim3 block( 64 );
 
-        // Disable messages if only 1 node along y direction
-        if ( part.dims.y == 1 ) lnode = unode = -1;
-
-        // Active messages
-        const bool send_lower = lnode >= 0 && gc.y.upper > 0;
-        const bool send_upper = unode >= 0 && gc.y.lower > 0;
-        const bool recv_lower = lnode >= 0 && gc.y.lower > 0;
-        const bool recv_upper = unode >= 0 && gc.y.upper > 0;
-
-        // Post message receives
-        if ( recv_lower ) msg_recv.lower->irecv( lnode, source::lower );
-        if ( recv_upper ) msg_recv.upper->irecv( unode, source::upper );
-
-        // Pack send messages
-        if ( send_lower || send_upper ) {
-            dim3 grid( local_ntiles.x, 2 );
-            dim3 block( 64 );
-
-            T * lower = ( send_lower ) ? msg_send.lower -> buffer : nullptr;
-            T * upper = ( send_upper ) ? msg_send.upper -> buffer : nullptr;
-
-            kernel::copy_to_gc_y_send <<< grid, block >>> (
-                lower, upper, view()
-            );
-            gpu::device::sync();
-        }
-
-        // Post message sends
-        if ( send_lower ) {
-            const int msg_size =  gc.y.upper * ( local_ntiles.x * tile_ext_dims.x );
-            msg_send.lower->isend( msg_size, lnode, dest::lower );
-        }
-        if ( send_upper ) {
-            const int msg_size = gc.y.lower * ( local_ntiles.x * tile_ext_dims.x );
-            msg_send.upper -> isend( msg_size, unode, dest::upper );
-        }
-
-        // Process local tiles
-        local_copy_to_gc_y();
-
-        // Wait for receive messages
-        if ( recv_lower ) msg_recv.lower-> wait();
-        if ( recv_upper ) msg_recv.upper-> wait();
-
-        // Unpack receive messages
-        if ( recv_lower || recv_upper ) {
-            dim3 grid( local_ntiles.x, 2 );
-            dim3 block( 64 );
-
-            T * lower = ( recv_lower ) ? msg_recv.lower -> buffer : nullptr;
-            T * upper = ( recv_upper ) ? msg_recv.upper -> buffer : nullptr;
-
-            kernel::copy_to_gc_y_recv <<< grid, block >>>(
-                lower, upper, view()
-            );
-            gpu::device::sync();
-        }
-
-        // Wait for send messages to complete
-        if ( send_lower ) msg_send.lower->wait( );
-        if ( send_upper ) msg_send.upper->wait( );
+        kernel::copy_to_gc_y <<< grid, block >>> (
+            view(), grid_periodic.y
+        );
     }
 
     /**
-     * @brief Copies edge values to neighboring guard cells, including other
-     *        parallel nodes
-     * 
-     * @warning Collective operation, must be called by all parallel nodes.
+     * @brief Copies edge values to neighboring guard cells
      */
     void copy_to_gc()  {
 
@@ -1867,201 +1265,45 @@ class tiled {
 
     protected:
 
-    // As above for the local_* routines. add_from_gc_x() / add_from_gc_y()
-    // are also kept internal: a partial guard cell reduction along a single
-    // direction leaves the tile corners unaccounted for, so callers should
-    // use add_from_gc(), which performs both directions in the required
-    // order. Promote them if a caller genuinely needs a single direction.
+    // add_from_gc_x() / add_from_gc_y() are kept internal: a partial guard
+    // cell reduction along a single direction leaves the tile corners
+    // unaccounted for, so callers should use add_from_gc(), which performs
+    // both directions in the required order. Promote them if a caller
+    // genuinely needs a single direction.
 
     /**
      * @brief Adds values from neighboring x guard cells to local data
      * 
-     * @note Node local operation, does not exchange data with other parallel
-     *       nodes. Use add_from_gc() instead.
+     * @note Use add_from_gc() instead.
      */
-    void local_add_from_gc_x() {
-        dim3 grid( local_ntiles.x, local_ntiles.y );
+    void add_from_gc_x() {
+        dim3 grid( grid_ntiles.x, grid_ntiles.y );
         dim3 block( 64 );
 
-        kernel::local_add_from_gc_x <<< grid, block >>> (
-            view(), local_periodic.x
+        kernel::add_from_gc_x <<< grid, block >>> (
+            view(), grid_periodic.x
         );
     }
 
     /**
      * @brief Adds values from neighboring y guard cells to local data
      * 
-     * @note Node local operation, does not exchange data with other parallel
-     *       nodes. Use add_from_gc() instead.
+     * @note Use add_from_gc() instead.
      */
-    void local_add_from_gc_y(){
+    void add_from_gc_y(){
         
-        dim3 grid( local_ntiles.x, local_ntiles.y );
+        dim3 grid( grid_ntiles.x, grid_ntiles.y );
         dim3 block( 64 );
 
-        kernel::local_add_from_gc_y <<< grid, block >>> (
-            view(), local_periodic.y
+        kernel::add_from_gc_y <<< grid, block >>> (
+            view(), grid_periodic.y
         );
     };
-
-    /**
-     * @brief Adds values from neighboring x guard cells to local data,
-     *        including cells from other parallel nodes
-     * 
-     * @warning Collective operation, must be called by all parallel nodes.
-     */
-    void add_from_gc_x() {
-
-        // Get x neighbors
-        int lnode = part.get_neighbor(-1, 0 );
-        int unode = part.get_neighbor(+1, 0 );
-
-        // Disable messages if only 1 node along  x direction
-        if ( part.dims.x == 1 ) lnode = unode = -1;
-
-        // Active messages
-        const bool send_lower = lnode >= 0 && gc.x.lower > 0;
-        const bool send_upper = unode >= 0 && gc.x.upper > 0;
-        const bool recv_lower = lnode >= 0 && gc.x.upper > 0;
-        const bool recv_upper = unode >= 0 && gc.x.lower > 0;
-
-        // Post message receives
-        if ( recv_lower ) msg_recv.lower->irecv( lnode, source::lower );
-        if ( recv_upper ) msg_recv.upper->irecv( unode, source::upper );
-
-        // Pack send messages
-        if ( send_lower || send_upper ) {
-            dim3 grid( 2, local_ntiles.y );
-            dim3 block( 64 );
-
-            T * lower = ( send_lower ) ? msg_send.lower -> buffer : nullptr;
-            T * upper = ( send_upper ) ? msg_send.upper -> buffer : nullptr;
-
-            kernel::add_from_gc_x_send <<< grid, block >>> (
-                lower, upper, view()
-            );
-            gpu::device::sync();
-        }
-
-        // Send messages
-        if ( send_lower ) {
-            const int msg_size = ( local_ntiles.y * tile_ext_dims.y ) * gc.x.lower;
-            msg_send.lower->isend( msg_size, lnode, dest::lower );
-        }
-        if ( send_upper ) {
-            const int msg_size = ( local_ntiles.y * tile_ext_dims.y ) * gc.x.upper;
-            msg_send.upper->isend( msg_size, unode, dest::upper );
-        }
-
-        // Process local tiles
-        local_add_from_gc_x();
-
-        // Wait for receive messages
-        if ( recv_lower ) msg_recv.lower-> wait();
-        if ( recv_upper ) msg_recv.upper-> wait();
-
-        // Unpack receive messages
-        if ( recv_lower || recv_upper ) {
-            dim3 grid( 2, local_ntiles.y );
-            dim3 block( 64 );
-
-            T * lower = ( recv_lower ) ? msg_recv.lower -> buffer : nullptr;
-            T * upper = ( recv_upper ) ? msg_recv.upper -> buffer : nullptr;
-
-            kernel::add_from_gc_x_recv <<< grid, block >>>(
-                lower, upper, view()
-            );
-            gpu::device::sync();
-        }
-
-        // Wait for send messages to complete
-        if ( send_lower ) msg_send.lower->wait( );
-        if ( send_upper ) msg_send.upper->wait( );
-    }
-
-    /**
-     * @brief Adds values from neighboring y guard cells to local data,
-     *        including cells from other parallel nodes
-     * 
-     * @warning Collective operation, must be called by all parallel nodes.
-     */
-    void add_from_gc_y() {
-        // Get y neighbors
-        int lnode = part.get_neighbor( 0, -1 );
-        int unode = part.get_neighbor( 0, +1 );
-
-        // Disable messages if only 1 node along y direction
-        if ( part.dims.y == 1 ) lnode = unode = -1;
-
-        // Active messages
-        const bool send_lower = lnode >= 0 && gc.y.lower > 0;
-        const bool send_upper = unode >= 0 && gc.y.upper > 0;
-        const bool recv_lower = lnode >= 0 && gc.y.upper > 0;
-        const bool recv_upper = unode >= 0 && gc.y.lower > 0;
-
-        // Post message receives
-        if ( recv_lower ) msg_recv.lower->irecv( lnode, source::lower );
-        if ( recv_upper ) msg_recv.upper->irecv( unode, source::upper );
-
-        // Pack send messages
-        if ( send_lower || send_upper ) {
-            dim3 grid( local_ntiles.x, 2 );
-            dim3 block( 64 );
-
-            T * lower = ( send_lower ) ? msg_send.lower -> buffer : nullptr;
-            T * upper = ( send_upper ) ? msg_send.upper -> buffer : nullptr;
-
-            kernel::add_from_gc_y_send <<< grid, block >>> (
-                lower, upper, view()
-            );
-            gpu::device::sync();
-        }
-
-        // Send message - lower neighbor
-        if ( send_lower ) {
-            const int msg_size = gc.y.lower * ( local_ntiles.x * tile_ext_dims.x );
-            msg_send.lower->isend( msg_size, lnode, dest::lower );
-        }
-
-        // Send message - upper neighbor
-        if ( send_upper ) {
-            const int msg_size    = gc.y.upper * ( local_ntiles.x * tile_ext_dims.x );
-            msg_send.upper->isend( msg_size, unode, dest::upper );
-        }
-
-        // Process local tiles
-        local_add_from_gc_y();
-
-        // Wait for receive messages
-        if ( recv_lower ) msg_recv.lower-> wait();
-        if ( recv_upper ) msg_recv.upper-> wait();
-
-        // Unpack receive messages
-        if ( recv_lower || recv_upper ) {
-            dim3 grid( local_ntiles.x, 2 );
-            dim3 block( 64 );
-
-            T * lower = ( recv_lower ) ? msg_recv.lower -> buffer : nullptr;
-            T * upper = ( recv_upper ) ? msg_recv.upper -> buffer : nullptr;
-
-            kernel::add_from_gc_y_recv <<< grid, block >>>(
-                lower, upper, view()
-            );
-            gpu::device::sync();
-        }
-
-        // Wait for send messages to complete
-        if ( send_lower ) msg_send.lower->wait( );
-        if ( send_upper ) msg_send.upper->wait( );
-    }
 
     public:
 
     /**
-     * @brief Adds values from neighboring guard cells to local data, including
-     *        values from other parallel nodes
-     * 
-     * @warning Collective operation, must be called by all parallel nodes.
+     * @brief Adds values from neighboring guard cells to local data
      */
     void add_from_gc() {
         // Add along x direction
@@ -2083,7 +1325,7 @@ class tiled {
 
         if ( shift > 0 && shift <= gc.x.upper ) {
 
-            dim3 grid( local_ntiles.x, local_ntiles.y );
+            dim3 grid( grid_ntiles.x, grid_ntiles.y );
 
             // Shift data using guard cell values
             size_t shm_size = tile_vol * sizeof(T);
@@ -2123,7 +1365,7 @@ class tiled {
                             " and 1 upper y guard cell." );
             }
 
-            dim3 grid( local_ntiles.x, local_ntiles.y );
+            dim3 grid( grid_ntiles.x, grid_ntiles.y );
 
             size_t shm_size = tile_vol * sizeof(T);
 
@@ -2169,7 +1411,7 @@ class tiled {
                             " and 1 upper x guard cell." );
             }
 
-            dim3 grid( local_ntiles.x, local_ntiles.y );
+            dim3 grid( grid_ntiles.x, grid_ntiles.y );
 
             size_t shm_size = tile_vol * sizeof(T);
 
@@ -2220,7 +1462,7 @@ class tiled {
                 util::fatal( "kernel3_xy() with upper_ext requires at least 2 upper x and y guard cells." );
             }
 
-            dim3 grid( local_ntiles.x, local_ntiles.y );
+            dim3 grid( grid_ntiles.x, grid_ntiles.y );
 
             size_t shm_size = 2 * tile_vol * sizeof(T);
 
@@ -2256,13 +1498,13 @@ class tiled {
     template< typename T2 = T >
     void save( zdf::grid_info &info, const zdf::iteration &iter, const std::string & path ) {
 
-        // Fill in global grid dimensions
+        // Fill in grid dimensions
         info.ndims = 2;
-        info.count[0] = global_ntiles.x * tile_dims.x;
-        info.count[1] = global_ntiles.y * tile_dims.y;
+        info.count[0] = grid_dims.x;
+        info.count[1] = grid_dims.y;
 
         // Allocate buffers on host and device to gather data
-        const std::size_t bsize = static_cast<std::size_t>(local_dims.x) * local_dims.y;
+        const std::size_t bsize = static_cast<std::size_t>(grid_dims.x) * grid_dims.y;
         T2 * h_data = gpu::host::malloc<T2>( bsize );
         T2 * d_data = gpu::device::malloc<T2>( bsize );
 
@@ -2273,17 +1515,8 @@ class tiled {
         gpu::device::memcpy_tohost( h_data, d_data, bsize );
         gpu::device::free( d_data );
 
-        // Information on local chunk of grid data
-        zdf::chunk chunk;
-        chunk.count[0] = local_dims.x;
-        chunk.count[1] = local_dims.y;
-        chunk.start[0] = local_tile_start.x * tile_dims.x;
-        chunk.start[1] = local_tile_start.y * tile_dims.y;
-        chunk.stride[0] = chunk.stride[1] = 1;
-        chunk.data = (void *) h_data;
-
         // Save data
-        zdf::save_grid<T2>( chunk, info, iter, path, part.get_comm() );
+        zdf::save_grid<T2>( h_data, info, iter, path );
 
         // Free temporary buffer
         gpu::host::free( h_data );
@@ -2301,7 +1534,7 @@ class tiled {
     template< typename T2 = T >
     void save( const std::string & filename ) {
         // Allocate buffers on host and device to gather data
-        const std::size_t bsize = static_cast<std::size_t>(local_dims.x) * local_dims.y;
+        const std::size_t bsize = static_cast<std::size_t>(grid_dims.x) * grid_dims.y;
         T2 * h_data = gpu::host::malloc<T2>( bsize );
         T2 * d_data = gpu::device::malloc<T2>( bsize );
 
@@ -2312,11 +1545,8 @@ class tiled {
         gpu::device::memcpy_tohost( h_data, d_data, bsize );
         gpu::device::free( d_data );
 
-        uint64_t global[2] = { global_ntiles.x * tile_dims.x, global_ntiles.y * tile_dims.y };
-        uint64_t start[2]  = { local_tile_start.x * tile_dims.x, local_tile_start.y * tile_dims.y };
-        uint64_t local[2]  = { local_dims.x, local_dims.y };
-
-        zdf::save_grid( h_data, 2, global, start, local, name, filename, part.get_comm() );
+        uint64_t dims[2] = { grid_dims.x, grid_dims.y };
+        zdf::save_grid( h_data, 2, dims, name, filename );
 
         // Free temporary buffer
         gpu::host::free( h_data );

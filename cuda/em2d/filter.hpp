@@ -4,7 +4,7 @@
 #include <functional>
 
 // Also provides coord::cart2d
-#include "grid/tiled_vec3.cuh"
+#include "grid/tiled2d_vec3.cuh"
 #include "util/error.hpp"
 
 namespace em2d {
@@ -77,7 +77,7 @@ class digital {
      * @param ext           Process additional external row/column
      * @param post_pass     (optional) Called after every convolution pass
      */
-    void apply( grid::tiled_vec3<float> & fld, const bool ext, const hook & post_pass = hook{} ) const {
+    void apply( grid::tiled2d_vec3<float> & fld, const bool ext, const hook & post_pass = hook{} ) const {
         do_apply( fld, ext, post_pass );
     }
 
@@ -87,7 +87,7 @@ class digital {
      * @param fld           Grid to filter, guard cells must be valid on entry
      * @param post_pass     (optional) Called after every convolution pass
      */
-    void apply( grid::tiled_vec3<float> & fld, const hook & post_pass = hook{} ) const {
+    void apply( grid::tiled2d_vec3<float> & fld, const hook & post_pass = hook{} ) const {
         do_apply( fld, false, post_pass );
     }
 
@@ -101,7 +101,7 @@ class digital {
      * @note Derived classes override this instead of apply(), so they never
      *       hide the apply() overloads
      */
-    virtual void do_apply( grid::tiled_vec3<float> & fld, const bool ext, const hook & post_pass ) const = 0;
+    virtual void do_apply( grid::tiled2d_vec3<float> & fld, const bool ext, const hook & post_pass ) const = 0;
 };
 
 /**
@@ -114,7 +114,7 @@ class none final : public digital {
     }
 
     protected:
-    void do_apply( grid::tiled_vec3<float> &, const bool, const hook & ) const override { /* do nothing */ }
+    void do_apply( grid::tiled2d_vec3<float> &, const bool, const hook & ) const override { /* do nothing */ }
 };
 
 /**
@@ -132,7 +132,7 @@ class binomial : public digital {
     unsigned int order;
 
     /// @brief Apply a 3-point kernel along all selected directions
-    void kernel3( grid::tiled_vec3<float> & fld, float a, float b, float c, const bool ext ) const {
+    void kernel3( grid::tiled2d_vec3<float> & fld, float a, float b, float c, const bool ext ) const {
         switch( dirs ) {
         case( axis::x ):  fld.kernel3_x ( a, b, c, ext ); break;
         case( axis::y ):  fld.kernel3_y ( a, b, c, ext ); break;
@@ -140,7 +140,7 @@ class binomial : public digital {
         }
     }
 
-    void do_apply( grid::tiled_vec3<float> & fld, const bool ext, const hook & post_pass ) const override {
+    void do_apply( grid::tiled2d_vec3<float> & fld, const bool ext, const hook & post_pass ) const override {
         for( unsigned int i = 0; i < order; i++ ) {
             kernel3( fld, 0.25f, 0.5f, 0.25f, ext );
             if ( post_pass ) post_pass();
@@ -191,7 +191,7 @@ class compensated final : public binomial {
 
     protected:
 
-    void do_apply( grid::tiled_vec3<float> & fld, const bool ext, const hook & post_pass ) const override {
+    void do_apply( grid::tiled2d_vec3<float> & fld, const bool ext, const hook & post_pass ) const override {
         // Binomial passes
         binomial::do_apply( fld, ext, post_pass );
 

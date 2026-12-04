@@ -317,13 +317,13 @@ NB_MODULE(_core, m) {
                 const auto bc = s.get_bc();
                 const int2 periodic = make_int2( bc.x.lower == q3d::species::bc::periodic, 0 );
                 if ( m == 0 ) {
-                    grid::tiled<float> charge( s.get_grid_ntiles(), s.get_tile_dims(), gc, periodic );
+                    grid::tiled2d<float> charge( s.get_grid_ntiles(), s.get_tile_dims(), gc, periodic );
                     charge.zero();
                     s.deposit_charge_0( charge );
                     charge.add_from_gc();
                     return nb::cast( gather_scalar( charge ) );
                 } else {
-                    grid::tiled<complex_t> charge( s.get_grid_ntiles(), s.get_tile_dims(), gc, periodic );
+                    grid::tiled2d<complex_t> charge( s.get_grid_ntiles(), s.get_tile_dims(), gc, periodic );
                     charge.zero();
                     s.deposit_charge_m( m, charge );
                     charge.add_from_gc();

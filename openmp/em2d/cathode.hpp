@@ -50,7 +50,7 @@ private:
      * @param J     Current density to deposit the current of the injected
      *              particles to. Use nullptr to skip deposition.
      */
-    void sort_inject( grid::tiled_vec3<float> * const J );
+    void sort_inject( grid::tiled2d_vec3<float> * const J );
 
     /**
      * @brief Checks that the injection wall uses an open boundary

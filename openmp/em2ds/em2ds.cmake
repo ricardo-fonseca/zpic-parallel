@@ -63,7 +63,7 @@ if ( NOT TARGET zpic_openmp_em2ds )
     endif()
     target_include_directories( zpic_openmp_em2ds PUBLIC "${FFTW_INCLUDE_DIR}" )
 
-    # Optional multi-threaded FFTW transforms (see common/grid/fft.hpp)
+    # Optional multi-threaded FFTW transforms (see common/grid/fft2d.hpp)
     option( ZPIC_FFTW_THREADS "Use multi-threaded FFTW transforms" OFF )
     if ( ZPIC_FFTW_THREADS )
         find_library( FFTW3F_OMP_LIBRARY NAMES fftw3f_omp

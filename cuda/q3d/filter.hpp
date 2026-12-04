@@ -20,7 +20,7 @@ namespace q3d {
  *
  * A filter is a plain value (copyable, no virtual functions), so the same
  * filter object can be applied to any grid type providing the kernel3_*
- * routines: grid::tiled<T>, grid::tiled_cyl3<S> for real or complex S, and
+ * routines: grid::tiled2d<T>, grid::tiled_cyl3<S> for real or complex S, and
  * the cyl_modes classes, which filter every mode.
  *
  *      filter::digital f = filter::compensated( filter::axis::zr, 2 );

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "grid/tiled_vec3.hpp"
-#include "grid/fft.hpp"
+#include "grid/tiled2d_vec3.hpp"
+#include "grid/fft2d.hpp"
 
 #include "filter.hpp"
 
@@ -112,7 +112,7 @@ class current {
      * 
      * @note Owned by this object
      */
-    grid::tiled_vec3<float> * J = nullptr;
+    grid::tiled2d_vec3<float> * J = nullptr;
 
     /**
      * @brief Current density k-space (filtered)
@@ -120,7 +120,7 @@ class current {
      * @note Owned by this object. Symmetric (NVSHMEM) allocation created by
      *       `fft_forward`
      */
-    grid::flat3<complex_t> * fJ = nullptr;
+    grid::flat2d_xyz<complex_t> * fJ = nullptr;
 
     /**
      * @brief Filtering parameters
@@ -147,7 +147,7 @@ class current {
         gc.x = {1,2};
         gc.y = {1,2};
 
-        J = new grid::tiled_vec3<float> ( global_ntiles, tile_dims, gc, parallel );
+        J = new grid::tiled2d_vec3<float> ( global_ntiles, tile_dims, gc, parallel );
         J -> name = "Current density";
 
         fft_forward = new grid::fft::r2c_plan( *J );

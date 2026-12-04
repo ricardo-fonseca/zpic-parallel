@@ -51,7 +51,7 @@ array2d fill_array2d( std::size_t ny, std::size_t nx, F && fill ) {
 /**
  * @brief Gather a vector grid component (real) into a new (ny, nx) array
  * 
- * @tparam G    Grid type (e.g. grid::tiled_vec3<float>, grid::tiled_cyl3<float>)
+ * @tparam G    Grid type (e.g. grid::tiled2d_vec3<float>, grid::tiled_cyl3<float>)
  * @tparam FC   Field component type
  */
 template< class G, class FC >

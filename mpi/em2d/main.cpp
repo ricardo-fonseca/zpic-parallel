@@ -35,7 +35,7 @@ void test_grid( void ) {
 
     mpi::cart2d parallel( partition );
 
-    grid::tiled<float> data( global_ntiles, tile_dims, gc, parallel );
+    grid::tiled2d<float> data( global_ntiles, tile_dims, gc, parallel );
 
     // Get local number of tiles
     const auto ntiles   = data.get_local_ntiles();
@@ -106,7 +106,7 @@ void test_vec3grid( ) {
 
     mpi::cart2d parallel( partition );
 
-    grid::tiled_vec3< float > data( global_ntiles, tile_dims, gc, parallel );
+    grid::tiled2d_vec3< float > data( global_ntiles, tile_dims, gc, parallel );
 
     // Get local number of tiles
     const auto local_ntiles = data.get_local_ntiles();

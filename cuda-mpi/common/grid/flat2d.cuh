@@ -12,9 +12,9 @@
 namespace grid {
 
 template<class T>
-struct flat3_view {
-    /// @brief Data buffers
-    T * x_buffer, * y_buffer, * z_buffer;
+struct flat2d_view {
+    /// @brief Data buffer
+    T * d_buffer;
     /// @brief Local grid size
     uint2 local_dims;
     /// @brief Start position of local grid on global grid
@@ -23,16 +23,21 @@ struct flat3_view {
     uint2 global_dims;
 };
 
+/**
+ * @brief Lambda deallocator for flat grid buffer
+ * 
+ * @tparam T 
+ */
 template< class T >
-using flat3_deleter = std::function< void( T * ) >;
+using flat2d_deleter = std::function< void( T * ) >;
 
 /**
- * @brief Flat grid class with contiguous memory layout with 3 different buffers
+ * @brief Flat grid class with contiguous memory layout in an parallel partition
  * 
  * @tparam T    grid datatype
  */
 template <class T>
-class flat3{
+class flat2d{
 
     protected:
 
@@ -42,26 +47,20 @@ class flat3{
     /// @brief Local grid size
     uint2 local_dims;
 
-    /// @brief Local grid position on global grid
+    /// @brief Start position of local grid on global grid
     uint2 local_start;
 
     /// @brief Consider local boundaries periodic
     int2 local_periodic;
 
-    /// @brief x data buffer
-    T * x_buffer = nullptr;
+    /// @brief Data buffer
+    T * d_buffer;
 
-    /// @brief y data buffer
-    T * y_buffer = nullptr;
-
-    /// @brief z data buffer
-    T * z_buffer = nullptr;
-
-    /// @brief Allocated buffer size (for each buffer, in elements), >= buffer_size()
+    /// @brief Allocated buffer size (in elements), >= buffer_size()
     std::size_t capacity = 0;
 
     /// @brief Release function for d_buffer
-    flat3_deleter<T> release;
+    flat2d_deleter<T> release;
 
     /// @brief Global grid size
     uint2 global_dims;
@@ -69,36 +68,36 @@ class flat3{
     public:
 
     /// @brief Object name
-    std::string name ="flat3_grid";
+    std::string name = "flat_grid";
         
     /**
-     * @brief Construct a new flat3 grid object
+     * @brief Construct a new basic grid object
      * 
-     * @note 
-     * The granularity parameter controls how the the is split over multiple parallel domains.
-     * The local grid size will always be a multiple of this parameter.
+     * @note The granularity parameter controls how the the is split over multiple parallel domains.
+     *       The local grid size will always be a multiple of this parameter.
      * 
      * @param global_dims   Global grid dimensions
      * @param gc            Number of guard cells
      * @param part          Parallel partition
      * @param granularity   Granularity for splitting grid across parallel nodes
      */
-    flat3( uint2 const global_dims, const mpi::cart2d & part, 
+    flat2d( uint2 const global_dims, const mpi::cart2d & part, 
         uint2 const granularity = {1,1} ):
         part( part ),
-        x_buffer( nullptr ), y_buffer( nullptr ), z_buffer( nullptr ), 
+        d_buffer( nullptr ), 
         global_dims( global_dims ) {
         
         if ( global_dims.x == 0 || global_dims.y == 0 ) {
-            util::fatal( "Invalid global grid dimensions: " + to_string(global_dims) );
+            util::fatal( "Invalid global grid dimension " + to_string(global_dims) );
         }
         
         /// @brief global number of chunks
         auto global_chunks = global_dims / granularity;
 
         if ( global_chunks.x * granularity.x != global_dims.x || global_chunks.y * granularity.y != global_dims.y  ) {
-            util::fatal( "Invalid granularity (" + to_string(granularity) + 
-                        "), the global_dims do not divide evenly by this value" );
+            util::fatal(
+                 "Invalid granularity " + to_string(granularity) +
+                 ", the global_dims do not divide evenly by this value." );
         }
         
         /// @brief local number of chunks
@@ -112,7 +111,7 @@ class flat3{
 
         // Set local grid size and position on global grid
         local_dims = local_chunks * granularity;
-        local_start  = local_chunk_offset * granularity;
+        local_start = local_chunk_offset * granularity;
 
         // Get local periodic flag
         local_periodic.x = part.periodic.x && (part.dims.x == 1);
@@ -121,10 +120,8 @@ class flat3{
         // In this situation total capacity equals buffer size
         capacity = buffer_size();
 
-        // Allocate main data buffers
-        x_buffer = gpu::device::malloc<T>( capacity );
-        y_buffer = gpu::device::malloc<T>( capacity );
-        z_buffer = gpu::device::malloc<T>( capacity );
+        // Allocate main data buffer
+        d_buffer = gpu::device::malloc<T>( capacity );
 
         // Set buffer release function
         release = []( T * ptr ) { gpu::device::free( ptr ); };
@@ -139,50 +136,44 @@ class flat3{
      *
      * @param other     Source grid (will be left empty)
      */
-    flat3( flat3 && other ) noexcept :
+    flat2d( flat2d && other ) noexcept :
         part( other.part ),
         local_dims( other.local_dims ),
         local_start( other.local_start ),
         local_periodic( other.local_periodic ),
-        x_buffer( other.x_buffer ), y_buffer( other.y_buffer ), z_buffer( other.z_buffer ),
+        d_buffer( other.d_buffer ),
         capacity( other.capacity ),
         release( std::move( other.release ) ),
         global_dims( other.global_dims ),
         name( std::move( other.name ) ) {
             
         // Leave `other` in a destructible but empty state.
-        other.x_buffer       = nullptr;
-        other.y_buffer       = nullptr;
-        other.z_buffer       = nullptr;
-
+        other.d_buffer       = nullptr;
         other.capacity       = 0;
         other.release        = nullptr;
     }
 
     /**
-     * @brief Construct a new flat3 grid with specified local information
-     *
-     * @warning The routine does not validate if the  grid is consistent across
+     * @brief Construct a new flat object from pre-allocated buffer
+     * 
+     * @warning The routine does not validate if the grid is consistent across
      *          the parallel domain
      *
-     * @note 
-     * The local_size parameter allows allocating data buffers larger than
-     * local_dims.y * local_dims.x, so the buffer can be used with libraries
-     * requiring some additional space (in particular, FFTW)
-     * 
      * @param global_dims       Global grid dimensions
-     * @param local_dims_       Local grid dimensions
-     * @param local_start_      Start position of local grid
+     * @param local_dims        Local grid dimensions
+     * @param local_start       Start position of local grid
      * @param part              Parallel partition
-     * @param local_size        (optional) Size (in elements) to use for data
-     *                          buffers, must be larger than local_dims.y * local_dims.x
+     * @param source            Pre-allocated buffer
+     * @param capacity          Capacity of pre-allocated buffer (number of elements)
+     * @param release           Buffer release function (called when flat object is destroyed)
+     *
      */
-    flat3( uint2 const global_dims, uint2 const local_dims, uint2 const local_start, const mpi::cart2d & part, 
-        T * source_x, T * source_y, T * source_z, size_t capacity, flat3_deleter<T> release ) :
+    flat2d( uint2 const global_dims, uint2 const local_dims, uint2 const local_start, const mpi::cart2d & part, 
+        T * source, size_t capacity, flat2d_deleter<T> release ) :
         part( part ),
         local_dims ( local_dims ),
         local_start ( local_start ),
-        x_buffer( source_x ), y_buffer( source_y ), z_buffer( source_z ), 
+        d_buffer( source ),
         capacity( capacity ),
         release( std::move( release ) ),
         global_dims( global_dims )
@@ -193,13 +184,13 @@ class flat3{
         local_periodic.y = part.periodic.y && (part.dims.y == 1);
 
         // Check source pointer
-        if ( source_x == nullptr || source_y == nullptr || source_z == nullptr ) {
-            util::fatal("Invalid source pointer(s)");
+        if ( source == nullptr ) {
+            util::fatal("Invalid source pointer");
         }
 
         // Check capacity
         if ( capacity < buffer_size() ) {
-            util::fatal( "Provided capacity for flat<> grid is too small, "
+            util::fatal( "Provided capacity for flat2d<> grid is too small, "
                         "must be at least " + std::to_string(buffer_size()) + " elements");
         }
     }
@@ -207,33 +198,33 @@ class flat3{
     /**
      * @brief Destroy the basic grid object
      * 
+     * @note Calls the buffer release function; for custom allocators this may
+     *       be collective (e.g. NVSHMEM)
      */
-    ~flat3() {
-        if ( x_buffer != nullptr && release ) release( x_buffer );
-        if ( y_buffer != nullptr && release ) release( y_buffer );
-        if ( z_buffer != nullptr && release ) release( z_buffer );
+    ~flat2d() {
+        if ( d_buffer != nullptr && release ) release( d_buffer );
     }
 
     /**
      * @brief Delete default copy constructor
      * 
      */
-    flat3(const flat3 &) = delete;
+    flat2d(const flat2d&) = delete;
 
     /**
      * @brief Delete default copy constructor
      * 
      */
-    flat3& operator=(const flat3 &) = delete;
+    flat2d& operator=(const flat2d&) = delete;
 
     /**
      * @brief Returns a view of the tiled grid
      * 
-     * @return tiled_view<T> 
+     * @return tiled2d_view<T> 
      */
-    flat3_view<T> view() noexcept {
+    flat2d_view<T> view() noexcept {
         return { 
-            x_buffer, y_buffer, z_buffer,
+            d_buffer, 
             local_dims,
             local_start,
             global_dims
@@ -247,11 +238,11 @@ class flat3{
      *       to a read-only kernel. view() stays non-const: handing out a
      *       mutable view is a mutating operation on the grid.
      * 
-     * @return tiled_view<const T> 
+     * @return tiled2d_view<const T> 
      */
-    flat3_view<const T> cview() const noexcept {
+    flat2d_view<const T> cview() const noexcept {
         return { 
-            x_buffer, y_buffer, z_buffer,
+            d_buffer, 
             local_dims,
             local_start,
             global_dims
@@ -259,25 +250,11 @@ class flat3{
     }
 
     /**
-     * @brief Get a pointer to the x data buffer
+     * @brief Get a pointer to the data buffer
      * 
      * @return T* 
      */
-    T* x() const noexcept { return x_buffer; }
-
-    /**
-     * @brief Get a pointer to the y data buffer
-     * 
-     * @return T* 
-     */
-    T* y() const noexcept { return y_buffer; }
-
-    /**
-     * @brief Get a pointer to the z data buffer
-     * 
-     * @return T* 
-     */
-    T* z() const noexcept { return z_buffer; }
+    T* data() const noexcept { return d_buffer; }
 
     /**
      * @brief Get the global dims object
@@ -310,7 +287,7 @@ class flat3{
     /**
      * @brief Buffer size
      * 
-     * @return total size of each data buffer (in elements)
+     * @return total size of data buffers (in elements)
      */
     std::size_t buffer_size() const noexcept {
         return static_cast<std::size_t>( local_dims.y ) * local_dims.x;
@@ -323,13 +300,12 @@ class flat3{
      * @param obj 
      * @return std::ostream& 
      */
-    friend std::ostream& operator<<(std::ostream& os, const flat3 & obj) {
-        os << obj.name << " {"
+    friend std::ostream& operator<<(std::ostream& os, const flat2d<T>& obj) {
+        return os << obj.name << " {"
            << "local: " << obj.local_dims
-           << ", position: " << obj.local_start
+           << ", start: " << obj.local_start
            << ", global: " << obj.global_dims
            << '}';
-        return os;
     }
 
     /**
@@ -337,11 +313,7 @@ class flat3{
      * 
      */
     void zero( ) {
-
-        // These could be done in different streams
-        gpu::device::zero( x_buffer, buffer_size() );
-        gpu::device::zero( y_buffer, buffer_size() );
-        gpu::device::zero( z_buffer, buffer_size() );
+        gpu::device::zero( d_buffer, buffer_size() );
     };
 
     /**
@@ -349,14 +321,8 @@ class flat3{
      * 
      * @param val       Value
      */
-    void set( T const & val_x, T const & val_y, T const & val_z  ){
-        
-        size_t const size = buffer_size( );
-        
-        // These could be done in different streams
-        gpu::device::set( x_buffer, size, val_x );
-        gpu::device::set( y_buffer, size, val_y );
-        gpu::device::set( z_buffer, size, val_z );
+    void set( T const & val ){
+        gpu::device::set( d_buffer, buffer_size(), val );
     };
 
     /**
@@ -364,18 +330,15 @@ class flat3{
      * 
      * @param rhs         Other object to add
      */
-    void add( const flat3<T> &rhs ) {
+    void add( const flat2d<T> &rhs ) {
         if ( rhs.local_dims != local_dims ) {
             std::ostringstream msg;
             msg << "add(): incompatible grid sizes (" << name << ": " << local_dims
-                      << " vs " << rhs.name << ": " << rhs.local_dims << ')';
+                << " vs " << rhs.name << ": " << rhs.local_dims << ')';
             util::fatal(msg.str());
         }
-
-        // These could be done in different streams
-        gpu::device::add( x_buffer, rhs.x_buffer, buffer_size() );
-        gpu::device::add( y_buffer, rhs.y_buffer, buffer_size() );
-        gpu::device::add( z_buffer, rhs.z_buffer, buffer_size() );
+        
+        gpu::device::add( d_buffer, rhs.d_buffer, buffer_size() );
     };
 
     /**
@@ -384,7 +347,7 @@ class flat3{
      * @param rhs           Other grid to add
      * @return flat<T>& 
      */
-    flat3 & operator+=(const flat3<T> & rhs) {
+    flat2d<T>& operator+=(const flat2d<T>& rhs) {
         add( rhs );
         return *this;
     }
@@ -394,45 +357,27 @@ class flat3{
      * 
      * @param filename      Output file name (includes path)
      */
-    void save( fcomp::cart fc, std::string filename ) {
+    void save( std::string filename ) {
         uint64_t global[2] = { global_dims.x, global_dims.y };
         uint64_t start[2]  = { local_start.x, local_start.y };
         uint64_t local[2]  = { local_dims.x, local_dims.y };
 
-        std::string lname = name;
-
         T * h_buffer = gpu::host::malloc<T>( buffer_size() );
+        gpu::device::memcpy_tohost( h_buffer, d_buffer, buffer_size() );
 
-        switch( fc ) {
-        case fcomp::cart::z : 
-            gpu::device::memcpy_tohost( h_buffer, z_buffer, buffer_size() );
-            lname += "-z";
-            break;
-        case fcomp::cart::y :
-            gpu::device::memcpy_tohost( h_buffer, y_buffer, buffer_size() );
-            lname += "-y";
-            break;
-        case fcomp::cart::x :
-            gpu::device::memcpy_tohost( h_buffer, x_buffer, buffer_size() );
-            lname += "-x";
-            break;
-        default:
-            util::fatal( "flat3::save() - Invalid fc" );
-        }
+        zdf::save_grid( h_buffer, 2, global, start, local, name, filename, part.get_comm() );
 
-        zdf::save_grid( h_buffer, 2, global, start, local, lname, filename, part.get_comm() );
         gpu::host::free( h_buffer );
     }
 
     /**
      * @brief Save grid values to disk with full metadata
      * 
-     * @param fc        Field component to save
      * @param info      Grid metadata
      * @param iter      Iteration value
      * @param path      File path
      */
-    void save( fcomp::cart fc, zdf::grid_info &info, const zdf::iteration &iter, const std::string & path ) {
+    void save( zdf::grid_info &info, const zdf::iteration &iter, const std::string & path ) {
         // Fill in global grid dimensions
         info.ndims = 2;
         info.count[0] = global_dims.x;
@@ -445,29 +390,14 @@ class flat3{
         chunk.start[0] = local_start.x;
         chunk.start[1] = local_start.y;
         chunk.stride[0] = chunk.stride[1] = 1;
-
+        
         chunk.data = gpu::host::malloc<T>( buffer_size() );
-
-        switch( fc ) {
-        case fcomp::cart::z : 
-            gpu::device::memcpy_tohost( reinterpret_cast<T*>(chunk.data), z_buffer, buffer_size() );
-            break;
-        case fcomp::cart::y :
-            gpu::device::memcpy_tohost( reinterpret_cast<T*>(chunk.data), y_buffer, buffer_size() );
-            break;
-        case fcomp::cart::x :
-            gpu::device::memcpy_tohost( reinterpret_cast<T*>(chunk.data), x_buffer, buffer_size() );
-            break;
-        default:
-            util::fatal( "flat3::save() - Invalid fc" );
-        }
+        gpu::device::memcpy_tohost( reinterpret_cast<T*>(chunk.data), d_buffer, buffer_size() );
 
         zdf::save_grid<T>( chunk, info, iter, path, part.get_comm() );
 
         gpu::host::free( chunk.data );
     }
-
-
 };
 
 }

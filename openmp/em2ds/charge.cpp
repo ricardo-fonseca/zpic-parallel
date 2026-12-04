@@ -12,7 +12,7 @@ namespace em2ds {
  */
  void charge_bcx( 
     int bnd_x, int tile_idx_y,
-    const grid::tiled_view<float> charge,
+    const grid::tiled2d_view<float> charge,
     const charge::bc_type bc ) {
 
     const int ystride = charge.tile_ystride();
@@ -67,7 +67,7 @@ namespace em2ds {
  */
 void charge_bcy( 
     int bnd_y, int tile_idx_x,
-    const grid::tiled_view<float> charge,
+    const grid::tiled2d_view<float> charge,
     const charge::bc_type bc ) {
 
     const int ystride = charge.tile_ystride();
@@ -178,8 +178,8 @@ void charge::save( const quantity quant ) {
     std::string name = "rho";      // Dataset name
     std::string label = "\\rho";    // Dataset label (for plots)
 
-    grid::tiled<float> * f = nullptr;
-    grid::flat<complex_t> * cf = nullptr;
+    grid::tiled2d<float> * f = nullptr;
+    grid::flat2d<complex_t> * cf = nullptr;
 
     switch (quant) {
         case quantity::rho :

@@ -324,7 +324,7 @@ template< edge::pos wall >
 __global__
 void cathode_deposit(
     part2d::particles_view const part,
-    grid::tiled_view<float3> current,
+    grid::tiled2d_view<float3> current,
     int const np_tile, float const q, float2 const qnx, float const rmotion )
 {
     const uint2 ntiles     = part.grid_ntiles;
@@ -418,7 +418,7 @@ uint64_t cathode::n_crossed( double const t ) const {
  * @param J     Current density to deposit the current of the injected
  *              particles to. Use nullptr to skip deposition.
  */
-void cathode::sort_inject( grid::tiled_vec3<float> * const J ) {
+void cathode::sort_inject( grid::tiled2d_vec3<float> * const J ) {
 
     // Particles are being advanced to t = (iter+1) * dt
     double const t1 = ( iter + 1 ) * dt;

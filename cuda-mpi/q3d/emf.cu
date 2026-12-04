@@ -933,7 +933,7 @@ __global__ __launch_bounds__(opt_yee_block)
 void yee0J( 
     grid::tiled_cyl3_view<float> E_grid,
     grid::tiled_cyl3_view<float> B_grid,
-    grid::tiled_view<const cyl3<float>> J_grid,
+    grid::tiled2d_view<const cyl3<float>> J_grid,
     float2 const dx, float const dt,
     emf::bc_type local_bc ) {
 
@@ -1062,7 +1062,7 @@ void yeemJ(
     const int m,
     grid::tiled_cyl3_view<complex_t> E_grid,
     grid::tiled_cyl3_view<complex_t> B_grid,
-    grid::tiled_view<const cyl3<complex_t>> J_grid,
+    grid::tiled2d_view<const cyl3<complex_t>> J_grid,
     float2 const dx, float const dt,
     emf::bc_type local_bc ) {
 

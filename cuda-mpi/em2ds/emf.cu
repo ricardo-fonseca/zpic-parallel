@@ -1,5 +1,5 @@
 #include "emf.hpp"
-#include "grid/fft.cuh"
+#include "grid/fft2d.cuh"
 #include "core/gpu.cuh"
 
 #include <cmath>
@@ -47,10 +47,10 @@ emf::emf( uint2 const global_ntiles, uint2 const tile_dims, float2 const box, do
     gc.x = {1,2};
     gc.y = {1,2};
 
-    E = new grid::tiled_vec3<float> ( global_ntiles, tile_dims, gc, parallel );
+    E = new grid::tiled2d_vec3<float> ( global_ntiles, tile_dims, gc, parallel );
     E -> name = "Electric field";
 
-    B = new grid::tiled_vec3<float> ( global_ntiles, tile_dims, gc, parallel );
+    B = new grid::tiled2d_vec3<float> ( global_ntiles, tile_dims, gc, parallel );
     B -> name = "Magnetic field";
 
     // Check shared memory buffer
@@ -107,8 +107,8 @@ namespace kernel {
  */
 __global__
 void advance_psatd_nocurr( 
-    grid::flat3_view<emf::complex_t> fEt, 
-    grid::flat3_view<emf::complex_t> fB,
+    grid::flat2d_xyz_view<emf::complex_t> fEt, 
+    grid::flat2d_xyz_view<emf::complex_t> fB,
     const float2 dk, const float dt )
 {
     static_assert( ! grid::fft::kspace_transposed, "Normal k-space layout expected" );
@@ -185,9 +185,9 @@ void advance_psatd_nocurr(
  */
 __global__
 void advance_psatd( 
-    grid::flat3_view<emf::complex_t> fEt, 
-    grid::flat3_view<emf::complex_t> fB,
-    grid::flat3_view<emf::complex_t> fJ,
+    grid::flat2d_xyz_view<emf::complex_t> fEt, 
+    grid::flat2d_xyz_view<emf::complex_t> fB,
+    grid::flat2d_xyz_view<emf::complex_t> fJ,
     const float2 dk, float const dt )
 {
     static_assert( ! grid::fft::kspace_transposed, "Normal k-space layout expected" );
@@ -273,9 +273,9 @@ void advance_psatd(
  */
 __global__
 void update_fE( 
-    grid::flat3_view<emf::complex_t> fE, 
-    grid::flat3_view<emf::complex_t> fEt,
-    grid::flat_view<emf::complex_t> frho_src,
+    grid::flat2d_xyz_view<emf::complex_t> fE, 
+    grid::flat2d_xyz_view<emf::complex_t> fEt,
+    grid::flat2d_view<emf::complex_t> frho_src,
     float2 const dk )
 {
     static_assert( ! grid::fft::kspace_transposed, "Normal k-space layout expected" );
@@ -387,8 +387,8 @@ void emf::save( const quantity quant, fcomp::cart const fc ) const {
     std::string vfname;  // Dataset name
     std::string vflabel; // Dataset label (for plots)
 
-    grid::tiled_vec3<float> * f = nullptr;
-    grid::flat3<emf::complex_t> * cf = nullptr;
+    grid::tiled2d_vec3<float> * f = nullptr;
+    grid::flat2d_xyz<emf::complex_t> * cf = nullptr;
 
     switch ( quant ) {
         case quantity::e :
@@ -518,7 +518,7 @@ namespace kernel {
  */
 __global__
 void get_energy( 
-    grid::tiled_vec3_view<float> E_fld, grid::tiled_vec3_view<float> B_fld,
+    grid::tiled2d_vec3_view<float> E_fld, grid::tiled2d_vec3_view<float> B_fld,
     double * const __restrict__ d_energy ) 
 {
     const uint2  tile_idx = { blockIdx.x, blockIdx.y };

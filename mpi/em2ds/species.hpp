@@ -434,14 +434,14 @@ public:
      * @param E     Electric field
      * @param B     Magnetic field
      */
-    void push( grid::tiled_vec3<float> & E, grid::tiled_vec3<float> & B );
+    void push( grid::tiled2d_vec3<float> & E, grid::tiled2d_vec3<float> & B );
 
     /**
      * @brief Move particles (advance positions) and deposit current/charge
      * 
      * @param current   Electric current density
      */
-    void move( grid::tiled_vec3<float> & current, grid::tiled<float> & charge );
+    void move( grid::tiled2d_vec3<float> & current, grid::tiled2d<float> & charge );
 
     /**
      * @brief Move particles (advance positions) without depositing current
@@ -533,7 +533,7 @@ public:
      * 
      * @param charge    Charge density grid
      */
-    void deposit_charge( grid::tiled<float> &charge ) const;
+    void deposit_charge( grid::tiled2d<float> &charge ) const;
 
     /**
      * @brief Returns total time centered kinetic energy

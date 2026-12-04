@@ -2116,7 +2116,7 @@ void species_bcr(
 __global__ __launch_bounds__(opt_charge_block)
 void dep_charge_0(
     cyl_part::particles_view const part,
-    grid::tiled_view<float> charge_m0 )
+    grid::tiled2d_view<float> charge_m0 )
 {
     const uint2 tile_idx = { blockIdx.x, blockIdx.y };
     const int tile_id   = tile_idx.y * part.local_ntiles.x + tile_idx.x;
@@ -2195,7 +2195,7 @@ __global__ __launch_bounds__(opt_charge_block)
 void dep_charge(
     const int m,
     cyl_part::particles_view const part,
-    grid::tiled_view<complex_t> charge_m )
+    grid::tiled2d_view<complex_t> charge_m )
 {
     const uint2 tile_idx = { blockIdx.x, blockIdx.y };
     const int tile_id   = tile_idx.y * part.local_ntiles.x + tile_idx.x;
@@ -2278,7 +2278,7 @@ void dep_charge(
 template< class T >
 __global__ 
 void charge_norm(
-    grid::tiled_view<T> charge_grid, const float dr, const float scale = 1.0f,
+    grid::tiled2d_view<T> charge_grid, const float dr, const float scale = 1.0f,
     const float parity = 1.0f
 ) {
     const uint2 tile_idx = { blockIdx.x, blockIdx.y };
@@ -2528,7 +2528,7 @@ void species::push( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3<floa
  * 
  * @param charge0    Charge density grid
  */
-void species::deposit_charge_0( grid::tiled<float> & charge0 ) const {
+void species::deposit_charge_0( grid::tiled2d<float> & charge0 ) const {
 
     auto ntiles = particles -> get_local_ntiles();
     int tile_blocks = opt_charge_min_blocks / ( ntiles.x * ntiles.y );
@@ -2556,7 +2556,7 @@ void species::deposit_charge_0( grid::tiled<float> & charge0 ) const {
  * @param m         Cylindrical mode to deposit (1 to nmodes-1)
  * @param charge    Charge density grid (complex)
  */
-void species::deposit_charge_m( const int m, grid::tiled<complex_t> &charge ) const {
+void species::deposit_charge_m( const int m, grid::tiled2d<complex_t> &charge ) const {
 
     if ( m < 1 || m >= nmodes ) {
         util::fatal( "Invalid mode m = " + std::to_string(m) + ", must be in [1, nmodes[" );
@@ -2636,7 +2636,7 @@ void species::save_charge( const unsigned m ) const {
 
     if ( m == 0 ) {
         // Fundamental mode
-        grid::tiled<float> charge( particles -> get_global_ntiles(), particles -> get_tile_dims(), gc, particles -> parallel );
+        grid::tiled2d<float> charge( particles -> get_global_ntiles(), particles -> get_tile_dims(), gc, particles -> parallel );
 
         charge.zero();
         deposit_charge_0( charge );
@@ -2644,7 +2644,7 @@ void species::save_charge( const unsigned m ) const {
         charge.save( info, iter_info, path );
     } else {
         // High-order mode
-        grid::tiled<complex_t> charge( particles -> get_global_ntiles(), particles -> get_tile_dims(), gc, particles -> parallel );
+        grid::tiled2d<complex_t> charge( particles -> get_global_ntiles(), particles -> get_tile_dims(), gc, particles -> parallel );
 
         charge.zero();
         deposit_charge_m( m, charge );

@@ -5,9 +5,9 @@
 #include "core/vec_types.cuh"
 #include "core/bounds.hpp"
 
-#include "grid/tiled_vec3.cuh"
-#include "grid/flat3.cuh"
-#include "grid/fft.cuh"
+#include "grid/tiled2d_vec3.cuh"
+#include "grid/flat2d_xyz.cuh"
+#include "grid/fft2d.cuh"
 
 #include "current.hpp"
 #include "charge.hpp"
@@ -72,9 +72,9 @@ class emf {
     public:
 
     /// @brief Electric field
-    grid::tiled_vec3<float> * E = nullptr;
+    grid::tiled2d_vec3<float> * E = nullptr;
     /// @brief Magnetic field
-    grid::tiled_vec3<float> * B = nullptr;
+    grid::tiled2d_vec3<float> * B = nullptr;
     /// @brief Simulation box size
     const float2 box;
 
@@ -83,11 +83,11 @@ class emf {
      * 
      * @note Only updated by advance( current, charge )
      */
-    grid::flat3<complex_t> * fE = nullptr;
+    grid::flat2d_xyz<complex_t> * fE = nullptr;
     /// @brief Fourier transform of transverse Electric field (field state)
-    grid::flat3<complex_t> * fEt = nullptr;
+    grid::flat2d_xyz<complex_t> * fEt = nullptr;
     /// @brief Fourier transform of Magnetic field (field state)
-    grid::flat3<complex_t> * fB = nullptr;
+    grid::flat2d_xyz<complex_t> * fB = nullptr;
 
     /// @brief FFT plan
     grid::fft::c2r_plan * fft_backward = nullptr;
