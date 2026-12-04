@@ -248,29 +248,29 @@ class tiled {
     void validate_parameters() {
         // Grid parameters
         if ( global_ntiles.x == 0 || global_ntiles.y == 0 ) {
-            mpi::fatal( "Invalid number of tiles: " + to_string(global_ntiles) );
+            util::fatal( "Invalid number of tiles: " + to_string(global_ntiles) );
         }
 
         if ( tile_dims.x == 0 || tile_dims.y == 0 ) {
-            mpi::fatal( "Invalid tile dimensions: " + to_string(tile_dims) );
+            util::fatal( "Invalid tile dimensions: " + to_string(tile_dims) );
         }
 
         if ( gc.x.lower > tile_dims.x || gc.x.upper > tile_dims.x )
-            mpi::fatal( "Number of x guard cells exceeds tile size along x" );
+            util::fatal( "Number of x guard cells exceeds tile size along x" );
 
         if ( gc.y.lower > tile_dims.y || gc.y.upper > tile_dims.y )
-            mpi::fatal( "Number of y guard cells exceeds tile size along y" );
+            util::fatal( "Number of y guard cells exceeds tile size along y" );
 
         // Parallel partition
         if ( part.dims.x > global_ntiles.x ) {
-            mpi::fatal ( "Number of parallel nodes along x (" +
+            util::fatal ( "Number of parallel nodes along x (" +
                          std::to_string(part.dims.x) +
                          ") is larger than number of tiles along x(" +
                          std::to_string(global_ntiles.x) + ')');
         }
 
         if ( part.dims.y > global_ntiles.y ) {
-            mpi::fatal ( "Number of parallel nodes along y (" +
+            util::fatal ( "Number of parallel nodes along y (" +
                          std::to_string(part.dims.y) +
                          ") is larger than number of tiles along y(" +
                          std::to_string(global_ntiles.y) + ')');
@@ -1551,7 +1551,7 @@ class tiled {
             copy_to_gc_x();
 
         } else {
-            mpi::fatal( "x_shift_left(), invalid shift value, must be 0 < shift <= gc.x.upper" );
+            util::fatal( "x_shift_left(), invalid shift value, must be 0 < shift <= gc.x.upper" );
         }
     }
 
@@ -1573,11 +1573,11 @@ class tiled {
     void kernel3_x( S const a, S const b, S const c, bool const upper_ext = false ) {
 
         if (( gc.x.lower < 1 ) || ( gc.x.upper < 1 )) {
-            mpi::fatal( "kernel3_x() requires at least 1 guard cell at both the lower and upper x boundaries." );
+            util::fatal( "kernel3_x() requires at least 1 guard cell at both the lower and upper x boundaries." );
         }
 
         if ( upper_ext && ( gc.x.upper < 2 || gc.y.upper < 1 ) ) {
-            mpi::fatal( "kernel3_x() with upper_ext requires at least 2 upper x guard cells"
+            util::fatal( "kernel3_x() with upper_ext requires at least 2 upper x guard cells"
                         " and 1 upper y guard cell." );
         }
 
@@ -1633,11 +1633,11 @@ class tiled {
     void kernel3_y( S const a, S const b, S const c, bool const upper_ext = false ) {
 
         if (( gc.y.lower < 1 ) || ( gc.y.upper < 1 )) {
-            mpi::fatal( "kernel3_y() requires at least 1 guard cell at both the lower and upper y boundaries." );
+            util::fatal( "kernel3_y() requires at least 1 guard cell at both the lower and upper y boundaries." );
         }
 
         if ( upper_ext && ( gc.y.upper < 2 || gc.x.upper < 1 ) ) {
-            mpi::fatal( "kernel3_y() with upper_ext requires at least 2 upper y guard cells"
+            util::fatal( "kernel3_y() with upper_ext requires at least 2 upper y guard cells"
                         " and 1 upper x guard cell." );
         }
 
@@ -1699,11 +1699,11 @@ class tiled {
 
         if (( gc.x.lower < 1 ) || (gc.x.upper < 1 ) || 
             ( gc.y.lower < 1 ) || (gc.y.upper < 1 )) {
-            mpi::fatal( "kernel3_xy() requires at least 1 guard cell at all x and y boundaries." );
+            util::fatal( "kernel3_xy() requires at least 1 guard cell at all x and y boundaries." );
         }
 
         if ( upper_ext && ( gc.x.upper < 2 || gc.y.upper < 2 ) ) {
-            mpi::fatal( "kernel3_xy() with upper_ext requires at least 2 upper x and y guard cells." );
+            util::fatal( "kernel3_xy() with upper_ext requires at least 2 upper x and y guard cells." );
         }
 
         const int ext     = ( upper_ext ) ? 1 : 0;

@@ -13,6 +13,7 @@
 
 #include "../core/vec_types.cuh"
 #include "../util/complex.hpp"
+#include "../util/error.hpp"
 
 
 namespace mpi {
@@ -133,9 +134,7 @@ inline MPI_Datatype contiguous_type( const int count, const MPI_Datatype base ) 
     MPI_Datatype t;
     if ( MPI_Type_contiguous( count, base, &t ) != MPI_SUCCESS ||
          MPI_Type_commit( &t ) != MPI_SUCCESS ) {
-        std::cerr << "(* fatal *) Unable to create contiguous MPI datatype, aborting...\n";
-        MPI_Abort( MPI_COMM_WORLD, 1 );
-        std::exit(1);
+        util::fatal( "Unable to create contiguous MPI datatype" );
     }
     derived_types().push_back( t );
     return t;
@@ -206,25 +205,6 @@ inline int finalize( ) {
 }
 
 /**
- * @brief Fatal error, outputs message and aborts the code
- * 
- * @param msg       Message to print
- * @param location  (optional) source_location object, defaults to where the function was called
- */
-[[noreturn]] inline void fatal(const std::string& msg, 
-    const std::source_location location =
-          std::source_location::current()) {
-    std::cerr << "(* fatal *) " << msg << '\n'
-              << "(* fatal *) " << location.file_name() << ':' << location.line()
-              << " " << location.function_name() << '\n'
-              << "(* fatal *) aborting..." << std::endl;
-    MPI_Abort( MPI_COMM_WORLD, 1 );
-    
-    // unreachable, silences noreturn analysis
-    std::exit(1);
-}
-
-/**
  * @brief Returns size of MPI communicator
  * 
  * @param comm  MPI communicator, defaults to MPI_COMM_WORLD
@@ -233,7 +213,7 @@ inline int finalize( ) {
 inline int size( MPI_Comm comm = MPI_COMM_WORLD ) {
     int size;
     if ( MPI_Comm_size( comm, &size ) != MPI_SUCCESS )
-        mpi::fatal( "Unable to get communicator size" );
+        util::fatal( "Unable to get communicator size" );
     return size;
 }
 
@@ -246,7 +226,7 @@ inline int size( MPI_Comm comm = MPI_COMM_WORLD ) {
 inline int rank( MPI_Comm comm = MPI_COMM_WORLD ) {
     int rank;
     if ( MPI_Comm_rank( comm, &rank ) != MPI_SUCCESS )
-        mpi::fatal( "Unable to get process rank");
+        util::fatal( "Unable to get process rank");
     return rank;
 }
 

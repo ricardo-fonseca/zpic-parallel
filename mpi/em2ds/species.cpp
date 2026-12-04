@@ -1827,7 +1827,7 @@ void species::save() const {
                 dsets[i].count[0]  = global; 
 
                 if ( !zdf::start_cdset( part_file, dsets[i] ) ) {
-                    mpi::fatal( 
+                    util::fatal( 
                         "part::particles::save() - Unable to create chunked dataset " + 
                         std::string(dsets[i].name) );
                 }

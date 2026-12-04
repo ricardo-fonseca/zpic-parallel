@@ -96,29 +96,29 @@ class current {
      * @brief Validate boundary conditions against the parallel partition,
      *        moving window and tile size
      * 
-     * @note Calls mpi::fatal() on invalid combinations
+     * @note Calls util::fatal() on invalid combinations
      * 
      * @param test_bc   Global boundary conditions to validate
      */
     void validate_bc( const current::bc_type & test_bc ) const {
 
         if ( (test_bc.y.lower == current::bc::periodic) || (test_bc.y.upper == current::bc::periodic) ) {
-            mpi::fatal( "Periodic boundaries along radial direction are not allowed" );
+            util::fatal( "Periodic boundaries along radial direction are not allowed" );
         }
 
         if ( test_bc.y.lower != current::bc::axial) {
-            mpi::fatal( "Lower radial boundary must be set to current::bc::axial" );
+            util::fatal( "Lower radial boundary must be set to current::bc::axial" );
         }
 
         if ( test_bc.y.upper == current::bc::axial ||
              test_bc.x.lower == current::bc::axial || test_bc.x.upper == current::bc::axial ) {
-            mpi::fatal( "current::bc::axial is only valid for the lower radial boundary" );
+            util::fatal( "current::bc::axial is only valid for the lower radial boundary" );
         }
 
         // Periodic boundaries must be set on both sides
         if ( (test_bc.x.lower == current::bc::periodic) || (test_bc.x.upper == current::bc::periodic) ) {
             if ( test_bc.x.lower != test_bc.x.upper ) {
-                mpi::fatal( "Current boundary type mismatch along x."
+                util::fatal( "Current boundary type mismatch along x."
                             " When choosing periodic boundaries both lower and upper types"
                             " must be set to current::bc::periodic." );
             }
@@ -128,17 +128,17 @@ class current {
         const auto & part = J -> get_part();
 
         if ( part.periodic.x && test_bc.x.lower != current::bc::periodic ) {
-            mpi::fatal( "Only periodic x boundaries are supported with periodic x parallel partitions.");
+            util::fatal( "Only periodic x boundaries are supported with periodic x parallel partitions.");
         }
 
         if ( ! part.periodic.x && test_bc.x.lower == current::bc::periodic ) {
-            mpi::fatal( "Periodic x boundaries require a periodic x parallel partition.");
+            util::fatal( "Periodic x boundaries require a periodic x parallel partition.");
         }
 
         // The moving window requires open x boundaries
         if ( mov_window.active() &&
              ( test_bc.x.lower != current::bc::none || test_bc.x.upper != current::bc::none ) ) {
-            mpi::fatal( "With a moving window both x boundaries must be current::bc::none." );
+            util::fatal( "With a moving window both x boundaries must be current::bc::none." );
         }
 
         // Tile size / guard cells required by the boundary kernels (see current.cu)
@@ -146,16 +146,16 @@ class current {
         const auto gc        = J -> mode0().gc;
 
         if ( tile_dims.y < 3 || gc.y.lower < 1 ) {
-            mpi::fatal( "The axial boundary requires tile_dims.y >= 3 and at least 1 lower r guard cell" );
+            util::fatal( "The axial boundary requires tile_dims.y >= 3 and at least 1 lower r guard cell" );
         }
 
         if ( ( is_conducting( test_bc.x.lower ) || is_conducting( test_bc.x.upper ) ) &&
              ( tile_dims.x < 4 || gc.x.upper < 2 ) ) {
-            mpi::fatal( "pec / pmc z boundaries require tile_dims.x >= 4 and at least 2 upper z guard cells" );
+            util::fatal( "pec / pmc z boundaries require tile_dims.x >= 4 and at least 2 upper z guard cells" );
         }
 
         if ( is_conducting( test_bc.y.upper ) && ( tile_dims.y < 4 || gc.y.upper < 2 ) ) {
-            mpi::fatal( "pec / pmc r boundaries require tile_dims.y >= 4 and at least 2 upper r guard cells" );
+            util::fatal( "pec / pmc r boundaries require tile_dims.y >= 4 and at least 2 upper r guard cells" );
         }
     }
 
@@ -303,17 +303,17 @@ class current {
      * @brief Turns on the moving window algorithm
      * 
      * Sets both x boundaries to current::bc::none. Can only be called before
-     * the simulation has started (iter = 0); calls mpi::fatal() otherwise or
+     * the simulation has started (iter = 0); calls util::fatal() otherwise or
      * if the x boundaries are periodic.
      */
     void set_moving_window() { 
         if ( iter != 0 ) {
-            mpi::fatal( "set_moving_window() called with iter != 0" );
+            util::fatal( "set_moving_window() called with iter != 0" );
         }
 
         // Use the global values, local values may have been reset on internal ranks
         if ( global_bc.x.lower == current::bc::periodic ) {
-            mpi::fatal( "Unable to set_moving_window() with periodic x boundaries" );
+            util::fatal( "Unable to set_moving_window() with periodic x boundaries" );
         }
 
         // Turn moving window on

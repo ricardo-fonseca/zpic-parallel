@@ -83,14 +83,14 @@ class flat3{
         global_dims( global_dims ) {
         
         if ( global_dims.x == 0 || global_dims.y == 0 ) {
-            mpi::fatal( "Invalid global grid dimensions: " + to_string(global_dims) );
+            util::fatal( "Invalid global grid dimensions: " + to_string(global_dims) );
         }
         
         /// @brief global number of chunks
         auto global_chunks = global_dims / granularity;
 
         if ( global_chunks.x * granularity.x != global_dims.x || global_chunks.y * granularity.y != global_dims.y  ) {
-            mpi::fatal( "Invalid granularity (" + to_string(granularity) + 
+            util::fatal( "Invalid granularity (" + to_string(granularity) + 
                         "), the global_dims do not divide evenly by this value" );
         }
         
@@ -191,12 +191,12 @@ class flat3{
 
         // Check source pointers
         if ( source_x == nullptr || source_y == nullptr || source_z == nullptr ) {
-            mpi::fatal("Invalid source pointer(s)");
+            util::fatal("Invalid source pointer(s)");
         }
 
         // Check capacity
         if ( capacity < buffer_size() ) {
-            mpi::fatal( "Provided capacity for flat3<> grid is too small, "
+            util::fatal( "Provided capacity for flat3<> grid is too small, "
                         "must be at least " + std::to_string(buffer_size()) + " elements");
         }
     }
@@ -333,7 +333,7 @@ class flat3{
             std::ostringstream msg;
             msg << "add(): incompatible grid sizes (" << name << ": " << local_dims
                       << " vs " << rhs.name << ": " << rhs.local_dims << ')';
-            mpi::fatal(msg.str());
+            util::fatal(msg.str());
         }
 
         size_t const size = buffer_size( );
@@ -371,11 +371,11 @@ class flat3{
 
         // Check parallel partition
         if ( part.dims.x != 1 ) {
-            mpi::fatal( "only 1D parallel partitions along y are supported" );
+            util::fatal( "only 1D parallel partitions along y are supported" );
         }
 
         if ( local_dims.x % part.dims.y != 0 ) {
-            mpi:.fatal( "The x dimension must divide evenly by the number of y parallel nodes" );
+            util::fatal( "The x dimension must divide evenly by the number of y parallel nodes" );
         }
 
         int2 block_dims = make_int2( local_dims.x / part.dims.y, local_dims.y );
@@ -452,7 +452,7 @@ class flat3{
             zdf::save_grid( x_buffer, 2, global, start, local, name + "-x", filename, part.get_comm() );
             break;
         default:
-            mpi::fatal( "flat3::save() - Invalid fc" );
+            util::fatal( "flat3::save() - Invalid fc" );
         }
     }
 
@@ -489,7 +489,7 @@ class flat3{
             chunk.data = (void *) x_buffer;
             break;
         default:
-            mpi::fatal( "flat3::save() - Invalid fc" );
+            util::fatal( "flat3::save() - Invalid fc" );
         }
 
         zdf::save_grid<T>( chunk, info, iter, path, part.get_comm() );

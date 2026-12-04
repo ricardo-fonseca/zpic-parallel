@@ -279,7 +279,7 @@ class tiled_vec3 : public grid::tiled< vec3<S> >
                     (out, stride.y, cview());
                 break;
                 default:
-                mpi::fatal( "invalid fc value");
+                util::fatal( "invalid fc value");
             }
 
         } else {
@@ -298,7 +298,7 @@ class tiled_vec3 : public grid::tiled< vec3<S> >
                     (out, stride, cview());
                 break;
                 default:
-                mpi::fatal( "invalid fc value");
+                util::fatal( "invalid fc value");
             }
         }
 

@@ -455,23 +455,23 @@ class particles {
 
         // Grid parameters
         if ( global_ntiles.x == 0 || global_ntiles.y == 0 ) {
-            mpi::fatal( "Invalid number of tiles: " + to_string(global_ntiles) );
+            util::fatal( "Invalid number of tiles: " + to_string(global_ntiles) );
         }
 
         if ( tile_dims.x == 0 || tile_dims.y == 0 ) {
-            mpi::fatal( "Invalid tile dimensions: " + to_string(tile_dims) );
+            util::fatal( "Invalid tile dimensions: " + to_string(tile_dims) );
         }
 
         // Parallel partition
         if ( parallel.dims.x > global_ntiles.x ) {
-            mpi::fatal ( "Number of parallel nodes along x (" +
+            util::fatal ( "Number of parallel nodes along x (" +
                          std::to_string(parallel.dims.x) +
                          ") is larger than number of tiles along x(" +
                          std::to_string(global_ntiles.x) + ')');
         }
 
         if ( parallel.dims.y > global_ntiles.y ) {
-            mpi::fatal ( "Number of parallel nodes along y (" +
+            util::fatal ( "Number of parallel nodes along y (" +
                          std::to_string(parallel.dims.y) +
                          ") is larger than number of tiles along y(" +
                          std::to_string(global_ntiles.y) + ')');
@@ -480,13 +480,13 @@ class particles {
         // Periodic boundaries (x)
         if ( ( periodic.x ) && 
              ( (! parallel.periodic.x ) && ( parallel.dims.x > 1 )) ) {
-            mpi::fatal( "Periodic boundaries (x) on non-parallel comm direction." );
+            util::fatal( "Periodic boundaries (x) on non-parallel comm direction." );
         }
 
         // Periodic boundaries (y)
         if ( ( periodic.y ) && 
              ( (! parallel.periodic.y ) && ( parallel.dims.y > 1 )) ) {
-            mpi::fatal( "Periodic boundaries (y) on non-parallel comm direction." );
+            util::fatal( "Periodic boundaries (y) on non-parallel comm direction." );
         }
 
         // Get local number of tiles and position on tile grid
@@ -505,7 +505,7 @@ class particles {
             std::ostringstream msg;
             msg << "Too many local tiles " << bsize 
                 << ", insufficient shared memory (" << local_mem_size << " B) for particles object.";
-            mpi::fatal( msg.str() );
+            util::fatal( msg.str() );
         }
 
         // Initially empty
@@ -669,14 +669,14 @@ class particles {
         // Check x direction
         if ( ( new_periodic.x ) && 
              ( (! parallel.periodic.x ) && ( parallel.dims.x > 1 )) ) {
-            mpi::fatal( "particles::set_periodic() - Attempting to set "
+            util::fatal( "particles::set_periodic() - Attempting to set "
                         "parallel x boundaries on non-parallel comm direction." );
         }
 
         // Check y direction
         if ( ( new_periodic.y ) && 
              ( (! parallel.periodic.y ) && ( parallel.dims.y > 1 )) ) {
-            mpi::fatal( "particles::set_periodic() - Attempting to set "
+            util::fatal( "particles::set_periodic() - Attempting to set "
                         "parallel y boundaries on non-parallel comm direction" );
         }
 

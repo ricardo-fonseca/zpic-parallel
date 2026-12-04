@@ -115,7 +115,7 @@ class particle_message {
                 buffer = memory::malloc<uint8_t>( max_size );
             }
         } else {
-            mpi::fatal("check_buffer() called on an active message");
+            util::fatal("check_buffer() called on an active message");
         }
     }
 
@@ -125,7 +125,7 @@ class particle_message {
      */
     void isend( ) {
         if ( active != message_type::none ) {
-            mpi::fatal( "isend() - Tried to send messages before other messages complete." );
+            util::fatal( "isend() - Tried to send messages before other messages complete." );
         }
 
         active = message_type::send;
@@ -148,7 +148,7 @@ class particle_message {
     void irecv( ) {
 
         if ( active != message_type::none ) {
-            mpi::fatal( "irecv() - Tried to receive message before other message completes." );
+            util::fatal( "irecv() - Tried to receive message before other message completes." );
         }
         active = message_type::receive;
 
@@ -184,7 +184,7 @@ class particle_message {
      */
     void update_neighbors( const mpi::cart2d & par, const int2 periodic ) {
         if ( active != message_type::none )
-            mpi::fatal( "particle_message::update_neighbors() - called on an active message" );
+            util::fatal( "particle_message::update_neighbors() - called on an active message" );
         for( int dir = 0; dir < 9; dir++ )
             neighbor[ dir ] = part::dir_neighbor( dir, par, periodic );
     }

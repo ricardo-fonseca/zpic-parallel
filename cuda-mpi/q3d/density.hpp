@@ -101,7 +101,7 @@ namespace density {
 
         step( coord::cyl dir, float const n0, float const pos )  : profile(n0), pos(pos), dir(dir) {
             if ( dir == coord::cyl::r &&  pos < 0 ) {
-                mpi::fatal( "Invalid radial position, must be >= 0");
+                util::fatal( "Invalid radial position, must be >= 0");
             }
         };
 
@@ -133,7 +133,7 @@ namespace density {
         slab( coord::cyl dir, float const n0, float begin, float end ) : 
             profile(n0), begin(begin), end(end), dir(dir) {
             if (( dir == coord::cyl::r ) && ( begin < 0 || end < 0 )) {
-                mpi::fatal("Invalid radial position, must be >= 0");
+                util::fatal("Invalid radial position, must be >= 0");
             }
         };
         
@@ -164,7 +164,7 @@ namespace density {
 
         sphere( float const n0, float2 center, float radius ) : profile(n0), center(center), radius(radius) {
             if ( radius < 0 ) {
-                mpi::fatal( "Invalid sphere radius, must be >= 0" );
+                util::fatal( "Invalid sphere radius, must be >= 0" );
             }
         };
 

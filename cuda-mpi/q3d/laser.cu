@@ -382,31 +382,31 @@ float2 cell_size( const grid::tiled_cyl3<T> & E, const float2 box ) {
 /**
  * @brief Validates laser parameters
  * 
- * @note Invalid parameters cause the simulation to stop (mpi::fatal)
+ * @note Invalid parameters cause the simulation to stop (util::fatal)
  */
 void laser::pulse::validate() const {
 
     if ( a0 <= 0 ) {
-        mpi::fatal( "Invalid laser parameter (a0), must be > 0" );
+        util::fatal( "Invalid laser parameter (a0), must be > 0" );
     }    
 
     if ( omega0 <= 0 ) {
-        mpi::fatal( "Invalid laser parameter (omega0), must be > 0" );
+        util::fatal( "Invalid laser parameter (omega0), must be > 0" );
     }    
 
     // If fwhm > 0 it overrides the rise/flat/fall parameters, so these are
     // only checked when it is not set
     if ( fwhm <= 0 ) {
         if ( rise <= 0 ) {
-            mpi::fatal( "Invalid laser parameter (rise), must be > 0" );
+            util::fatal( "Invalid laser parameter (rise), must be > 0" );
         }
 
         if ( flat < 0 ) {
-            mpi::fatal( "Invalid laser parameter (flat), must be >= 0" );
+            util::fatal( "Invalid laser parameter (flat), must be >= 0" );
         }
 
         if ( fall <= 0 ) {
-            mpi::fatal( "Invalid laser parameter (fall), must be > 0" );
+            util::fatal( "Invalid laser parameter (fall), must be > 0" );
         }
     }
 }
@@ -450,7 +450,7 @@ float2 laser::pulse::get_polarization() const {
 int laser::pulse::add( emf & emf ) const {
 
     if ( emf.nmodes < 2 ) {
-        mpi::fatal( "laser pulses require at least 2 cylindrical modes (m = 0,1)");
+        util::fatal( "laser pulses require at least 2 cylindrical modes (m = 0,1)");
     }
 
     // Create temporary grids for m=1 fields, with the same layout as the
@@ -599,14 +599,14 @@ int laser::plane_wave::launch( grid::tiled_cyl3<complex_t>& E, grid::tiled_cyl3<
 /**
  * @brief Validate Gaussian laser parameters
  * 
- * @note Invalid parameters cause the simulation to stop (mpi::fatal)
+ * @note Invalid parameters cause the simulation to stop (util::fatal)
  */
 void laser::gaussian::validate() const {
     
     laser::pulse::validate();
 
     if ( W0 <= 0 ) {
-        mpi::fatal( "Invalid laser parameter (W0), must be > 0" );
+        util::fatal( "Invalid laser parameter (W0), must be > 0" );
     }
 }
 

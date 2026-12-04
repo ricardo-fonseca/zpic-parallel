@@ -56,7 +56,7 @@ class current {
     /**
      * @brief Validate boundary conditions against the parallel partition
      * 
-     * @note Calls mpi::fatal() on invalid combinations
+     * @note Calls util::fatal() on invalid combinations
      * 
      * @param test_bc   Boundary conditions to validate
      */
@@ -65,7 +65,7 @@ class current {
         // Periodic boundaries must be set on both sides
         if ( (test_bc.x.lower == current::bc::periodic) || (test_bc.x.upper == current::bc::periodic) ) {
             if ( test_bc.x.lower != test_bc.x.upper ) {
-                mpi::fatal( "Current boundary type mismatch along x."
+                util::fatal( "Current boundary type mismatch along x."
                             " When choosing periodic boundaries both lower and upper types"
                             " must be set to current::bc::periodic." );
             }
@@ -73,7 +73,7 @@ class current {
 
         if ( (test_bc.y.lower == current::bc::periodic) || (test_bc.y.upper == current::bc::periodic) ) {
             if ( test_bc.y.lower != test_bc.y.upper ) {
-                mpi::fatal( "Current boundary type mismatch along y."
+                util::fatal( "Current boundary type mismatch along y."
                             " When choosing periodic boundaries both lower and upper types"
                             " must be set to current::bc::periodic." );
             }
@@ -83,19 +83,19 @@ class current {
         const auto & part = J -> get_part();
 
         if ( part.periodic.x && test_bc.x.lower != current::bc::periodic ) {
-            mpi::fatal( "Only periodic x boundaries are supported with periodic x parallel partitions.");
+            util::fatal( "Only periodic x boundaries are supported with periodic x parallel partitions.");
         }
 
         if ( part.periodic.y && test_bc.y.lower != current::bc::periodic ) {
-            mpi::fatal( "Only periodic y boundaries are supported with periodic y parallel partitions.");
+            util::fatal( "Only periodic y boundaries are supported with periodic y parallel partitions.");
         }
 
         if ( ! part.periodic.x && test_bc.x.lower == current::bc::periodic ) {
-            mpi::fatal( "Periodic x boundaries require a periodic x parallel partition.");
+            util::fatal( "Periodic x boundaries require a periodic x parallel partition.");
         }
 
         if ( ! part.periodic.y && test_bc.y.lower == current::bc::periodic ) {
-            mpi::fatal( "Periodic y boundaries require a periodic y parallel partition.");
+            util::fatal( "Periodic y boundaries require a periodic y parallel partition.");
         }
 
         // Issue warning for reflecting boundaries

@@ -68,16 +68,16 @@ class message {
     int isend( int count, int recipient, int tag ) {
 
         if ( count <= 0 ) {
-            mpi::fatal( "Invalid message size: " + std::to_string( count ));
+            util::fatal( "Invalid message size: " + std::to_string( count ));
         }
 
         if ( count > max_count ) {
-            mpi::fatal( "Message size too large " + std::to_string(count) +
+            util::fatal( "Message size too large " + std::to_string(count) +
             " > " + std::to_string(max_count));
         }
 
         if ( active != none ) {
-            mpi::fatal("Tried to send message before other message completes");
+            util::fatal("Tried to send message before other message completes");
         }
 
         int ierr = MPI_Isend( buffer, count, mpi::data_type<T>(), recipient, tag, comm, &request);

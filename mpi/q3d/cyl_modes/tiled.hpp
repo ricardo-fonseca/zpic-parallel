@@ -64,7 +64,7 @@ class tiled {
      */
     void check_mode( const int m ) const {
         if ( m < 0 || m >= nmodes )
-            mpi::fatal( "invalid mode (" + std::to_string(m) + ") selected, must be in [0," +
+            util::fatal( "invalid mode (" + std::to_string(m) + ") selected, must be in [0," +
                         std::to_string(nmodes) + "[" );
     }
 
@@ -76,7 +76,7 @@ class tiled {
      */
     static int validate_nmodes( const int nmodes ) {
         if ( nmodes < 1 )
-            mpi::fatal( "Invalid number of cylindrical modes (" + std::to_string(nmodes) + "), must be >= 1" );
+            util::fatal( "Invalid number of cylindrical modes (" + std::to_string(nmodes) + "), must be >= 1" );
         return nmodes;
     }
 
@@ -86,7 +86,7 @@ class tiled {
      */
     static const mpi::cart2d & validate_part( const mpi::cart2d & part ) {
         if ( part.periodic.y )
-            mpi::fatal( "Parallel partition must not be periodic along r" );
+            util::fatal( "Parallel partition must not be periodic along r" );
         return part;
     }
 

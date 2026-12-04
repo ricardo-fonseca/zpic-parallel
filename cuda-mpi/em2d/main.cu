@@ -975,7 +975,7 @@ float test_cathode_emf( edge::pos const wall, em2d::current::bc::type const wall
         case em2d::current::bc::pec_absorbing:
             ew = em2d::emf::bc::pec; break;
         default:
-            mpi::fatal( "test_cathode_emf() - invalid cathode wall boundary " + 
+            util::fatal( "test_cathode_emf() - invalid cathode wall boundary " + 
                 em2d::current::bc::name( wall_bc ) );
         }
         jw = wall_bc;

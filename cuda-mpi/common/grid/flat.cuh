@@ -88,14 +88,14 @@ class flat{
         global_dims( global_dims ) {
         
         if ( global_dims.x == 0 || global_dims.y == 0 ) {
-            mpi::fatal( "Invalid global grid dimension " + to_string(global_dims) );
+            util::fatal( "Invalid global grid dimension " + to_string(global_dims) );
         }
         
         /// @brief global number of chunks
         auto global_chunks = global_dims / granularity;
 
         if ( global_chunks.x * granularity.x != global_dims.x || global_chunks.y * granularity.y != global_dims.y  ) {
-            mpi::fatal(
+            util::fatal(
                  "Invalid granularity " + to_string(granularity) +
                  ", the global_dims do not divide evenly by this value." );
         }
@@ -185,12 +185,12 @@ class flat{
 
         // Check source pointer
         if ( source == nullptr ) {
-            mpi::fatal("Invalid source pointer");
+            util::fatal("Invalid source pointer");
         }
 
         // Check capacity
         if ( capacity < buffer_size() ) {
-            mpi::fatal( "Provided capacity for flat<> grid is too small, "
+            util::fatal( "Provided capacity for flat<> grid is too small, "
                         "must be at least " + std::to_string(buffer_size()) + " elements");
         }
     }
@@ -335,7 +335,7 @@ class flat{
             std::ostringstream msg;
             msg << "add(): incompatible grid sizes (" << name << ": " << local_dims
                 << " vs " << rhs.name << ": " << rhs.local_dims << ')';
-            mpi::fatal(msg.str());
+            util::fatal(msg.str());
         }
         
         gpu::device::add( d_buffer, rhs.d_buffer, buffer_size() );

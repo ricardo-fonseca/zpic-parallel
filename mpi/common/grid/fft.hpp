@@ -149,7 +149,7 @@ inline std::size_t local_size_2d(
     static_assert( kspace_transposed == true , "this only works for a transposed k-space layout");
 
     if ( part.dims.x != 1 ) {
-        mpi::fatal("FFT operations require that the domain is only"
+        util::fatal("FFT operations require that the domain is only"
                     " partitioned along the y direction" );
     }
     
@@ -162,11 +162,11 @@ inline std::size_t local_size_2d(
     int comm_rank;
     MPI_Comm_rank( part.get_comm(), & comm_rank );
     if ( comm_rank != rank ) {
-        mpi::fatal( "FFT: communicator rank does not match partition y coordinate" );
+        util::fatal( "FFT: communicator rank does not match partition y coordinate" );
     }
 
     if ( global_dims.y < static_cast<unsigned>(size) ) {
-        mpi::fatal( "FFT: global y dimension must be at least the number of parallel nodes" );
+        util::fatal( "FFT: global y dimension must be at least the number of parallel nodes" );
     }
 
     ///@brief Number of complex elements along x (and kx)
@@ -261,7 +261,7 @@ class fft_plan {
     complex_t * kspace_buffer() const {
         complex_t * ptr = reinterpret_cast< complex_t * >( fftwf_alloc_complex( capacity ) );
         if ( ptr == nullptr ) {
-            mpi::fatal( "fftwf_alloc_complex() failed for " + 
+            util::fatal( "fftwf_alloc_complex() failed for " + 
                     std::to_string( capacity * sizeof( complex_t ) ) + " bytes" );
         }
         return ptr;
@@ -290,14 +290,14 @@ class fft_plan {
     void check_source( const uint2 in_local_dims, const uint2 in_local_start ) const {
         if (( in_local_dims.x != local_dims.x ) ||
             ( in_local_dims.y != local_dims.y )) {
-            mpi::fatal( "Source grid local dimensions " + to_string( in_local_dims ) +
+            util::fatal( "Source grid local dimensions " + to_string( in_local_dims ) +
                         " and FFT plan local dimensions " + to_string( local_dims ) +
                         " don't match. Check global dimensions and parallel partition" );
         }
 
         if (( in_local_start.x != local_start.x ) ||
             ( in_local_start.y != local_start.y )) {
-            mpi::fatal( "Source grid local start position " + to_string( in_local_start ) +
+            util::fatal( "Source grid local start position " + to_string( in_local_start ) +
                         " and FFT plan local start " + to_string( local_start ) +
                         " don't match. Check global dimensions and parallel partition" );
         }
@@ -361,7 +361,7 @@ class fft_plan {
         fftwf_free( buffer );
 
         if ( plan == nullptr ) {
-            mpi::fatal( "FFTW plan creation failed" );
+            util::fatal( "FFTW plan creation failed" );
         }
     }
 
@@ -759,7 +759,7 @@ inline complex_t * kspace_to_host( const complex_t * const __restrict__ data,
     const uint2 local_dims, const uint2 global_dims ) {
 
     if ( local_dims.x != global_dims.x ) {
-        mpi::fatal( "kspace_to_host(): the full ky extent must be local to each rank" );
+        util::fatal( "kspace_to_host(): the full ky extent must be local to each rank" );
     }
 
     /// @brief Number of ky modes (full extent)
@@ -797,7 +797,7 @@ inline const complex_t * kspace_component( const grid::flat3<complex_t> & cf, co
     case fcomp::cart::y : return cf.y();
     case fcomp::cart::z : return cf.z();
     default:
-        mpi::fatal( "kspace_save(): invalid field component" );
+        util::fatal( "kspace_save(): invalid field component" );
     }
     return nullptr;
 }

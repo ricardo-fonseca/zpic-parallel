@@ -88,14 +88,14 @@ class halo{
         gc(gc) {
         
         if ( global_dims.x == 0 || global_dims.y == 0 ) {
-            mpi::fatal( "Invalid global grid dimensions: "  + to_string(global_dims) );
+            util::fatal( "Invalid global grid dimensions: "  + to_string(global_dims) );
         }
         
         /// @brief global number of chunks
         auto global_chunks = global_dims / granularity;
 
         if ( global_chunks.x * granularity.x != global_dims.x || global_chunks.y * granularity.y != global_dims.y  ) {
-            mpi::fatal( "Invalid granularity (" + to_string(granularity) +
+            util::fatal( "Invalid granularity (" + to_string(granularity) +
                         "), the global_dims do not divide evenly by this value");
         }
         
@@ -325,7 +325,7 @@ class halo{
      */
     void add( const halo<T> &rhs ) {
         if ( rhs.local_ext_dims != local_ext_dims ) {
-            mpi::fatal( 
+            util::fatal( 
                 "add(): incompatible grid sizes (" + name + ": " + to_string(local_ext_dims) +
                 " vs " + rhs.name + ": " + to_string(rhs.local_ext_dims) + ')' 
             );
@@ -747,7 +747,7 @@ class halo{
             copy_to_gc_x();
 
         } else {
-            mpi::fatal( "x_shift_left(), invalid shift value, must be 0 < shift <= gc.x.upper" );
+            util::fatal( "x_shift_left(), invalid shift value, must be 0 < shift <= gc.x.upper" );
         }
     }
 
@@ -782,7 +782,7 @@ class halo{
             copy_to_gc();
 
         } else {
-            mpi::fatal( "kernel_x3() requires at least 1 guard cell at both the lower and upper x boundaries." );
+            util::fatal( "kernel_x3() requires at least 1 guard cell at both the lower and upper x boundaries." );
         }
 
     }
@@ -826,7 +826,7 @@ class halo{
             copy_to_gc();
 
         } else {
-            mpi::fatal( "kernel3_y() requires at least 1 guard cell at both the lower and upper y boundaries." );
+            util::fatal( "kernel3_y() requires at least 1 guard cell at both the lower and upper y boundaries." );
         }
 
     }
@@ -842,11 +842,11 @@ class halo{
     void transpose( T * send_buffer) {
         // Check parallel partition
         if ( part.dims.x != 1 ) {
-            mpi::fatal( "only 1D parallel partitions along y are supported." );
+            util::fatal( "only 1D parallel partitions along y are supported." );
         }
 
         if ( local_dims.x % part.dims.y != 0 ) {
-            mpi::fatal( "The x dimension must divide evenly by the number of y parallel nodes." );
+            util::fatal( "The x dimension must divide evenly by the number of y parallel nodes." );
         }
 
         int2 block_dims = make_int2( local_dims.x / part.dims.y, local_dims.y );

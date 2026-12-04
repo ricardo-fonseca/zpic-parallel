@@ -65,22 +65,22 @@ void species::initialize( const int nmodes_, float2 const box_, uint2 const glob
     
     // Store number of cylindrical modes
     if ( nmodes_ < 1 || nmodes_ > max_push_modes ) {
-        mpi::fatal("Invalid number of modes, must be in [1, " + std::to_string( max_push_modes ) + "]");
+        util::fatal("Invalid number of modes, must be in [1, " + std::to_string( max_push_modes ) + "]");
     }
 
     // The axial cell needs at least 1 particle per cell off axis
     if ( ppc.y < 2 ) {
-        mpi::fatal("The number of particles per cell along r must be >= 2");
+        util::fatal("The number of particles per cell along r must be >= 2");
     }
 
     // Avoid aliasing of the highest mode, ppc.z >= 2 m_max + 1
     if ( nmodes_ > 1 && ppc.z < 2u * ( nmodes_ - 1 ) + 1 ) {
-        mpi::fatal("The number of particles per cell along θ must be >= 2 m_max + 1 = " +
+        util::fatal("The number of particles per cell along θ must be >= 2 m_max + 1 = " +
                    std::to_string( 2 * ( nmodes_ - 1 ) + 1 ) );
     }
 
     if ( nmodes_ == 1 && ppc.z > 1 ) {
-        mpi::fatal("When using only 1 mode, the number of particles per cell along θ should be 1");
+        util::fatal("When using only 1 mode, the number of particles per cell along θ should be 1");
     }
 
     nmodes = nmodes_;
@@ -3233,7 +3233,7 @@ void species::deposit_charge_0( grid::tiled<float> & charge0 ) const {
 void species::deposit_charge_m( const int m, grid::tiled<complex_t> &charge ) const {
 
     if ( m < 1 || m >= nmodes ) {
-        mpi::fatal( "Invalid mode m = " + std::to_string(m) + ", must be in [1, nmodes[" );
+        util::fatal( "Invalid mode m = " + std::to_string(m) + ", must be in [1, nmodes[" );
     }
 
     auto ntiles = particles -> get_local_ntiles();
@@ -3511,7 +3511,7 @@ void species::save() const {
                 dsets[i].count[0]  = global; 
 
                 if ( !zdf::start_cdset( part_file, dsets[i] ) ) {
-                    mpi::fatal( 
+                    util::fatal( 
                         "part::particles::save() - Unable to create chunked dataset " + 
                         std::string(dsets[i].name) );
                 }

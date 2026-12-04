@@ -30,12 +30,12 @@ emf::emf( uint2 const global_ntiles, uint2 const tile_dims, float2 const box, do
         msg << "Invalid timestep, courant condition violation."
             << " For the current resolution " << dx
             << " the maximum timestep is dt = " << cour;
-        mpi::fatal( msg.str() );
+        util::fatal( msg.str() );
     }
 
     // Only periodic boundaries are currently supported
     if (( ! parallel.periodic.x ) || ( ! parallel.periodic.y ) ) {
-        mpi::fatal("EMF algorithm only supports periodic boundaries and parallel partitions.");
+        util::fatal("EMF algorithm only supports periodic boundaries and parallel partitions.");
     }
     global_bc = emf::bc_type( emf::bc::periodic );
 
@@ -374,7 +374,7 @@ void emf::save( const quantity quant, fcomp::cart const fc ) const {
             vflabel = "\\mathcal{F}\\,B_";
             break;
         default:
-            mpi::fatal( "Invalid quantity selected" );
+            util::fatal( "Invalid quantity selected" );
     }
 
     switch ( fc ) {
@@ -391,7 +391,7 @@ void emf::save( const quantity quant, fcomp::cart const fc ) const {
             vflabel += 'z';
             break;
         default:
-            mpi::fatal( "Invalid field component (fc) selected" );
+            util::fatal( "Invalid field component (fc) selected" );
     }
 
     zdf::iteration iteration = {

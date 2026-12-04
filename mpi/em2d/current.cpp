@@ -373,7 +373,7 @@ void current::save( const fcomp::cart jc ) const {
             vflabel += 'z';
             break;
         default:
-            mpi::fatal( "Invalid field component (fc) selected" );
+            util::fatal( "Invalid field component (fc) selected" );
     }
 
     zdf::grid_info info = {

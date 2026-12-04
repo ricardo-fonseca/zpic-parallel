@@ -214,7 +214,7 @@ class simulation {
      * Periodic boundaries are validated against the parallel partition by
      * each object.
      * 
-     * @note Calls mpi::fatal() on invalid combinations. This is a cheap host
+     * @note Calls util::fatal() on invalid combinations. This is a cheap host
      *       side check, that could be called at every iteration so that 
      *.      boundary conditions may be changed at any time.
      */
@@ -252,7 +252,7 @@ class simulation {
 
                 auto const e = at( emf_bc, dir, pos );
                 if ( e != emf_req ) {
-                    mpi::fatal( "emf (" + emf::bc::name( e ) + ") and current (" + 
+                    util::fatal( "emf (" + emf::bc::name( e ) + ") and current (" + 
                         current::bc::name( j ) + ") boundary types do not match on the " +
                         loc + " edge" );
                 }
@@ -273,7 +273,7 @@ class simulation {
                 for( auto const * sp : species ) {
                     auto const s = at( sp -> get_bc(), dir, pos );
                     if ( s != sp_req ) {
-                        mpi::fatal( "species " + sp -> name + ": the " + loc + " edge is " +
+                        util::fatal( "species " + sp -> name + ": the " + loc + " edge is " +
                             species::bc::name( s ) + ", but the current boundary (" +
                             current::bc::name( j ) + ") requires " + species::bc::name( sp_req ) );
                     }

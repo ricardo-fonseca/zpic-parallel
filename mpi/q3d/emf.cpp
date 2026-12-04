@@ -1150,7 +1150,7 @@ void emf::save( emf::quantity const field, const fcomp::cyl fc, const int m ) co
             vflabel = "B^" + std::to_string(m) + "_";
             break;
         default:
-            mpi::fatal( "Invalid quantity selected" );
+            util::fatal( "Invalid quantity selected" );
     }
 
     switch ( fc ) {
@@ -1167,7 +1167,7 @@ void emf::save( emf::quantity const field, const fcomp::cyl fc, const int m ) co
             vflabel += "\\theta";
             break;
         default:
-            mpi::fatal( "Invalid field component (fc) selected" );
+            util::fatal( "Invalid field component (fc) selected" );
     }
 
     zdf::grid_axis axis[2];
@@ -1208,7 +1208,7 @@ void emf::save( emf::quantity const field, const fcomp::cyl fc, const int m ) co
             B -> save( m, fc, info, iteration, path );
             break;
         default:
-            mpi::fatal( "Invalid quantity selected" );
+            util::fatal( "Invalid quantity selected" );
     }
 }
 
@@ -1328,7 +1328,7 @@ void emf::get_energy( cyl_double3 & ene_E, cyl_double3 & ene_B, const int m ) co
     const auto ntiles    = E0.get_local_ntiles();
 
     if ( m < 0 || m >= nmodes ) {
-        mpi::fatal( "Invalid mode (" + std::to_string(m) + ") requested" );
+        util::fatal( "Invalid mode (" + std::to_string(m) + ") requested" );
     }
 
     double ez, er, eth, bz, br, bth;

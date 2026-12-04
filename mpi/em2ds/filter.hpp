@@ -170,7 +170,7 @@ class lowpass : public digital {
      */
     lowpass( const float2 cutoff ) : cutoff( cutoff ) {
         if ( cutoff.x < 0.f || cutoff.x > 1.f || cutoff.y < 0.f || cutoff.y > 1.f ) {
-            mpi::fatal( "filter::lowpass: cutoff values must be in the range [0,1]" );
+            util::fatal( "filter::lowpass: cutoff values must be in the range [0,1]" );
         }
     };
 

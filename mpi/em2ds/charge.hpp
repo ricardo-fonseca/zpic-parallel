@@ -53,7 +53,7 @@ class charge {
     /**
      * @brief Validate boundary conditions against the parallel partition
      * 
-     * @note Calls mpi::fatal() on invalid combinations
+     * @note Calls util::fatal() on invalid combinations
      * 
      * @param test_bc   Boundary conditions to validate
      */
@@ -62,7 +62,7 @@ class charge {
         // Periodic boundaries must be set on both sides
         if ( (test_bc.x.lower == charge::bc::periodic) || (test_bc.x.upper == charge::bc::periodic) ) {
             if ( test_bc.x.lower != test_bc.x.upper ) {
-                mpi::fatal( "Charge boundary type mismatch along x."
+                util::fatal( "Charge boundary type mismatch along x."
                             " When choosing periodic boundaries both lower and upper types"
                             " must be set to charge::bc::periodic." );
             }
@@ -70,7 +70,7 @@ class charge {
 
         if ( (test_bc.y.lower == charge::bc::periodic) || (test_bc.y.upper == charge::bc::periodic) ) {
             if ( test_bc.y.lower != test_bc.y.upper ) {
-                mpi::fatal( "Charge boundary type mismatch along y."
+                util::fatal( "Charge boundary type mismatch along y."
                             " When choosing periodic boundaries both lower and upper types"
                             " must be set to charge::bc::periodic." );
             }
@@ -80,19 +80,19 @@ class charge {
         const auto & part = rho -> get_part();
 
         if ( part.periodic.x && test_bc.x.lower != charge::bc::periodic ) {
-            mpi::fatal( "Only periodic x boundaries are supported with periodic x parallel partitions.");
+            util::fatal( "Only periodic x boundaries are supported with periodic x parallel partitions.");
         }
 
         if ( part.periodic.y && test_bc.y.lower != charge::bc::periodic ) {
-            mpi::fatal( "Only periodic y boundaries are supported with periodic y parallel partitions.");
+            util::fatal( "Only periodic y boundaries are supported with periodic y parallel partitions.");
         }
 
         if ( ! part.periodic.x && test_bc.x.lower == charge::bc::periodic ) {
-            mpi::fatal( "Periodic x boundaries require a periodic x parallel partition.");
+            util::fatal( "Periodic x boundaries require a periodic x parallel partition.");
         }
 
         if ( ! part.periodic.y && test_bc.y.lower == charge::bc::periodic ) {
-            mpi::fatal( "Periodic y boundaries require a periodic y parallel partition.");
+            util::fatal( "Periodic y boundaries require a periodic y parallel partition.");
         }
     }
 

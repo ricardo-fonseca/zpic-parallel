@@ -3,7 +3,7 @@
 #include <memory>
 #include <functional>
 
-// Also provides coord::cart and mpi::fatal()
+// Also provides coord::cart and util::fatal()
 #include "grid/tiled_vec3.cuh"
 
 namespace em2d {
@@ -159,7 +159,7 @@ class binomial : public digital {
         order( ( order > 0 ) ? order : 1 )
     {
         if ( ! detail::valid( dirs ) )
-            mpi::fatal( "filter: invalid filter direction" );
+            util::fatal( "filter: invalid filter direction" );
     }
 
     std::unique_ptr<digital> clone() const override {

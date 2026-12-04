@@ -110,7 +110,7 @@ inline const char* getCufftErrStr(cufftResult error) {
     do {                                                                     \
         cufftResult status = (call);                                         \
         if (status != CUFFT_SUCCESS) {                                       \
-            mpi::fatal( std::string( #call ) + " failed with " + ::grid::fft::detail::getCufftErrStr( status ) ); \
+            util::fatal( std::string( #call ) + " failed with " + ::grid::fft::detail::getCufftErrStr( status ) ); \
         }                                                                    \
     } while (0)
 
@@ -177,7 +177,7 @@ inline std::size_t local_size_2d(
     uint2 & local_dims, uint2 & local_start, 
     uint2 & local_kdims, uint2 & local_kstart ) {
     if ( part.dims.x != 1 ) {
-        mpi::fatal("FFT operations require that the domain is only"
+        util::fatal("FFT operations require that the domain is only"
                     " partitioned along the y direction" );
     }
     
@@ -190,7 +190,7 @@ inline std::size_t local_size_2d(
     int comm_rank;
     MPI_Comm_rank( part.get_comm(), & comm_rank );
     if ( comm_rank != rank ) {
-        mpi::fatal( "FFT: communicator rank does not match partition y coordinate" );
+        util::fatal( "FFT: communicator rank does not match partition y coordinate" );
     }
 
     ///@brief Number of complex elements along x (and kx)
@@ -266,7 +266,7 @@ class fft_plan {
         const std::size_t bytes = capacity * sizeof( complex_t );
         complex_t * ptr = static_cast<complex_t *>( nvshmem_malloc( bytes ) );
         if ( ptr == nullptr ) {
-            mpi::fatal( "nvshmem_malloc failed for " + 
+            util::fatal( "nvshmem_malloc failed for " + 
                     std::to_string( bytes ) +
                     " bytes, consider increasing NVSHMEM_SYMMETRIC_SIZE" );
         }
@@ -429,7 +429,7 @@ class fft_plan {
     void set_stream( const cudaStream_t stream ) {
         auto res = cufftSetStream( plan, stream );
         if (res != CUFFT_SUCCESS ) {
-            mpi::fatal( "cufftSetStream() failed");
+            util::fatal( "cufftSetStream() failed");
         }
     }
 
@@ -769,7 +769,7 @@ class c2r_plan : public fft_plan {
 inline complex_t * kspace_to_host( const complex_t * d_data, const uint2 local_dims, const uint2 global_dims ) {
 
     if ( local_dims.y != global_dims.y ) {
-        mpi::fatal( "kspace_to_host(): the full ky extent must be local to each rank" );
+        util::fatal( "kspace_to_host(): the full ky extent must be local to each rank" );
     }
 
     const std::size_t size = static_cast<std::size_t>( local_dims.x ) * local_dims.y;
@@ -799,7 +799,7 @@ inline const complex_t * kspace_component( const grid::flat3<complex_t> & cf, co
     case fcomp::cart::y : return cf.y();
     case fcomp::cart::z : return cf.z();
     default:
-        mpi::fatal( "kspace_save(): invalid field component" );
+        util::fatal( "kspace_save(): invalid field component" );
     }
     return nullptr;
 }

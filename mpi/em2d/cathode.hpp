@@ -55,14 +55,14 @@ private:
     /**
      * @brief Checks that the injection wall uses an open boundary
      * 
-     * @note Calls mpi::fatal() otherwise
+     * @note Calls util::fatal() otherwise
      * 
      * @param test_bc   Boundary conditions to check
      */
     void validate_wall_bc( species::bc_type const & test_bc ) const {
         auto const wall_bc = ( wall == edge::lower ) ? test_bc.x.lower : test_bc.x.upper;
         if ( wall_bc != species::bc::open ) {
-            mpi::fatal( "cathode " + name + ": the injection wall (x " + edge::name( wall ) +
+            util::fatal( "cathode " + name + ": the injection wall (x " + edge::name( wall ) +
                 ") must use an open boundary, found " + species::bc::name( wall_bc ) );
         }
     }
@@ -72,7 +72,7 @@ private:
      *        are compatible with an open (absorbing) species boundary: either
      *        emf / current none, or emf pec / current pec_absorbing
      * 
-     * @note Calls mpi::fatal() otherwise
+     * @note Calls util::fatal() otherwise
      * 
      * @param fld   EM fields (may be nullptr)
      * @param J     Electric current density
@@ -160,7 +160,7 @@ public:
     void advance( emf const & emf, current & current ) override;
 
     void advance_mov_window( emf const &, current & ) override {
-        mpi::fatal( "cathodes cannot be used with moving windows" );
+        util::fatal( "cathodes cannot be used with moving windows" );
     }
 
     /**
@@ -176,12 +176,12 @@ public:
     }
 
     void set_density( density::profile const & ) override {
-        mpi::fatal( "cathodes do not support the set_density() method,"
+        util::fatal( "cathodes do not support the set_density() method,"
                     " use the n0 parameter instead" );
     }
 
     void set_udist( udist::type const & ) override {
-        mpi::fatal( "cathodes do not support the set_udist() method,"
+        util::fatal( "cathodes do not support the set_udist() method,"
                     " use the uth parameter instead" );
     }
 };

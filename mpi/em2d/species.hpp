@@ -168,7 +168,7 @@ private:
     /**
      * @brief Validate boundary conditions against the parallel partition
      * 
-     * @note Calls mpi::fatal() on invalid combinations
+     * @note Calls util::fatal() on invalid combinations
      * 
      * @param test_bc   Global boundary conditions to validate
      */
@@ -176,12 +176,12 @@ private:
 
         if ( test_bc.x.lower == species::bc::comm || test_bc.x.upper == species::bc::comm ||
              test_bc.y.lower == species::bc::comm || test_bc.y.upper == species::bc::comm  ) {
-            mpi::fatal( "invalid species boundary type, bc::comm is for internal use only");
+            util::fatal( "invalid species boundary type, bc::comm is for internal use only");
         }
 
         if ( (test_bc.x.lower == species::bc::periodic) || (test_bc.x.upper == species::bc::periodic) ) {
             if ( test_bc.x.lower != test_bc.x.upper ) {
-                mpi::fatal( "species boundary type mismatch along x."
+                util::fatal( "species boundary type mismatch along x."
                             " When choosing periodic boundaries both lower and upper types"
                             " must be set to species::bc::periodic." );
             }
@@ -189,7 +189,7 @@ private:
 
         if ( (test_bc.y.lower == species::bc::periodic) || (test_bc.y.upper == species::bc::periodic) ) {
             if ( test_bc.y.lower != test_bc.y.upper ) {
-                mpi::fatal( "species boundary type mismatch along y."
+                util::fatal( "species boundary type mismatch along y."
                             " When choosing periodic boundaries both lower and upper types"
                             " must be set to species::bc::periodic." );
             }
@@ -197,25 +197,25 @@ private:
 
         // Test against parallel partition (both ways)
         if ( ! parallel.periodic.x && test_bc.x.lower == species::bc::periodic ) {
-            mpi::fatal( "Periodic x boundaries require a periodic x parallel partition.");
+            util::fatal( "Periodic x boundaries require a periodic x parallel partition.");
         }
 
         if ( ! parallel.periodic.y && test_bc.y.lower == species::bc::periodic ) {
-            mpi::fatal( "Periodic y boundaries require a periodic y parallel partition.");
+            util::fatal( "Periodic y boundaries require a periodic y parallel partition.");
         }
 
         if ( parallel.periodic.x && test_bc.x.lower != species::bc::periodic ) {
-            mpi::fatal( "Only periodic x boundaries are supported with periodic x parallel partitions.");
+            util::fatal( "Only periodic x boundaries are supported with periodic x parallel partitions.");
         }
 
         if ( parallel.periodic.y && test_bc.y.lower != species::bc::periodic ) {
-            mpi::fatal( "Only periodic y boundaries are supported with periodic y parallel partitions.");
+            util::fatal( "Only periodic y boundaries are supported with periodic y parallel partitions.");
         }
 
         // The moving window requires open x boundaries
         if ( mov_window.active() &&
              ( test_bc.x.lower != species::bc::open || test_bc.x.upper != species::bc::open ) ) {
-            mpi::fatal( "With a moving window both x boundaries must be species::bc::open." );
+            util::fatal( "With a moving window both x boundaries must be species::bc::open." );
         }
     }
 
@@ -289,11 +289,11 @@ public:
 
         // Validate parameters
         if ( m_q == 0 ) {
-            mpi::fatal( "Invalid m_q value (0.0) must be not 0" );
+            util::fatal( "Invalid m_q value (0.0) must be not 0" );
         }
 
         if ( ppc.x < 1 || ppc.y < 1 ) {
-            mpi::fatal( "Invalid ppc value (" + to_string(ppc) + 
+            util::fatal( "Invalid ppc value (" + to_string(ppc) + 
                 "), must be >= 1 in all directions" );
         }
 
@@ -450,17 +450,17 @@ public:
      * Sets both x boundaries to species::bc::open.
      * 
      * @note Must be called after initialize() (which sets the cell size) and
-     *       before the simulation starts (iter = 0); calls mpi::fatal()
+     *       before the simulation starts (iter = 0); calls util::fatal()
      *       otherwise or if the x boundaries are periodic.
      */
     void set_moving_window() { 
         if ( iter != 0 ) {
-            mpi::fatal( "set_moving_window() must be called after initialize() and before the first iteration" );
+            util::fatal( "set_moving_window() must be called after initialize() and before the first iteration" );
         }
 
         // Use the global values, local values are bc::comm on internal ranks
         if ( global_bc.x.lower == species::bc::periodic ) {
-            mpi::fatal( "Unable to set_moving_window() with periodic x boundaries" );
+            util::fatal( "Unable to set_moving_window() with periodic x boundaries" );
         }
 
         mov_window.init( dx.x );

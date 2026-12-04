@@ -86,7 +86,7 @@ class pulse {
 
     /**
      * @brief Validate laser parameters
-     * @note Invalid parameters cause the simulation to stop (mpi::fatal)
+     * @note Invalid parameters cause the simulation to stop (util::fatal)
      */
     virtual void validate() const;
 

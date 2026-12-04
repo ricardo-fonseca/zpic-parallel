@@ -134,7 +134,7 @@ private:
     /**
      * @brief Validate boundary conditions against the parallel partition
      * 
-     * @note Calls mpi::fatal() on invalid combinations
+     * @note Calls util::fatal() on invalid combinations
      * 
      * @param test_bc   Global boundary conditions to validate
      */
@@ -142,12 +142,12 @@ private:
 
         if ( test_bc.x.lower == species::bc::comm || test_bc.x.upper == species::bc::comm ||
              test_bc.y.lower == species::bc::comm || test_bc.y.upper == species::bc::comm  ) {
-            mpi::fatal( "invalid species boundary type, bc::comm is for internal use only");
+            util::fatal( "invalid species boundary type, bc::comm is for internal use only");
         }
 
         if ( (test_bc.x.lower == species::bc::periodic) || (test_bc.x.upper == species::bc::periodic) ) {
             if ( test_bc.x.lower != test_bc.x.upper ) {
-                mpi::fatal( "species boundary type mismatch along x."
+                util::fatal( "species boundary type mismatch along x."
                             " When choosing periodic boundaries both lower and upper types"
                             " must be set to species::bc::periodic." );
             }
@@ -155,7 +155,7 @@ private:
 
         if ( (test_bc.y.lower == species::bc::periodic) || (test_bc.y.upper == species::bc::periodic) ) {
             if ( test_bc.y.lower != test_bc.y.upper ) {
-                mpi::fatal( "species boundary type mismatch along y."
+                util::fatal( "species boundary type mismatch along y."
                             " When choosing periodic boundaries both lower and upper types"
                             " must be set to species::bc::periodic." );
             }
@@ -172,11 +172,11 @@ private:
 
         // Test against parallel partition
         if ( ! parallel.periodic.x && test_bc.x.lower == species::bc::periodic ) {
-            mpi::fatal( "Periodic x boundaries require a periodic x parallel partition.");
+            util::fatal( "Periodic x boundaries require a periodic x parallel partition.");
         }
 
         if ( ! parallel.periodic.y && test_bc.y.lower == species::bc::periodic ) {
-            mpi::fatal( "Periodic y boundaries require a periodic y parallel partition.");
+            util::fatal( "Periodic y boundaries require a periodic y parallel partition.");
         }
     }
 
@@ -250,11 +250,11 @@ public:
 
         // Validate parameters
         if ( m_q == 0 ) {
-            mpi::fatal( "Invalid m_q value (0.0) must be not 0" );
+            util::fatal( "Invalid m_q value (0.0) must be not 0" );
         }
 
         if ( ppc.x < 1 || ppc.y < 1 ) {
-            mpi::fatal( "Invalid ppc value (" + to_string(ppc) + 
+            util::fatal( "Invalid ppc value (" + to_string(ppc) + 
                 "), must be >= 1 in all directions" );
         }
 

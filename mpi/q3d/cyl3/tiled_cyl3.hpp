@@ -294,7 +294,7 @@ class tiled_cyl3 : public grid::tiled< cyl3<S> >
      */
     void validate_cylindrical() const {
         if ( part.periodic.y ) {
-            mpi::fatal( "tiled_cyl3: the parallel partition must not be periodic along r (y)" );
+            util::fatal( "tiled_cyl3: the parallel partition must not be periodic along r (y)" );
         }
     }
 
@@ -421,7 +421,7 @@ class tiled_cyl3 : public grid::tiled< cyl3<S> >
         case( fcomp::cyl::th ):
             gather_fcomp< fcomp::cyl::th >( out, stride ); break;
         default:
-            mpi::fatal( "invalid fc value" );
+            util::fatal( "invalid fc value" );
         }
 
         return local_dims.x * local_dims.y;

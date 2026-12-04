@@ -225,7 +225,7 @@ void current::save( const quantity quant, const fcomp::cart jc ) {
             vflabel = "\\mathcal{F}\\,J_";
             break;
         default:
-            mpi::fatal( "Invalid field type selected" );
+            util::fatal( "Invalid field type selected" );
     }
 
     switch ( jc ) {
@@ -242,7 +242,7 @@ void current::save( const quantity quant, const fcomp::cart jc ) {
             vflabel += 'z';
             break;
         default:
-            mpi::fatal( "Invalid field component (fc) selected" );
+            util::fatal( "Invalid field component (fc) selected" );
     }
 
     zdf::grid_info info = {

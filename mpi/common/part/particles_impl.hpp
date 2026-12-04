@@ -803,7 +803,7 @@ void particles::validate( std::string msg, int const over ) {
     }
 
     if ( err ) {
-        mpi::fatal("\nInvalid tile information");
+        util::fatal("\nInvalid tile information");
     }
 
     const int rank = parallel.get_rank();
@@ -844,7 +844,7 @@ void particles::validate( std::string msg, int const over ) {
     }
 
     if ( err ) {
-        mpi::fatal("Invalid particle(s) found" );
+        util::fatal("Invalid particle(s) found" );
     } else {
         mpi::cout << " particle set ok.\n";
     }

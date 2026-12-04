@@ -703,7 +703,7 @@ void emf::save( const emf::quantity quant, const fcomp::cart fc ) const {
             vflabel = "B_";
             break;
         default:
-            mpi::fatal( "Invalid quantity selected" );
+            util::fatal( "Invalid quantity selected" );
     }
 
     switch ( fc ) {
@@ -720,7 +720,7 @@ void emf::save( const emf::quantity quant, const fcomp::cart fc ) const {
             vflabel += 'z';
             break;
         default:
-            mpi::fatal( "Invalid field component (fc) selected" );
+            util::fatal( "Invalid field component (fc) selected" );
     }
 
     zdf::grid_axis axis[2];

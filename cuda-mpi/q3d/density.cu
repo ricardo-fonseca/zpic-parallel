@@ -718,7 +718,7 @@ void density::step::inject( cyl_part::particles & part, float const norm,
         kernel::inject_mask <<< grid, block, shm_size >>> ( mask, range, ppc, q0, dx.y, part.view() );
         break; }
     default:
-        mpi::fatal( "Invalid direction for step density profile");
+        util::fatal( "Invalid direction for step density profile");
     }
 }
 
@@ -752,7 +752,7 @@ void density::step::np_inject( cyl_part::particles & part,
         kernel::np_mask <<< grid, block >>> ( mask, range, ppc, part.view(), np );
         break; }
     default:
-        mpi::fatal( "Invalid direction for step density profile");
+        util::fatal( "Invalid direction for step density profile");
     }
 }
 
@@ -795,7 +795,7 @@ void density::slab::inject( cyl_part::particles & part, float const norm,
         kernel::inject_mask <<< grid, block, shm_size >>> ( mask, range, ppc, q0, dx.y, part.view() );
         break; }
     default:
-        mpi::fatal( "Invalid direction for slab density profile");
+        util::fatal( "Invalid direction for slab density profile");
     }
 
 }
@@ -836,7 +836,7 @@ void density::slab::np_inject( cyl_part::particles & part,
         );
         break; }
     default:
-        mpi::fatal( "Invalid direction for slab density profile");
+        util::fatal( "Invalid direction for slab density profile");
     }
 }
 

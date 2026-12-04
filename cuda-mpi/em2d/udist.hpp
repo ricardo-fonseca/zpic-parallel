@@ -62,7 +62,7 @@ namespace udist {
         const int npmin;
         thermal_corr( float3 const uth, float3 const ufl, int const npmin = 2 ) : uth(uth), ufl(ufl), npmin(npmin) {
             if ( npmin <= 1 ) {
-                mpi::fatal( "Invalid npmin (" + std::to_string(npmin) + ") parameter, must be > 1" );
+                util::fatal( "Invalid npmin (" + std::to_string(npmin) + ") parameter, must be > 1" );
             }
         };
 

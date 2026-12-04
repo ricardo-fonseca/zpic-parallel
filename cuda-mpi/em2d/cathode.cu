@@ -67,7 +67,7 @@ cathode::cathode( std::string const name, float const m_q, uint2 const ppc,
     ufl( std::fabs( ufl ) ), wall( wall )
 { 
     if ( this -> ufl == 0 ) {
-        mpi::fatal( "cathodes cannot have ufl = 0" );
+        util::fatal( "cathodes cannot have ufl = 0" );
     }
 
     // Default values
@@ -93,7 +93,7 @@ void cathode::initialize( float2 const box_, uint2 const global_ntiles, uint2 co
 
     // species::initialize() would turn open x boundaries into periodic ones
     if ( parallel.periodic.x ) {
-        mpi::fatal( "cathodes require a non-periodic x parallel partition" );
+        util::fatal( "cathodes require a non-periodic x parallel partition" );
     }
 
     // Injection wall must be open (set_bc() also checks this)
@@ -133,7 +133,7 @@ void cathode::initialize( float2 const box_, uint2 const global_ntiles, uint2 co
 
     // dx is only known after species::initialize()
     if ( vel * dt / dx.x >= 1.0 ) {
-        mpi::fatal( "cathode flow moves 1 cell or more per time step, reduce dt" );
+        util::fatal( "cathode flow moves 1 cell or more per time step, reduce dt" );
     }
 
     // Reset injection counter
@@ -373,7 +373,7 @@ void cathode_deposit(
  * The injection wall may be either open (emf / current bc::none) or a
  * conducting cathode (emf::bc::pec / current::bc::pec_absorbing).
  * 
- * @note Calls mpi::fatal() otherwise.
+ * @note Calls util::fatal() otherwise.
  * 
  * @param fld   EM fields (may be nullptr)
  * @param J     Electric current density
@@ -384,7 +384,7 @@ void cathode::validate_fld_bc( emf const * const fld, current const & J ) const 
     auto const current_bc  = ( wall == edge::lower ) ? J.get_bc().x.lower : J.get_bc().x.upper;
 
     if ( current_bc != current::bc::none && current_bc != current::bc::pec_absorbing ) {
-        mpi::fatal( "cathode " + name + ": the injection wall (x " + edge::name( wall ) + ")"
+        util::fatal( "cathode " + name + ": the injection wall (x " + edge::name( wall ) + ")"
                          " requires a current::bc::none or current::bc::pec_absorbing boundary" );
     }
 
@@ -393,7 +393,7 @@ void cathode::validate_fld_bc( emf const * const fld, current const & J ) const 
         auto const emf_bc  = ( wall == edge::lower ) ? fld -> get_bc().x.lower : fld -> get_bc().x.upper;
         auto const emf_req = ( current_bc == current::bc::none ) ? emf::bc::none : emf::bc::pec;
         if ( emf_bc != emf_req ) {
-            mpi::fatal( "cathode " + name + ": the injection wall (x " + edge::name( wall ) + ")"
+            util::fatal( "cathode " + name + ": the injection wall (x " + edge::name( wall ) + ")"
                         ": emf boundary does not match the current boundary" );
         }
     }

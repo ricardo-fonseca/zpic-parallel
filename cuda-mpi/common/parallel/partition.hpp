@@ -64,10 +64,10 @@ class cart2d {
 
         // Check dimensions
         if ( dims.x < 1 )
-            mpi::fatal( "Invalid partition dims.x = " + std::to_string( dims.x ) );
+            util::fatal( "Invalid partition dims.x = " + std::to_string( dims.x ) );
 
         if ( dims.y < 1 )
-            mpi::fatal( "Invalid partition dims.y = " + std::to_string( dims.y ) );
+            util::fatal( "Invalid partition dims.y = " + std::to_string( dims.y ) );
 
         if ( dims.x * dims.y != (unsigned) size ) {
             if ( mpi::root() ) {
@@ -83,7 +83,7 @@ class cart2d {
 
         // Create partition
         if ( MPI_Cart_create(MPI_COMM_WORLD, 2, _dims, periods, 0, &comm ) != MPI_SUCCESS ) {
-            mpi::fatal("Unable to create cartesian topology");
+            util::fatal("Unable to create cartesian topology");
         }
 
         // Get rank
@@ -91,7 +91,7 @@ class cart2d {
 
         int lcoords[2];
         if ( MPI_Cart_coords( comm, rank, 2, lcoords ) != MPI_SUCCESS ) {
-            mpi::fatal( "Unable to get cartesian coordinates" );
+            util::fatal( "Unable to get cartesian coordinates" );
         };
         coords = make_int2( lcoords[0], lcoords[1] );
 
@@ -128,7 +128,7 @@ class cart2d {
 
         // Sanity check - this should never happen
         if ( neighbor[1][1] != rank ) {
-            mpi::fatal( "Invalid neighbor (bad partition)" );
+            util::fatal( "Invalid neighbor (bad partition)" );
         }; 
     };
 
@@ -152,12 +152,12 @@ class cart2d {
     {
         // Sanity checks: same rank, transposed position in the parallel domain
         if ( rank != src.rank ) {
-            mpi::fatal( "Transposed partition: rank mismatch (" + std::to_string( rank ) +
+            util::fatal( "Transposed partition: rank mismatch (" + std::to_string( rank ) +
                         " vs " + std::to_string( src.rank ) + ")" );
         }
 
         if ( coords.x != src.coords.y || coords.y != src.coords.x ) {
-            mpi::fatal( "Transposed partition: coordinates " + to_string( coords ) +
+            util::fatal( "Transposed partition: coordinates " + to_string( coords ) +
                         " are not the transpose of " + to_string( src.coords ) );
         }
     }
@@ -269,7 +269,7 @@ class cart2d {
     int2 get_coords_rank( const int target_rank ) const {
         int _coords[2];
         if ( MPI_Cart_coords( comm, target_rank, 2, _coords ) != MPI_SUCCESS )
-            mpi::fatal("Unable to get coordinates for rank " + std::to_string(target_rank));
+            util::fatal("Unable to get coordinates for rank " + std::to_string(target_rank));
         int2 target_coords = make_int2( _coords[0], _coords[1] );
         return target_coords;
     }
@@ -284,7 +284,7 @@ class cart2d {
         int cart_rank;
         int _coords[2] = { target_coords.x, target_coords.y };
         if ( MPI_Cart_rank( comm, _coords, &cart_rank ) != MPI_SUCCESS )
-            mpi::fatal( "Unable to get rank from coordinates " +
+            util::fatal( "Unable to get rank from coordinates " +
                 to_string(target_coords));
         return cart_rank;
     }
@@ -308,7 +308,7 @@ class cart2d {
      */
     static uint2 transposed_dims( const cart2d & src ) {
         if ( src.dims.x != 1 && src.dims.y != 1 ) {
-            mpi::fatal( "Transposed partition requires a 1D partition (dims.x == 1 "
+            util::fatal( "Transposed partition requires a 1D partition (dims.x == 1 "
                         "or dims.y == 1), got " + std::to_string( src.dims.x ) + " x " +
                         std::to_string( src.dims.y ) );
         }
@@ -381,7 +381,7 @@ class cart2d {
      */
     void barrier() {
         if ( MPI_Barrier( comm ) != MPI_SUCCESS ) {
-            mpi::fatal( "Barrier failed" );
+            util::fatal( "Barrier failed" );
         }
     }
 
@@ -401,7 +401,7 @@ class cart2d {
 
         if ( MPI_Reduce( sendbuf, data, count, mpi::data_type<T>(), op, root,
                          comm ) != MPI_SUCCESS ) {
-            mpi::fatal("Reduce operation failed");
+            util::fatal("Reduce operation failed");
         }
     }
 
@@ -419,7 +419,7 @@ class cart2d {
     void allreduce( const T * sendbuf, T * recvbuf, int count, MPI_Op op ) const {
                 
         if ( MPI_Allreduce( sendbuf, recvbuf, count, mpi::data_type<T>(), op, comm ) != MPI_SUCCESS ) {
-            mpi::fatal( "Allreduce operation failed");
+            util::fatal( "Allreduce operation failed");
         }
     }
 
@@ -438,7 +438,7 @@ class cart2d {
     template< typename T >
     void allreduce( T * data, int count, MPI_Op op ) const {
         if ( MPI_Allreduce( MPI_IN_PLACE, data, count, mpi::data_type<T>(), op, comm ) != MPI_SUCCESS ) {
-            mpi::fatal( "Allreduce operation failed");
+            util::fatal( "Allreduce operation failed");
         }
     }
 

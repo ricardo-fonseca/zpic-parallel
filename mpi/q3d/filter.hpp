@@ -2,7 +2,7 @@
 
 #include <functional>
 
-// Also provides coord::cart and mpi::fatal()
+// Also provides coord::cart and util::fatal()
 #include "grid/tiled_vec3.hpp"
 
 namespace q3d {
@@ -123,7 +123,7 @@ class digital {
         dirs( dirs ), passes( std::move( passes ) )
     {
         if ( ! detail::valid( dirs ) )
-            mpi::fatal( "filter: invalid filter direction" );
+            util::fatal( "filter: invalid filter direction" );
     }
 
     /**

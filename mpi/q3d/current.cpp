@@ -512,7 +512,7 @@ void current::save( const fcomp::cyl jc, unsigned m ) {
             vflabel += "\\theta";
             break;
         default:
-            mpi::fatal( "Invalid field component (fc) selected" );
+            util::fatal( "Invalid field component (fc) selected" );
     }
 
     zdf::grid_info info = {

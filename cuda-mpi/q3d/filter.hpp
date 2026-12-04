@@ -122,7 +122,7 @@ class digital {
         dirs( dirs ), passes( std::move( passes ) )
     {
         if ( ! detail::valid( dirs ) )
-            mpi::fatal( "filter: invalid filter direction" );
+            util::fatal( "filter: invalid filter direction" );
     }
 
     /**

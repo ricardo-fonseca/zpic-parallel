@@ -1462,7 +1462,7 @@ void particles::validate( std::string msg, int const over ) {
     gpu::host::free( h_offset );
 
     if ( err ) {
-        mpi::fatal("\nInvalid tile information");
+        util::fatal("\nInvalid tile information");
     }
 
     // Check particle data directly on device
@@ -1474,7 +1474,7 @@ void particles::validate( std::string msg, int const over ) {
     err = dev_tmp_uint32.get();
 
     if ( err ) {
-        mpi::fatal("Invalid particle(s) found" );
+        util::fatal("Invalid particle(s) found" );
     } else {
         mpi::cout << " particle set ok.\n";
     }
