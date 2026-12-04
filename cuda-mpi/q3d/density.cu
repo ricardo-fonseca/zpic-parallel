@@ -165,7 +165,7 @@ inline bool inject_test( mask_t const & mask, int2 const shift, int2 const cell,
  * @param part      Particle data 
  */
 __global__
-inline void inject_uniform( 
+void inject_uniform( 
     bounds_2d<unsigned int> range,
     uint3 const ppc,
     const float q0,
@@ -319,7 +319,7 @@ inline void inject_uniform(
  * @param tile_np   (out) Number of particles to inject per tile
  */
 __global__
-inline void np_uniform( 
+void np_uniform( 
     bounds_2d<unsigned int> range,
     uint3 const ppc,
     cyl_part::particles_view const part,
