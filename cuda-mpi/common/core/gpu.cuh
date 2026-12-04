@@ -656,6 +656,10 @@ namespace block {
     * @brief Block level exclusive scan (add) (inplace)
     *
     * @note All data is processed by a single block
+    *
+    * @warning The block size must be a multiple of gpu::warp_size: the warp
+    *          level scans use full mask shuffles, so all warp lanes must be
+    *          present (see gpu::device::detail::scan_block_size())
     * 
     * @tparam T        Data type
     * @param data      Source data
@@ -718,6 +722,9 @@ namespace block {
     * @brief Block level exclusive scan (add)
     *
     * @note All data is processed by a single block
+    *
+    * @warning The block size must be a multiple of gpu::warp_size, see the
+    *          in place version
     * 
     * @tparam T        Data type
     * @param in        Input data

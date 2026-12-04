@@ -65,3 +65,7 @@ python/build
 zdf/python/build/
 visxd/build/
 *.egg-info/
+
+# ZDF output files (simulation and test output). Files that should be kept
+# (e.g. reference data) can still be added with `git add -f`
+*.zdf

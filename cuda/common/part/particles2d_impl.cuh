@@ -32,6 +32,8 @@
 #include <vector>
 #include <limits>
 
+#include <cub/device/device_scan.cuh>
+
 #include "../util/error.hpp"
 
 // Everything (including kernels and helper functions) is defined inside the
@@ -44,7 +46,7 @@ namespace PARTICLES_NAMESPACE {
 constexpr int opt_bnd_check_block        = 512;
 constexpr int opt_bnd_check_min_blocks   = 2048;
 
-constexpr int opt_update_tile_info_block = 1024;
+constexpr int opt_update_tile_info_block = 256;
 constexpr int opt_copy_out_block         = 1024;
 constexpr int opt_copy_in_block          = 1024;
 constexpr int opt_copy_sorted_block      = 512;
@@ -214,64 +216,42 @@ void bnd_check(
 
 namespace kernel {
 
-__global__
 /**
- * @brief Recalculates particle tile offset, leaving room for additional particles
+ * @brief Initializes the tile counts used by update_tile_info()
  * 
- * @note The routine must be called using a single block so that all threads
- *       involved in the calculation have access to the same shared memory 
- *       block
- * 
- * @note The number of particles in each tile is set to 0
- * 
- * @param tmp_part      (out) Particle buffer
- * @param new_np        (in) New number of particles per tile
- * @param extra         (in) Additional particles per tile (optional)
- * @param dev_np        (out) Total number of particles (including additional ones)
+ * @param count     (out) Tile counts [ntiles]
+ * @param new_np    (in) New number of particles per tile, from bnd_check()
+ * @param extra     (in) Additional particles per tile (optional)
+ * @param ntiles    Number of tiles
  */
-void __launch_bounds__(opt_update_tile_info_block) update_tile_info( 
-    particles_view tmp,
-    const int * __restrict__ new_np,
-    const int * __restrict__ extra,
-    uint32_t * __restrict__ dev_np ) {
+__global__
+void tile_counts( 
+    int * const __restrict__ count, int const * const __restrict__ new_np,
+    int const * const __restrict__ extra, int const ntiles ) {
 
-    const int ntiles = part2d::grid_tiles( tmp.grid_ntiles );
-
-    int * __restrict__ offset = gpu::block::shared_mem<int>();
-
-    // Initialize offset[] with the new number of particles
-    if ( extra != nullptr ) {
-        for( int i = gpu::block::thread_rank(); i < ntiles; i += gpu::block::num_threads() ) {
-            offset[i] = new_np[i] + extra[i];
-
-            // This will be set below
-            // np[i] = 0
-        }
-
-    } else {
-        for( int i = gpu::block::thread_rank(); i < ntiles; i += gpu::block::num_threads() ) {
-            offset[i] = new_np[i];
-            // This will be set below
-            // np[i] = 0
-        }
+    for( int i = blockIdx.x * blockDim.x + threadIdx.x; i < ntiles; i += gridDim.x * blockDim.x ) {
+        int n = new_np[i];
+        if ( extra != nullptr ) n += extra[i];
+        count[i] = n;
     }
+}
 
-    gpu::block::sync();
+/**
+ * @brief Gets the total number of particles after the scan and sets the
+ *        number of particles in each tile to 0
+ * 
+ * @param np        (in/out) Tile counts (before the scan), set to 0
+ * @param offset    (in) Tile offsets (exclusive scan of np)
+ * @param size      Number of tiles
+ * @param dev_np    (out) Total number of particles
+ */
+__global__
+void tile_info_total( int * const __restrict__ np, int const * const __restrict__ offset,
+    int const size, uint32_t * const __restrict__ dev_np ) {
 
-    // Block-wide exclusive scan 
-    int total = gpu::block::exscan_add( offset, ntiles );
-
-    // Copy result to device memory and set np to 0
-    int * __restrict__ tmp_np  = tmp.tile_np;
-    int * __restrict__ tmp_off = tmp.tile_offset;
-    for( int i = gpu::block::thread_rank(); i < ntiles; i += gpu::block::num_threads() ) {
-        tmp_np [i] = 0;
-        tmp_off[i] = offset[i];
-    }
-
-    // Return total number of particles
-    if ( gpu::block::thread_rank() == 0 ) {
-        dev_np[0] = total;
+    for( int i = blockIdx.x * blockDim.x + threadIdx.x; i < size; i += gridDim.x * blockDim.x ) {
+        if ( i == size - 1 ) dev_np[0] = offset[i] + np[i];
+        np[i] = 0;
     }
 }
 
@@ -282,26 +262,42 @@ void __launch_bounds__(opt_update_tile_info_block) update_tile_info(
  * 
  * @note The number of particles in each tile is set to 0
  * 
+ * @note Uses a device-wide scan (cub::DeviceScan::ExclusiveSum), with the
+ *       temporary storage held by the sort object. The tile counts are
+ *       stored temporarily in tmp.tile_np.
+ * 
  * @param tmp           (out) Temp. Particle buffer
- * @param new_np        (in) New number of particles per tile, from `bnd_check()`
+ * @param sort          (in) Sort data, after bnd_check()
  * @param dev_np        (tmp) Device variable used to return the total
  * @param extra         (in) Additional particles per tile (optional)
  * @return uint32_t     (out) Total number of particles (including additional ones)
  */
 uint32_t update_tile_info( 
     particles_view tmp, 
-    const int * __restrict__ new_np,
+    part2d::particle_sort & sort,
     gpu::device::var<uint32_t> & dev_np,
     const int * __restrict__ extra = nullptr ) {
 
-    // Get optimal block size
     const int ntiles = part2d::grid_tiles( tmp.grid_ntiles );
-    auto block = ( ntiles < opt_update_tile_info_block ) ? ntiles : opt_update_tile_info_block;
 
-    size_t shm_size = ntiles * sizeof(int);
-    gpu::block::set_shmem_size( kernel::update_tile_info, shm_size );
-    kernel::update_tile_info <<< 1, block, shm_size >>> (
-        tmp, new_np, extra, dev_np.ptr() );
+    // Tile counts are stored in tmp.tile_np, these are set to 0 below
+    int * const count = tmp.tile_np;
+
+    const int block = opt_update_tile_info_block;
+    const int grid  = ( ntiles + block - 1 ) / block;
+
+    // New number of particles and extra space
+    kernel::tile_counts <<< grid, block >>> ( count, sort.view().new_np, extra, ntiles );
+
+    // Device-wide exclusive scan
+    size_t scan_bytes;
+    void * scan_tmp = sort.get_scan_tmp( scan_bytes );
+    gpu::check_err(
+        cub::DeviceScan::ExclusiveSum( scan_tmp, scan_bytes, count, tmp.tile_offset, ntiles ),
+        "Tile offset scan failed" );
+
+    // Get total and set the number of particles to 0
+    kernel::tile_info_total <<< grid, block >>> ( count, tmp.tile_offset, ntiles, dev_np.ptr() );
 
     return dev_np.get();
 }
@@ -950,7 +946,7 @@ void particles::tile_sort( particles & tmp, part2d::particle_sort & sort, const 
     bnd_check ( view(), sort.view(), periodic );
 
     // Get new offsets, including new particles that will be injected (if any)
-    auto total_np = update_tile_info ( tmp.view(), sort.view().new_np, dev_tmp_uint32, extra );
+    auto total_np = update_tile_info ( tmp.view(), sort, dev_tmp_uint32, extra );
 
     if ( total_np > max_part || total_np > tmp.max_part ) { 
 

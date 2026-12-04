@@ -344,15 +344,6 @@ class particles {
         tile_np = gpu::device::malloc<int>( bsize );
         tile_offset = gpu::device::malloc<int>( bsize );
 
-        // Check shared memory (for update_tile_info)
-        auto local_mem_size = gpu::block::shared_mem_size();
-        if ( local_mem_size < bsize * sizeof(int) ) {
-            std::ostringstream msg;
-            msg << "Too many tiles " << bsize 
-                << ", insufficient shared memory (" << local_mem_size << " B) for particles object.";
-            util::fatal( msg.str() );
-        }
-
         // Initially empty
         gpu::device::zero( tile_np, bsize );
         gpu::device::zero( tile_offset, bsize );
