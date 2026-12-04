@@ -49,3 +49,32 @@ public:
            << " }";
     }
 };
+
+
+/**
+ * @brief 3D boundary information x (lower|upper), y (lower|upper) and
+ *        z (lower|upper)
+ * 
+ * @tparam T 
+ */
+template<typename T>
+class bounds_3d {
+public:
+    bounds<T> x;
+    bounds<T> y;
+    bounds<T> z;
+
+    bounds_3d() = default;
+    bounds_3d(T val) : x( val ), y( val ), z( val ) {}
+    bounds_3d(bounds<T> x, bounds<T> y, bounds<T> z) : x(x), y(y), z(z) {}
+
+    friend bool operator==(const bounds_3d&, const bounds_3d&) = default;
+
+    friend std::ostream& operator<<(std::ostream& os, const bounds_3d& obj) {
+        return os
+           << "{ x:" << obj.x
+           << ", y:" << obj.y
+           << ", z:" << obj.z
+           << " }";
+    }
+};

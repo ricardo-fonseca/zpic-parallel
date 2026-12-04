@@ -5,6 +5,10 @@ Conventions
 -----------
 * 2D grid data is stored as ``data[iy, ix]`` (shape ``(ny, nx)``), so the
   first grid axis (``info.grid.axis[0]``) is the horizontal (x) axis.
+* 3D grid data is stored as ``data[iz, iy, ix]`` (shape ``(nz, ny, nx)``).
+  3D files are shown as 2D slices (``grid3d()``): the plane normal to the
+  selected axis, with the remaining axes (in x, y, z order) as the horizontal
+  and vertical axes, i.e. (x, y), (x, z) or (y, z).
 * Every plotting function draws into a Matplotlib ``Axes`` and returns the
   artist(s) it created (image, lines or histogram), so the result can be
   further customized.
@@ -33,7 +37,7 @@ import zdf
 
 __all__ = [
     "plot1d", "plot2d",
-    "grid", "grid1d", "grid2d", "grid2d_fft", "vfield2d",
+    "grid", "grid1d", "grid2d", "grid3d", "grid2d_fft", "vfield2d",
     "part2D", "histogram",
     "plot_data", "plot_vfield2d",
 ]
@@ -434,12 +438,116 @@ def _grid2d(data, info, part="real", **kwargs):
     return plot2d(data, **kwargs)
 
 
+# Default names of the 3D grid axes
+_AXES3D = {"x": 0, "y": 1, "z": 2}
+
+
+def _axis_id(info, axis):
+    """Index (0, 1 or 2) of a 3D grid axis given as an index or a name.
+
+    Names are matched against the axis names in the file first, then
+    against the default names 'x', 'y' and 'z'.
+    """
+    if isinstance(axis, (int, np.integer)):
+        a = int(axis)
+    else:
+        names = [getattr(ax, "name", None) for ax in info.grid.axis] if _has_axis(info) else []
+        if axis in names:
+            a = names.index(axis)
+        elif axis in _AXES3D:
+            a = _AXES3D[axis]
+        else:
+            raise ValueError("Invalid axis '{}', must be 0, 1, 2, 'x', 'y', 'z' or "
+                             "one of the axis names in the file ({})".format(
+                                 axis, ", ".join(n for n in names if n)))
+    if a not in (0, 1, 2):
+        raise ValueError("Invalid axis {}, must be 0, 1 or 2".format(axis))
+    return a
+
+
+def _axis_name(info, i):
+    """Name of grid axis `i` (default 'x', 'y', 'z')."""
+    if _has_axis(info) and getattr(info.grid.axis[i], "name", None):
+        return info.grid.axis[i].name
+    return "xyz"[i]
+
+
+def _slice3d(data, info, axis="z", index=None, pos=None):
+    """Extract a 2D slice from 3D grid data.
+
+    Args:
+        data (array): 3D grid data, indexed as data[iz, iy, ix].
+        info: File metadata.
+        axis: Axis normal to the slice (0, 1, 2 or an axis name).
+        index (int, optional): Cell index of the slice along `axis`
+            (negative values count from the end). Defaults to the center.
+        pos (float, optional): Position of the slice along `axis`, in the
+            units of the grid axis. Selects the cell containing `pos`.
+
+    Returns:
+        tuple: (2D data indexed as [vertical, horizontal], (h, v) axis
+        indices, slice index, slice position at the cell center)
+    """
+    if index is not None and pos is not None:
+        raise ValueError("Specify only one of 'index' and 'pos'")
+
+    a = _axis_id(info, axis)
+    n = data.shape[2 - a]
+    lo, hi = _axis_range(info, a)
+    d = (hi - lo) / n
+
+    if pos is not None:
+        index = int(np.floor((pos - lo) / d))
+        if not 0 <= index < n:
+            raise ValueError("Slice position {} is outside the grid range [{}, {}] "
+                             "along {}".format(pos, lo, hi, _axis_name(info, a)))
+    elif index is None:
+        index = n // 2
+    else:
+        index = int(index)
+        if index < 0:
+            index += n
+        if not 0 <= index < n:
+            raise ValueError("Slice index out of range, must be in [{}, {}) along "
+                             "{}".format(-n, n, _axis_name(info, a)))
+
+    if a == 2:
+        s = data[index, :, :]   # (ny, nx)
+    elif a == 1:
+        s = data[:, index, :]   # (nz, nx)
+    else:
+        s = data[:, :, index]   # (nz, ny)
+
+    h, v = [i for i in range(3) if i != a]
+    return s, (h, v), index, lo + (index + 0.5) * d
+
+
+def _grid3d(data, info, axis="z", index=None, pos=None, part="real", **kwargs):
+    s, (h, v), index, x = _slice3d(data, info, axis, index, pos)
+    s, fmt = _select_part(s, part)
+
+    a = 3 - h - v
+    where = "${\\sf " + _esc(_axis_name(info, a)) + "} = " + "{:g}".format(x) + "$"
+    if _has_axis(info) and getattr(info.grid.axis[a], "units", None):
+        where += " [${\\sf " + _esc(info.grid.axis[a].units) + "}$]"
+
+    kwargs.setdefault("range", [_axis_range(info, h), _axis_range(info, v)])
+    kwargs.setdefault("title", _title(_sf(fmt.format(_grid_quantity(info))) + ", " + where, info))
+    kwargs.setdefault("xtitle", _axis_label(info, h))
+    kwargs.setdefault("ytitle", _axis_label(info, v))
+    kwargs.setdefault("vtitle", _qlabel(info.grid.label, getattr(info.grid, "units", None)))
+
+    return plot2d(s, **kwargs)
+
+
 def _plot_grid(data, info, filename, **kwargs):
     ndims = info.grid.ndims
     if ndims == 1:
         return _grid1d(data, info, **kwargs)
     if ndims == 2:
         return _grid2d(data, info, **kwargs)
+    if ndims == 3:
+        return _grid3d(data, info, **kwargs)
     raise ValueError("{}: unsupported grid dimensions ({})".format(filename, ndims))
 
 
@@ -485,17 +593,49 @@ def grid2d(filename: str, part: str = "real", **kwargs):
     return _grid2d(data, info, part=part, **kwargs)
 
 
-def grid(filename: str, **kwargs):
-    """Generates a plot from a 1D or 2D grid file.
+def grid3d(filename: str, axis="z", index: int = None, pos: float = None,
+           part: str = "real", **kwargs):
+    """Generates a colormap plot of a 2D slice of a 3D grid file
 
-    Works as a driver for `grid1d()` and `grid2d()`.
+    The slice is the plane normal to `axis`; the remaining axes, in x, y, z
+    order, are used as the horizontal and vertical axes of the plot, i.e.
+    (x, y) for axis = 'z', (x, z) for axis = 'y' and (y, z) for axis = 'x'.
 
     Args:
         filename (str): Name of ZDF file to open.
-        **kwargs: Additional arguments passed to `grid1d()` / `grid2d()`.
+        axis (str or int, optional): Axis normal to the slice: 'x', 'y', 'z'
+            (or an axis name from the file), or 0, 1, 2. Defaults to 'z'.
+        index (int, optional): Cell index of the slice along `axis`; negative
+            values count from the end. Defaults to the center of the grid.
+        pos (float, optional): Position of the slice along `axis`, in the
+            units of the grid axis; the cell containing `pos` is used.
+            Cannot be combined with `index`.
+        part (str, optional): Part of complex data to plot: 'real', 'imag',
+            'abs' (or 'mag') or 'angle'. Ignored for real data. Defaults to 'real'.
+        **kwargs: Additional arguments passed to `plot2d()` (e.g. `xlim`,
+            `cmap`, `norm`, `vsym`, `title`, `show`, `save`, `ax`).
 
     Returns:
-        The artist(s) created by `grid1d()` or `grid2d()`.
+        matplotlib.image.AxesImage: The image.
+    """
+    data, info = _read(filename, "grid", 3)
+    return _grid3d(data, info, axis=axis, index=index, pos=pos, part=part, **kwargs)
+
+
+def grid(filename: str, **kwargs):
+    """Generates a plot from a 1D, 2D or 3D grid file.
+
+    Works as a driver for `grid1d()`, `grid2d()` and `grid3d()` (3D files
+    are shown as a 2D slice, by default normal to z through the center of
+    the grid).
+
+    Args:
+        filename (str): Name of ZDF file to open.
+        **kwargs: Additional arguments passed to `grid1d()` / `grid2d()` /
+            `grid3d()`.
+
+    Returns:
+        The artist(s) created by `grid1d()`, `grid2d()` or `grid3d()`.
     """
     data, info = _read(filename, "grid")
     return _plot_grid(data, info, filename, **kwargs)
@@ -878,8 +1018,8 @@ def plot_data(data, iteration=None, **kwargs):
         iteration (int, optional): Iteration number; the file name is
             "{data}-{iteration:06d}.zdf". The old `iter=` keyword is also
             accepted.
-        **kwargs: Additional arguments passed to `grid1d()`, `grid2d()` or
-            `part2D()`. For particle files, `qx` and `qy` select the
+        **kwargs: Additional arguments passed to `grid1d()`, `grid2d()`,
+            `grid3d()` or `part2D()`. For particle files, `qx` and `qy` select the
             quantities to plot (default "x" and "y"), and the `part2D()`
             defaults apply (marker='.', ms=1).
 

@@ -1,0 +1,77 @@
+# em3d - 3D finite difference (Yee) PIC code, multi-GPU (CUDA + MPI)
+
+3D version of `cuda-mpi/em2d`, under development.
+
+## Status
+
+- [x] Step 1: 3D parallel partition (`mpi::cart3d`) and tiled grids
+      (`grid::tiled3d`, `grid::tiled3d_vec3`), with tests
+- [ ] Step 2: particles (`part3d`), tile sort and particle exchange
+- [ ] Step 3: fields (3D Yee), boundaries, filters, plane wave laser
+- [ ] Step 4: species (push, current deposition), current, charge
+- [ ] Step 5: moving window, focused Gaussian laser, cathode
+- [ ] Step 6: diagnostics
+
+## Building and running the tests
+
+```bash
+make
+./mpgrun 8 ./zpic         # 8 processes sharing one GPU
+python3 check_save.py     # checks the files written by test_save()
+```
+
+The tests in `main.cu` run on every 3D partition of the number of processes
+(e.g. with 8 processes: 8x1x1, 2x2x2, 1x4x2, ...), for all combinations of
+periodic boundaries and several tile / guard cell layouts.
+
+`test_tiled_grid()` (3D version of em2ds `test_tiled_grid()`) sets every tile
+to its global index, exchanges guard cells, shifts the grid left by 10 cells
+and applies a [1,2,1] filter along x, y and z, saving the result to
+`test_tiled_grid.zdf`. The result does not depend on the number of
+processes, and can be viewed with:
+
+```python
+import visxd as vis
+vis.grid3d( "test_tiled_grid.zdf", axis = 'z' )   # also axis = 'x' / 'y', index = ..., pos = ...
+```
+
+## Choosing the tile size and the parallel partition
+
+There are no defaults: the tile size and the parallel partition are always
+set explicitly. These are starting points, not rules.
+
+### Tile size
+
+The field solver and the particle push load the E and B fields of a tile
+(guard cells included) into shared memory, and the current deposition does
+the same for J. In 3D, guard cells take up a much larger fraction of a tile
+than in 2D, which limits the useful tile sizes. With 1 lower and 2 upper
+guard cells per direction (as in em2d), on an A100 (163 KB of shared memory
+per block, 164 KB per SM):
+
+| Tile     | Stored / useful cells | E + B (push, Yee) | J (deposit) |
+|----------|----------------------:|------------------:|------------:|
+| 8³       | 2.60                  | 31 KB             | 16 KB       |
+| 16×8×8   | 2.25                  | 54 KB             | 27 KB       |
+| 16×16×8  | 1.94                  | 93 KB             | 47 KB       |
+| 16³      | 1.67                  | 161 KB            | 80 KB       |
+
+- 8³ is a good starting point; benchmark 16×8×8 and 8×8×16, which cost the
+  same shared memory.
+- The push uses 1024 threads per block, so at most 2 blocks run per SM
+  anyway: up to ~80 KB for E + B does not reduce occupancy.
+- 16³ only just fits, with 1 block per SM.
+- The total number of guard cells (lower + upper) must not exceed the tile
+  size along each direction.
+
+### Parallel partition
+
+- `mpi::cart3d` splits the grid along all three directions; 1D and 2D
+  partitions of the 3D grid are the cases where some of the partition
+  dimensions are 1.
+- With a moving window (along x), `dims.x = 1` is usually best: the plasma
+  enters the box at the upper x edge, so a partition along x is load
+  imbalanced. This is not always the case, e.g. when the plasma fills the
+  box along x, or when the transverse size cannot be split over enough
+  processes, a partition along x as well may balance the load better.
+- Each process must have at least one tile along each direction.
