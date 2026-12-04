@@ -70,7 +70,10 @@ CFLAGS   += $(INCLUDES)
 
 # --------------------------------------------------------------------------- #
 
-SOURCE = main.cu
+# Particles (development version, see part3d/)
+PART3D_SRC = part3d/particles.cu part3d/sort3d.cu
+
+SOURCE = main.cu $(PART3D_SRC)
 
 TARGET = zpic
 
@@ -84,7 +87,8 @@ DEPDIR := .deps
 #   common/ -> $(OBJDIR)/common/part/particles.o
 #   zdf/    -> $(OBJDIR)/zdf/zdf.o
 # Shared compiled sources: COMMON_SRC holds the 2D particle code, which em3d
-# does not use. The 3D particle sources will be added in step 2.
+# does not use. The 3D particle code is currently local (part3d/), and will
+# move to common/part once it is turned into the generic version.
 EM3D_COMMON_SRC :=
 
 OBJS := $(patsubst %,$(OBJDIR)/%.o,$(basename $(SOURCE))) \

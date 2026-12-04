@@ -1,0 +1,351 @@
+#pragma once
+
+/**
+ * @file particles.hpp
+ * @brief Tiled 3D particle buffer (development version)
+ *
+ * @details Concrete version of the 3D particle class, with fixed quantities:
+ *
+ *              int3   ix  - Cell index inside the tile
+ *              float3 x   - Position inside the cell, normalized to the cell
+ *                           size, in [-0.5, 0.5)
+ *              float3 u   - Generalized velocity
+ *
+ *          Developed here first (step 2) and turned into the generic
+ *          (PARTICLES_QUANTITIES based) common/part/particles3d_common.hpp
+ *          afterwards. To make that step mechanical, code that does not need
+ *          a specific quantity goes through particle_t / load() / store()
+ *          (and, later, pack() / unpack()) instead of using ix / x / u.
+ *
+ *          Particles are stored per tile; tile_offset[] / tile_np[] hold the
+ *          position and number of particles of each tile. These arrays also
+ *          hold the edge tiles (see part_tiles3d.cuh), used for particles
+ *          leaving the local node, plus one extra element so that the
+ *          exclusive scan of the tile counts also gives the total.
+ */
+
+#include <cstdint>
+#include <string>
+
+#include "parallel/partition.hpp"
+#include "core/vec_types.cuh"
+#include "core/bounds.hpp"
+#include "core/gpu.cuh"
+#include "util/memory.cuh"
+#include "util/math.hpp"
+
+#include "bnd_type3d.hpp"
+#include "part_tiles3d.cuh"
+#include "sort3d.hpp"
+
+namespace part3d {
+
+/**
+ * @brief Values of a single particle (all quantities)
+ *
+ * @note Used to move particles between buffers, see `particles_view::load()`
+ *       and `particles_view::store()`
+ */
+struct particle_t {
+    /// @brief Cell index inside the tile
+    int3 ix;
+    /// @brief Position inside the cell, normalized to the cell size, [-0.5,0.5)
+    float3 x;
+    /// @brief Generalized velocity
+    float3 u;
+};
+
+/**
+ * @brief View of a particle buffer (no memory management), to be passed to
+ *        kernels
+ */
+struct particles_view {
+    /// @brief Global number of tiles
+    uint3 global_ntiles;
+    /// @brief Local number of tiles
+    uint3 local_ntiles;
+    /// @brief Tile grid size
+    const uint3 tile_dims;
+    /// @brief Start position of local tiles in global tile grid
+    uint3 local_tile_start;
+    /// @brief Number of particles in tile [local + edge tiles + 1]
+    int * tile_np;
+    /// @brief Tile particle position on global array [local + edge tiles + 1]
+    int * tile_offset;
+
+    /// @brief Cell index inside the tile
+    int3   * ix;
+    /// @brief Position inside the cell
+    float3 * x;
+    /// @brief Generalized velocity
+    float3 * u;
+
+    /// @brief Maximum number of particles in the buffer
+    uint32_t max_part;
+
+    /**
+     * @brief Loads all values of particle `idx`
+     */
+    __device__ __forceinline__
+    particle_t load( int const idx ) const {
+        particle_t p;
+        p.ix = ix[ idx ];
+        p.x  = x[ idx ];
+        p.u  = u[ idx ];
+        return p;
+    }
+
+    /**
+     * @brief Stores all values of particle `idx`
+     */
+    __device__ __forceinline__
+    void store( int const idx, particle_t const & p ) const {
+        ix[ idx ] = p.ix;
+        x[ idx ]  = p.x;
+        u[ idx ]  = p.u;
+    }
+};
+
+/**
+ * @brief Tiled 3D particle buffer
+ *
+ */
+class particles {
+
+    /// @brief Global number of tiles
+    uint3 global_ntiles;
+    /// @brief Local number of tiles
+    uint3 local_ntiles;
+    /// @brief Tile grid size
+    const uint3 tile_dims;
+    /// @brief Start position of local tiles in global tile grid
+    uint3 local_tile_start;
+    /// @brief Number of particles in tile [local + edge tiles + 1]
+    int * tile_np;
+    /// @brief Tile particle position on global array [local + edge tiles + 1]
+    int * tile_offset;
+
+    /// @brief Cell index inside the tile
+    int3   * ix;
+    /// @brief Position inside the cell
+    float3 * x;
+    /// @brief Generalized velocity
+    float3 * u;
+
+    /// @brief Maximum number of particles in the buffer
+    uint32_t max_part;
+
+    /// @brief Device variable for returning uint32 values
+    gpu::device::var<uint32_t> dev_tmp_uint32;
+
+    protected:
+
+    /// @brief Global periodic boundaries
+    int3 periodic;
+
+    /// @brief Local node boundary type
+    part3d::bnd_type local_bnd;
+
+    public:
+
+    /// @brief Parallel partition
+    const mpi::cart3d & parallel;
+
+    /**
+     * @brief Construct a new particles object
+     *
+     * @param global_ntiles     Global number of tiles
+     * @param tile_dims         Tile size
+     * @param max_part          Maximum number of particles
+     * @param parallel          Parallel partition
+     * @param periodic          Global periodic boundaries for particles
+     */
+    particles( const uint3 global_ntiles, const uint3 tile_dims, const uint32_t max_part,
+               const mpi::cart3d & parallel, const int3 periodic );
+
+    /**
+     * @brief Construct a new particles object, periodic boundaries taken from
+     *        the parallel partition
+     */
+    particles( const uint3 global_ntiles, const uint3 tile_dims, const uint32_t max_part,
+               const mpi::cart3d & parallel ) :
+        particles( global_ntiles, tile_dims, max_part, parallel, parallel.periodic ) {}
+
+    /**
+     * @brief Destroy the particles object
+     */
+    ~particles();
+
+    particles( const particles & ) = delete;
+    particles( particles && ) = delete;
+    particles & operator=( const particles & ) = delete;
+    particles & operator=( particles && ) = delete;
+
+    /**
+     * @brief Returns a view of the particle buffer, to be passed to kernels
+     */
+    particles_view view() noexcept {
+        return {
+            global_ntiles,
+            local_ntiles,
+            tile_dims,
+            local_tile_start,
+            tile_np,
+            tile_offset,
+            ix, x, u,
+            max_part
+        };
+    }
+
+    /// @brief Tile particle offsets (device memory) [local + edge tiles + 1]
+    int * get_tile_offset() const noexcept { return tile_offset; }
+    /// @brief Number of particles per tile (device memory) [local + edge tiles + 1]
+    int * get_tile_np() const noexcept { return tile_np; }
+    /// @brief Tile size
+    uint3 get_tile_dims() const noexcept { return tile_dims; }
+    /// @brief Local number of tiles
+    uint3 get_local_ntiles() const noexcept { return local_ntiles; }
+    /// @brief Start position of local tiles in global tile grid
+    uint3 get_local_tile_start() const noexcept { return local_tile_start; }
+    /// @brief Global number of tiles
+    uint3 get_global_ntiles() const noexcept { return global_ntiles; }
+    /// @brief Local grid size
+    uint3 get_local_dims() const noexcept { return local_ntiles * tile_dims; }
+    /// @brief Global grid size
+    uint3 get_global_dims() const noexcept { return global_ntiles * tile_dims; }
+    /// @brief Maximum number of particles in the buffer
+    uint32_t get_max_part() const noexcept { return max_part; }
+    /// @brief Parallel partition
+    const mpi::cart3d & get_parallel() const noexcept { return parallel; }
+
+    /**
+     * @brief Sets the local node boundary types from the parallel partition
+     *        and the global periodic boundaries
+     */
+    void update_local_bnd();
+
+    /**
+     * @brief Local node boundary types
+     */
+    part3d::bnd_type get_local_bnd() const { return local_bnd; }
+
+    /**
+     * @brief Sets the global periodic boundaries for particles
+     *
+     * @param new_periodic  Periodic boundaries
+     */
+    void set_periodic( int3 new_periodic );
+
+    /**
+     * @brief Global periodic boundaries for particles
+     */
+    int3 get_periodic( ) const { return periodic; }
+
+    /**
+     * @brief Sets the number of particles in all tiles to 0
+     */
+    void zero_np() {
+        gpu::device::zero( tile_np, part3d::all_tiles( local_ntiles ) + 1 );
+    }
+
+    /**
+     * @brief Grows the particle buffers, if necessary
+     *
+     * @warning Particle data is discarded
+     *
+     * @param new_max   New maximum number of particles
+     */
+    void grow_buffer( uint32_t new_max );
+
+    /**
+     * @brief Swaps the particle data (and tile information) of two buffers
+     */
+    friend void swap_buffers( particles & a, particles & b );
+
+    /**
+     * @brief Total number of particles in the local node
+     */
+    uint32_t local_np();
+
+    /**
+     * @brief Total number of particles in all nodes
+     *
+     * @param all   If true, the result is returned on all nodes, otherwise
+     *              only on the root node (0 elsewhere)
+     */
+    uint64_t global_np( bool all = false ) {
+        uint64_t local = local_np();
+        if ( parallel.get_size() > 1 ) {
+            if ( all ) {
+                uint64_t global;
+                parallel.allreduce( &local, &global, 1, mpi::sum );
+                return global;
+            } else {
+                parallel.reduce( &local, 1, mpi::sum );
+                if ( ! parallel.root() ) local = 0;
+                return local;
+            }
+        }
+        return local;
+    }
+
+    /**
+     * @brief Maximum number of particles in a single (local) tile
+     */
+    uint32_t tile_np_max();
+
+    /**
+     * @brief Checks particle buffer data for errors (debug only)
+     *
+     * @param msg   Message to print in case of error
+     * @param over  Amount of extra cell indices beyond the tile limits
+     *              allowed (e.g. 1 before tile_sort())
+     */
+    void validate( std::string msg, int const over = 0 );
+
+    /**
+     * @brief Size of a single particle (all quantities), in bytes
+     */
+    __host__ __device__
+    static constexpr size_t particle_size() {
+        return sizeof( int3 ) + sizeof( float3 ) + sizeof( float3 );
+    }
+};
+
+/**
+ * @brief   Checks which particles have left their tile and determines the
+ *          new number of particles per tile (local and edge tiles)
+ *
+ * @note    First stage of a tile sort. Sets sort.npt (particles leaving each
+ *          tile, per direction), sort.nidx / sort.idx (indices of particles
+ *          leaving each tile) and sort.new_np (new number of particles per
+ *          local tile, not including particles coming from other nodes, and
+ *          number of particles going to each edge tile).
+ *
+ * @warning The sort counters must be zeroed before (particle_sort::reset())
+ *
+ * @param data          Particle data
+ * @param sort          Sort data
+ * @param local_bnd     Local node boundary types
+ */
+void bnd_check( particles_view data, particle_sort_view sort, part3d::bnd_type const local_bnd );
+
+/**
+ * @brief   Sets the tile offsets of a (temporary) particle buffer after the
+ *          sort, leaving room for incoming / additional particles
+ *
+ * @note    Uses the new number of particles per tile from bnd_check(), the
+ *          number of particles coming from other nodes (from
+ *          particle_sort::exchange_np()) and the optional extra space per
+ *          local tile. The number of particles in all tiles of `tmp` is set
+ *          to 0.
+ *
+ * @param tmp       (out) Particle buffer that will hold the sorted data
+ * @param sort      Sort data
+ * @param extra     (optional) Additional space for each local tile, e.g. for
+ *                  particles to be injected later
+ * @return uint32_t Total number of particles (local and edge tiles)
+ */
+uint32_t update_tile_info( particles_view tmp, particle_sort & sort, const int * extra = nullptr );
+
+}

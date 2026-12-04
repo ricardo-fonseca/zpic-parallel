@@ -7,6 +7,11 @@
 - [x] Step 1: 3D parallel partition (`mpi::cart3d`) and tiled grids
       (`grid::tiled3d`, `grid::tiled3d_vec3`), with tests
 - [ ] Step 2: particles (`part3d`), tile sort and particle exchange
+  - [x] 2a: edge tiles (27 directions), `bnd_check()`, tile counts and
+        `update_tile_info()` (device-wide scan)
+  - [ ] 2b: tile sort, local only (`copy_out` / `copy_in` and `copy_sorted`)
+  - [ ] 2c: particle exchange with up to 26 neighbors
+  - [ ] 2d: generic version in `common/part` (`particles3d_impl.cuh`)
 - [ ] Step 3: fields (3D Yee), boundaries, filters, plane wave laser
 - [ ] Step 4: species (push, current deposition), current, charge
 - [ ] Step 5: moving window, focused Gaussian laser, cathode
@@ -23,6 +28,16 @@ python3 check_save.py     # checks the files written by test_save()
 The tests in `main.cu` run on every 3D partition of the number of processes
 (e.g. with 8 processes: 8x1x1, 2x2x2, 1x4x2, ...), for all combinations of
 periodic boundaries and several tile / guard cell layouts.
+
+`test_part_counts()` fills a particle buffer with deterministic test data
+(particles leaving their tile in all 27 directions) and checks the first
+stage of the tile sort (`bnd_check()`, `particle_sort::exchange_np()` and
+`update_tile_info()`) against a host calculation done on the global tile
+grid, also with non-periodic particle boundaries on a periodic partition.
+
+The 3D particle code is developed first in `part3d/`, with fixed
+quantities (`ix`, `x`, `u`), and will then be turned into the generic
+version in `common/part`.
 
 `test_tiled_grid()` (3D version of em2ds `test_tiled_grid()`) sets every tile
 to its global index, exchanges guard cells, shifts the grid left by 10 cells
