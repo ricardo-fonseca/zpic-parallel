@@ -32,7 +32,7 @@ include( "${ZPIC_CUDA_EM2D_DIR}/../../zdf/zdf.cmake" )
 set( ZPIC_CUDA_EM2D_SOURCES
     current.cu emf.cu laser.cu
     udist.cu density.cu species.cu cathode.cu
-    part/particles.cu
+    part2d/particles.cu
 )
 list( TRANSFORM ZPIC_CUDA_EM2D_SOURCES PREPEND "${ZPIC_CUDA_EM2D_DIR}/" )
 

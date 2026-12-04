@@ -17,7 +17,7 @@ namespace kernel {
 
 constexpr uint32_t udist_rnd_tag = "udist rnd tag"_hash;
 
-static void none( const uint2 tile_idx, part::particles_view const part ) {
+static void none( const uint2 tile_idx, part2d::particles_view const part ) {
 
     const int   tile_id  = tile_idx.y * part.grid_ntiles.x + tile_idx.x;
 
@@ -38,7 +38,7 @@ static void none( const uint2 tile_idx, part::particles_view const part ) {
  * @param part  Particle data
  * @param seed  Random number seed (unused)
  */
-void udist::none::set( part::particles & part, [[maybe_unused]] unsigned int seed ) const {
+void udist::none::set( part2d::particles & part, [[maybe_unused]] unsigned int seed ) const {
 
     const auto ntiles = part.get_grid_ntiles();
     const auto view   = part.view();
@@ -53,7 +53,7 @@ void udist::none::set( part::particles & part, [[maybe_unused]] unsigned int see
 
 namespace kernel {
 
-static void cold( const uint2 tile_idx, part::particles_view const part, const float3 ufl ) {
+static void cold( const uint2 tile_idx, part2d::particles_view const part, const float3 ufl ) {
 
     const int   tile_id  = tile_idx.y * part.grid_ntiles.x + tile_idx.x;
     
@@ -74,7 +74,7 @@ static void cold( const uint2 tile_idx, part::particles_view const part, const f
  * @param part  Particle data
  * @param seed  Random number seed (unused)
  */
-void udist::cold::set( part::particles & part, [[maybe_unused]] unsigned int seed ) const {
+void udist::cold::set( part2d::particles & part, [[maybe_unused]] unsigned int seed ) const {
 
     const auto ntiles = part.get_grid_ntiles();
     const auto view   = part.view();
@@ -89,7 +89,7 @@ void udist::cold::set( part::particles & part, [[maybe_unused]] unsigned int see
 
 namespace kernel {
 
-static void thermal( const uint2 tile_idx, part::particles_view const part,
+static void thermal( const uint2 tile_idx, part2d::particles_view const part,
     const uint2 rnd_key, const float3 uth, const float3 ufl ) {
 
     const int   tile_id  = tile_idx.y * part.grid_ntiles.x + tile_idx.x;
@@ -127,7 +127,7 @@ static void thermal( const uint2 tile_idx, part::particles_view const part,
  * @param part  Particle data
  * @param seed  Random number seed
  */
-void udist::thermal::set( part::particles & part, unsigned int seed ) const {
+void udist::thermal::set( part2d::particles & part, unsigned int seed ) const {
 
     uint2 rnd_key = make_uint2( 12345 + seed, 67890 );
 
@@ -157,7 +157,7 @@ namespace kernel {
  * @param npcell    (scratch) Number of particles per cell, size tile_dims.x * tile_dims.y
  * @param fluid     (scratch) Fluid momentum per cell, size tile_dims.x * tile_dims.y
  */
-static void thermal_corr( const uint2 tile_idx, part::particles_view const part,
+static void thermal_corr( const uint2 tile_idx, part2d::particles_view const part,
     const uint2 rnd_key, const float3 uth, const float3 ufl, int const npmin,
     int * const __restrict__ npcell, float3 * const __restrict__ fluid )
 {
@@ -242,7 +242,7 @@ static void thermal_corr( const uint2 tile_idx, part::particles_view const part,
  * @param part  Particle data
  * @param seed  Random number seed
  */
-void udist::thermal_corr::set( part::particles & part, unsigned int seed ) const {
+void udist::thermal_corr::set( part2d::particles & part, unsigned int seed ) const {
 
     uint2 rnd_key = make_uint2( 12345 + seed, 67890 );
 

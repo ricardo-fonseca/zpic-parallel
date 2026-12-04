@@ -31,7 +31,7 @@ include( "${ZPIC_OPENMP_EM2DS_DIR}/../../zdf/zdf.cmake" )
 set( ZPIC_OPENMP_EM2DS_SOURCES
     emf.cpp laser.cpp current.cpp charge.cpp
     udist.cpp density.cpp species.cpp
-    part/particles.cpp
+    part2d/particles.cpp
 )
 list( TRANSFORM ZPIC_OPENMP_EM2DS_SOURCES PREPEND "${ZPIC_OPENMP_EM2DS_DIR}/" )
 

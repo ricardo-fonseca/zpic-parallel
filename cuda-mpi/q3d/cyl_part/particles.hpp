@@ -16,4 +16,4 @@
     X( float,  q,  "Individual particle charge" ) \
     X( float2, th, "Angular position stored as { cos(θ), sin(θ) }" )
 
-#include "part/particles_common.hpp"
+#include "part/particles2d_common.hpp"

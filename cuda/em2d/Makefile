@@ -58,7 +58,7 @@ CFLAGS   += $(INCLUDES)
 SOURCE = current.cu emf.cu laser.cu \
          udist.cu density.cu species.cu cathode.cu
 
-SOURCE += part/particles.cu
+SOURCE += part2d/particles.cu
 
 SOURCE += main.cu
 

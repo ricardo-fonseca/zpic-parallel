@@ -1,4 +1,4 @@
-#include "part/particles.hpp"
+#include "part2d/particles.hpp"
 #include "udist.hpp"
 #include "util/random.cuh"
 
@@ -11,7 +11,7 @@ namespace kernel {
 constexpr uint32_t udist_rnd_tag = "udist rnd tag"_hash;
 
 __global__
-void none( part::particles_view const part ) {
+void none( part2d::particles_view const part ) {
 
     const uint2 tile_idx = { blockIdx.x, blockIdx.y };
     const int   tile_id  = tile_idx.y * part.grid_ntiles.x + tile_idx.x;
@@ -32,7 +32,7 @@ void none( part::particles_view const part ) {
  * 
  * @param part  Particle data
  */
-void udist::none::set( part::particles & part, unsigned int seed ) const {
+void udist::none::set( part2d::particles & part, unsigned int seed ) const {
 
     auto ntiles = part.get_grid_ntiles();
     dim3 grid( ntiles.x, ntiles.y );
@@ -44,7 +44,7 @@ void udist::none::set( part::particles & part, unsigned int seed ) const {
 namespace kernel {
 
 __global__
-void cold( part::particles_view const part, const float3 ufl ) {
+void cold( part2d::particles_view const part, const float3 ufl ) {
 
     const uint2 tile_idx = { blockIdx.x, blockIdx.y };
     const int   tile_id  = tile_idx.y * part.grid_ntiles.x + tile_idx.x;
@@ -65,7 +65,7 @@ void cold( part::particles_view const part, const float3 ufl ) {
  * 
  * @param part  Particle data
  */
-void udist::cold::set( part::particles & part, unsigned int seed ) const {
+void udist::cold::set( part2d::particles & part, unsigned int seed ) const {
 
     auto ntiles = part.get_grid_ntiles();
     dim3 grid( ntiles.x, ntiles.y );
@@ -77,7 +77,7 @@ void udist::cold::set( part::particles & part, unsigned int seed ) const {
 namespace kernel {
 
 __global__
-void thermal( part::particles_view const part, uint2 rnd_key, const float3 uth, const float3 ufl ) {
+void thermal( part2d::particles_view const part, uint2 rnd_key, const float3 uth, const float3 ufl ) {
 
     const uint2 tile_idx = { blockIdx.x, blockIdx.y };
     const int   tile_id  = tile_idx.y * part.grid_ntiles.x + tile_idx.x;
@@ -113,7 +113,7 @@ void thermal( part::particles_view const part, uint2 rnd_key, const float3 uth, 
  * @brief Sets momentum of all particles in object using uth / ufl
  * 
  */
-void udist::thermal::set( part::particles & part, unsigned int seed ) const {
+void udist::thermal::set( part2d::particles & part, unsigned int seed ) const {
 
     uint2 rnd_key = make_uint2( 12345 + seed, 67890 );
 
@@ -126,7 +126,7 @@ void udist::thermal::set( part::particles & part, unsigned int seed ) const {
 namespace kernel {
 
 __global__
-void thermal_corr( part::particles_view const part, uint2 rnd_key, const float3 uth, const float3 ufl, int const npmin )
+void thermal_corr( part2d::particles_view const part, uint2 rnd_key, const float3 uth, const float3 ufl, int const npmin )
 {
     const uint2 tile_idx = { blockIdx.x, blockIdx.y };
     const int   tile_id  = tile_idx.y * part.grid_ntiles.x + tile_idx.x;
@@ -220,7 +220,7 @@ void thermal_corr( part::particles_view const part, uint2 rnd_key, const float3 
  *       sqrt( n / (n-1) ), so that the cell has fluid momentum exactly ufl and
  *       the particle momenta keep the requested uth.
  */
-void udist::thermal_corr::set( part::particles & part, unsigned int seed ) const {
+void udist::thermal_corr::set( part2d::particles & part, unsigned int seed ) const {
 
     uint2 rnd_key = make_uint2( 12345 + seed, 67890 );
 

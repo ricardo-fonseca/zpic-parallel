@@ -4,7 +4,7 @@
  * @file particles.hpp
  * @brief Particles (cylindrical modes)
  * 
- * @note See part/particles_common.hpp for details. The cell index (int2 ix) is
+ * @note See part/particles2d_common.hpp for details. The cell index (int2 ix) is
  *       always included and must not be listed.
  */
 
@@ -16,4 +16,4 @@
     X( float,  q,  "Individual particle charge" ) \
     X( float2, th, "Angular position stored as { cos(θ), sin(θ) }" )
 
-#include "part/particles_common.hpp"
+#include "part/particles2d_common.hpp"

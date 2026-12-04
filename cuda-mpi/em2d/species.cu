@@ -92,9 +92,9 @@ void species::initialize( float2 const box_, uint2 const global_ntiles, uint2 co
 
     // Create particle data structures 
     int2 const periodic = global_periodic();
-    particles = new part::particles( global_ntiles, tile_dims, max_part, parallel, periodic );
-    tmp = new part::particles( global_ntiles, tile_dims, max_part, parallel, periodic );
-    sort = new part::particle_sort( local_ntiles, max_part, parallel, periodic );
+    particles = new part2d::particles( global_ntiles, tile_dims, max_part, parallel, periodic );
+    tmp = new part2d::particles( global_ntiles, tile_dims, max_part, parallel, periodic );
+    sort = new part2d::particle_sort( local_ntiles, max_part, parallel, periodic );
     np_inj = gpu::device::malloc<int>( local_ntiles.x * local_ntiles.y );
 
     // Initialize energy diagnostic
@@ -452,7 +452,7 @@ inline void dep_current_seg(
  */
 __global__
 void move(
-    part::particles_view const part,
+    part2d::particles_view const part,
     float2 const dt_dx, int2 const shift,
     unsigned long long * const __restrict__ d_nmove ) 
 {
@@ -536,7 +536,7 @@ void move(
  */
 __global__ __launch_bounds__(opt_move_block)
 void move_deposit(
-    part::particles_view const part,
+    part2d::particles_view const part,
     grid::tiled_view<float3> current,
     float2 const dt_dx, float const q, float2 const qnx, int2 const shift,
     unsigned long long * const __restrict__ d_nmove )
@@ -749,7 +749,7 @@ void move_deposit(
 template < species::pusher type >
 __global__ __launch_bounds__(opt_push_block)
 void push ( 
-    part::particles_view const part,
+    part2d::particles_view const part,
     grid::tiled_view<const float3> const E_grid, grid::tiled_view<const float3> const B_grid,
     float const alpha, double * __restrict__ d_energy )
 {
@@ -820,7 +820,7 @@ void push (
  */
 __global__
 void species_bcx(
-    part::particles_view const part,
+    part2d::particles_view const part,
     species::bc_type const local_bc ) 
 {
     int bnd_x = blockIdx.x;
@@ -884,7 +884,7 @@ void species_bcx(
  */
 __global__
 void species_bcy(
-    part::particles_view const part,
+    part2d::particles_view const part,
     species::bc_type const local_bc ) {
 
     int tile_idx_x = blockIdx.x;
@@ -945,7 +945,7 @@ void species_bcy(
  */
 __global__
 void dep_charge_all(
-    part::particles_view const part, const float q, 
+    part2d::particles_view const part, const float q, 
     grid::tiled_view<float> charge )
 {
     const int2 tile_idx = make_int2( blockIdx.x, blockIdx.y );
@@ -1214,10 +1214,10 @@ namespace kernel {
  * @param scale     Scale factor
  * @param d_data    Output data
  */
-template < part::quantity quant >
+template < part2d::quantity quant >
 __global__
 void gather( 
-    part::particles_view src,
+    part2d::particles_view src,
     const float2 scale,
     float * const __restrict__ d_data
 ) {
@@ -1238,11 +1238,11 @@ void gather(
 
     for( int idx = gpu::block::thread_rank(); idx < np; idx += gpu::block::num_threads() ) {
         float val;
-        if constexpr( quant == part::quantity::x  ) val = (offx + ix[idx].x) + (0.5f + x[idx].x);
-        if constexpr( quant == part::quantity::y  ) val = (offy + ix[idx].y) + (0.5f + x[idx].y);
-        if constexpr( quant == part::quantity::ux ) val = u[idx].x;
-        if constexpr( quant == part::quantity::uy ) val = u[idx].y;
-        if constexpr( quant == part::quantity::uz ) val = u[idx].z;
+        if constexpr( quant == part2d::quantity::x  ) val = (offx + ix[idx].x) + (0.5f + x[idx].x);
+        if constexpr( quant == part2d::quantity::y  ) val = (offy + ix[idx].y) + (0.5f + x[idx].y);
+        if constexpr( quant == part2d::quantity::ux ) val = u[idx].x;
+        if constexpr( quant == part2d::quantity::uy ) val = u[idx].y;
+        if constexpr( quant == part2d::quantity::uz ) val = u[idx].z;
         d_data[ offset + idx ] = fma( scale.x, val, scale.y );
     }
 }
@@ -1260,7 +1260,7 @@ void gather(
  * @param d_data    Output data buffer, assumed to have size >= np
  * @param scale     Scale factor for data
  */
-void species::gather( part::quantity quant, float * const __restrict__ d_data, 
+void species::gather( part2d::quantity quant, float * const __restrict__ d_data, 
     const float2 scale ) const
 {
     auto ntiles = particles -> get_local_ntiles();
@@ -1271,20 +1271,20 @@ void species::gather( part::quantity quant, float * const __restrict__ d_data,
 
     // Gather data on device
     switch (quant) {
-    case part::quantity::x : 
-        kernel::gather<part::quantity::x>  <<<grid,block>>> ( view, scale, d_data );
+    case part2d::quantity::x : 
+        kernel::gather<part2d::quantity::x>  <<<grid,block>>> ( view, scale, d_data );
         break; 
-    case part::quantity::y: 
-        kernel::gather<part::quantity::y> <<<grid,block>>> ( view, scale, d_data );
+    case part2d::quantity::y: 
+        kernel::gather<part2d::quantity::y> <<<grid,block>>> ( view, scale, d_data );
         break; 
-    case part::quantity::ux: 
-        kernel::gather<part::quantity::ux> <<<grid,block>>> ( view, scale, d_data );
+    case part2d::quantity::ux: 
+        kernel::gather<part2d::quantity::ux> <<<grid,block>>> ( view, scale, d_data );
         break; 
-    case part::quantity::uy: 
-        kernel::gather<part::quantity::uy> <<<grid,block>>> ( view, scale, d_data );
+    case part2d::quantity::uy: 
+        kernel::gather<part2d::quantity::uy> <<<grid,block>>> ( view, scale, d_data );
         break; 
-    case part::quantity::uz: 
-        kernel::gather<part::quantity::uz> <<<grid,block>>> ( view, scale, d_data );
+    case part2d::quantity::uz: 
+        kernel::gather<part2d::quantity::uz> <<<grid,block>>> ( view, scale, d_data );
         break;
     }
 }
@@ -1297,9 +1297,9 @@ void species::save() const {
 
     const std::string path = "PARTICLES";
 
-    const part::quantity quants[] = {
-        part::quantity::x, part::quantity::y,
-        part::quantity::ux, part::quantity::uy, part::quantity::uz
+    const part2d::quantity quants[] = {
+        part2d::quantity::x, part2d::quantity::y,
+        part2d::quantity::ux, part2d::quantity::uy, part2d::quantity::uz
     };
 
     const char * qnames[] = {
@@ -1372,7 +1372,7 @@ void species::save() const {
 
                 if ( !zdf::start_cdset( part_file, dsets[i] ) ) {
                     util::fatal( 
-                        "part::particles::save() - Unable to create chunked dataset " + 
+                        "part2d::particles::save() - Unable to create chunked dataset " + 
                         std::string(dsets[i].name) );
                 }
             }
@@ -1399,12 +1399,12 @@ void species::save() const {
             // x positions include the moving window motion (lab frame, as
             // the grid diagnostics)
             scale = make_float2( dx.x, static_cast<float>( mov_window.motion() ) );
-            gather( part::quantity::x, d_data, scale );
+            gather( part2d::quantity::x, d_data, scale );
             gpu::device::memcpy_tohost( h_data, d_data, local );
             zdf::write_cdset( part_file, dsets[0], chunk, file_off );
 
             scale = make_float2( dx.y, 0 );
-            gather( part::quantity::y, d_data, scale );
+            gather( part2d::quantity::y, d_data, scale );
             gpu::device::memcpy_tohost( h_data, d_data, local );
             zdf::write_cdset( part_file, dsets[1], chunk, file_off );
 
@@ -1466,7 +1466,7 @@ __global__
 void dep_pha1(
     float * const __restrict__ d_data, float2 const range, int const size,
     float const norm, 
-    part::particles_view const part )
+    part2d::particles_view const part )
 {
     const int2 tile_idx = make_int2( blockIdx.x, blockIdx.y );
     const uint2 ntiles    = part.local_ntiles;
@@ -1505,7 +1505,7 @@ void dep_pha2(
     float2 const range0, int const size0,
     float2 const range1, int const size1,
     float const norm, 
-    part::particles_view const part )
+    part2d::particles_view const part )
 {
     static_assert( quant1 > quant0, "quant1 must be > quant0" );
 

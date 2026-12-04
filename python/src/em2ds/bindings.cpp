@@ -67,12 +67,12 @@ NB_MODULE(_core, m) {
         .value( "z", fcomp::cart::z );
 
     nb::module_ part_mod = m.def_submodule( "part", "Particle quantities." );
-    nb::enum_<part::quantity>( part_mod, "quant", "Particle quantity selector." )
-        .value( "x",  part::quantity::x )
-        .value( "y",  part::quantity::y )
-        .value( "ux", part::quantity::ux )
-        .value( "uy", part::quantity::uy )
-        .value( "uz", part::quantity::uz );
+    nb::enum_<part2d::quantity>( part_mod, "quant", "Particle quantity selector." )
+        .value( "x",  part2d::quantity::x )
+        .value( "y",  part2d::quantity::y )
+        .value( "ux", part2d::quantity::ux )
+        .value( "uy", part2d::quantity::uy )
+        .value( "uz", part2d::quantity::uz );
 
     nb::module_ pha_mod = m.def_submodule( "phasespace", "Phase-space quantities." );
     nb::enum_<em2ds::phasespace::quantity>( pha_mod, "quant", "Phase-space quantity selector." )
@@ -322,11 +322,11 @@ NB_MODULE(_core, m) {
             }, "quant0"_a, "range0"_a, "size0"_a, "quant1"_a, "range1"_a, "size1"_a,
             "Save a 2D phasespace density (PHASESPACE/ directory)" )
 
-        .def( "gather", []( const em2ds::species & s, part::quantity q ) {
+        .def( "gather", []( const em2ds::species & s, part2d::quantity q ) {
                 check_initialized( s );
                 float2 scale = make_float2( 1, 0 );
-                if ( q == part::quantity::x ) scale.x = s.get_dx().x;
-                if ( q == part::quantity::y ) scale.x = s.get_dx().y;
+                if ( q == part2d::quantity::x ) scale.x = s.get_dx().x;
+                if ( q == part2d::quantity::y ) scale.x = s.get_dx().y;
                 return fill_array1d( s.total_np(), [&]( float * d ) { s.gather( q, d, scale ); } );
             }, "quant"_a,
             "Gather a particle quantity into a new 1D array (positions in simulation units)." )

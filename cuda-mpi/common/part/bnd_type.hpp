@@ -3,7 +3,7 @@
 #include <string>
 #include "../core/bounds.hpp"
 
-namespace part {
+namespace part2d {
 
 struct bnd_t {
     enum type { none = 0, periodic, comm };

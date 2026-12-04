@@ -122,7 +122,7 @@ void species::initialize( const int nmodes_, float2 const box_, uint2 const ntil
     // Create particle data structures 
     particles = new cyl_part::particles( ntiles, tile_dims, max_part, bc_periodic() );
     tmp = new cyl_part::particles( ntiles, tile_dims, max_part, bc_periodic() );
-    sort = new part::particle_sort( ntiles, max_part );
+    sort = new part2d::particle_sort( ntiles, max_part );
     np_inj = memory::malloc<int>( ntiles.x * ntiles.y );
 
     // Initialize energy diagnostic

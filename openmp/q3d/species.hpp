@@ -105,7 +105,7 @@ protected:
     cyl_part::particles *tmp;
 
     /// @brief Particle tile sort aux. data
-    part::particle_sort *sort;
+    part2d::particle_sort *sort;
 
     /// @brief Initial density profile
     std::unique_ptr<density::profile> density;

@@ -5,7 +5,7 @@
 
 #include "util/memory.cuh"
 #include "core/dims.hpp"
-#include "part/particles.hpp"
+#include "part2d/particles.hpp"
 
 namespace em2ds {
 
@@ -38,9 +38,9 @@ namespace density {
 
         virtual std::unique_ptr<profile> clone() const = 0;
         
-        virtual void inject( part::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range ) const = 0;
+        virtual void inject( part2d::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range ) const = 0;
     
-        virtual void np_inject( part::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range, int * np ) const = 0;
+        virtual void np_inject( part2d::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range, int * np ) const = 0;
 
         virtual ~ profile() = default;
     };
@@ -58,10 +58,10 @@ namespace density {
         std::unique_ptr<profile> clone() const override {
             return std::make_unique<none>( n0 );
         };
-        void inject( part::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range ) const override {
+        void inject( part2d::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range ) const override {
             // no injection
         };
-        void np_inject( part::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range, int * np ) const override {
+        void np_inject( part2d::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range, int * np ) const override {
             // no injection
             auto ntiles = part.get_grid_ntiles();
             gpu::device::zero(np, static_cast<size_t>( ntiles.x ) * ntiles.y );
@@ -82,8 +82,8 @@ namespace density {
         std::unique_ptr<profile> clone() const override {
             return std::make_unique<uniform>( n0 );
         };
-        void inject( part::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range ) const override;
-        void np_inject( part::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range, int * np ) const override;
+        void inject( part2d::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range ) const override;
+        void np_inject( part2d::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range, int * np ) const override;
     };
 
     /**
@@ -106,8 +106,8 @@ namespace density {
             return std::make_unique<step>( dir, n0, pos );
         };
 
-        void inject( part::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range ) const override;
-        void np_inject( part::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range, int * np ) const override;
+        void inject( part2d::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range ) const override;
+        void np_inject( part2d::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range, int * np ) const override;
     };
 
     /**
@@ -133,8 +133,8 @@ namespace density {
             return std::make_unique<slab>( dir, n0, begin, end );
         };
 
-        void inject( part::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range ) const override;
-        void np_inject( part::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range, int * np ) const override;
+        void inject( part2d::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range ) const override;
+        void np_inject( part2d::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range, int * np ) const override;
     };
 
     /**
@@ -157,8 +157,8 @@ namespace density {
         std::unique_ptr<profile> clone() const override { 
             return std::make_unique<sphere>( n0, center, radius );
         };
-        void inject( part::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range ) const override;
-        void np_inject( part::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range, int * np ) const override;
+        void inject( part2d::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range ) const override;
+        void np_inject( part2d::particles & part, uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range, int * np ) const override;
     };
 
 }

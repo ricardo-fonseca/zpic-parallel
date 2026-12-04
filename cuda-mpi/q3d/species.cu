@@ -131,7 +131,7 @@ void species::initialize( const int nmodes_, float2 const box_, uint2 const glob
     int2 const periodic = global_periodic();
     particles = new cyl_part::particles( global_ntiles, tile_dims, max_part, parallel, periodic );
     tmp = new cyl_part::particles( global_ntiles, tile_dims, max_part, parallel, periodic );
-    sort = new part::particle_sort( local_ntiles, max_part, parallel, periodic );
+    sort = new part2d::particle_sort( local_ntiles, max_part, parallel, periodic );
     np_inj = gpu::device::malloc<int>( local_ntiles.x * local_ntiles.y );
 
     // Initialize energy diagnostic
@@ -2844,7 +2844,7 @@ void species::save() const {
 
                 if ( !zdf::start_cdset( part_file, dsets[i] ) ) {
                     util::fatal( 
-                        "part::particles::save() - Unable to create chunked dataset " + 
+                        "part2d::particles::save() - Unable to create chunked dataset " + 
                         std::string(dsets[i].name) );
                 }
             }

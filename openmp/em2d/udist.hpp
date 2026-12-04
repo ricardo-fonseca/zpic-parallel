@@ -2,7 +2,7 @@
 
 #include <memory>
 
-#include "part/particles.hpp"
+#include "part2d/particles.hpp"
 
 namespace em2d {
 
@@ -11,7 +11,7 @@ namespace udist {
     class type {
         public:
         virtual std::unique_ptr<type> clone() const = 0;
-        virtual void set( part::particles & part, unsigned int seed ) const = 0;
+        virtual void set( part2d::particles & part, unsigned int seed ) const = 0;
         virtual ~type() = default;
     };
     
@@ -24,7 +24,7 @@ namespace udist {
         std::unique_ptr<type> clone() const override { 
             return std::make_unique<none>();
         };
-        void set( part::particles & part, unsigned int seed ) const override ;
+        void set( part2d::particles & part, unsigned int seed ) const override ;
     };
 
     /**
@@ -38,7 +38,7 @@ namespace udist {
         std::unique_ptr<type> clone() const override { 
             return std::make_unique<cold>(ufl);
         };
-        void set( part::particles & part, unsigned int seed ) const override ;
+        void set( part2d::particles & part, unsigned int seed ) const override ;
     };
 
     class thermal : public type {
@@ -51,7 +51,7 @@ namespace udist {
         std::unique_ptr<type> clone() const override { 
             return std::make_unique<thermal>(uth, ufl);
         };
-        void set( part::particles & part, unsigned int seed ) const override ;
+        void set( part2d::particles & part, unsigned int seed ) const override ;
     };
 
     class thermal_corr : public type {
@@ -69,7 +69,7 @@ namespace udist {
         std::unique_ptr<type> clone() const override { 
             return std::make_unique<thermal_corr>(uth, ufl,npmin);
         };
-        void set( part::particles & part, unsigned int seed ) const override ;
+        void set( part2d::particles & part, unsigned int seed ) const override ;
     };
 } // namespace udist
 

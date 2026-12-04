@@ -5,7 +5,7 @@
 #include <cmath>
 
 #include "util/error.hpp"
-#include "part/particles.hpp"
+#include "part2d/particles.hpp"
 
 #include "emf.hpp"
 #include "current.hpp"
@@ -14,7 +14,7 @@
 #include "density.hpp"
 #include "udist.hpp"
 
-namespace part {
+namespace part2d {
 
 /**
  * @brief Particle quantity identifiers (for gather)
@@ -85,13 +85,13 @@ protected:
     int iter;
 
      /// @brief Particle data buffer
-    part::particles *particles;
+    part2d::particles *particles;
 
     /// @brief Secondary data buffer to speed up some calculations
-    part::particles *tmp;
+    part2d::particles *tmp;
 
     /// @brief Particle tile sort aux. data
-    part::particle_sort *sort;
+    part2d::particle_sort *sort;
 
     /// @brief Initial density profile
     std::unique_ptr<density::profile> density;
@@ -624,7 +624,7 @@ public:
     * @param d_data    Output data buffer, assumed to have size >= np
     * @param scale     Scale factor for data
     */
-    void gather( part::quantity quant, float * const __restrict__ d_data,
+    void gather( part2d::quantity quant, float * const __restrict__ d_data,
         const float2 scale = make_float2( 1, 0 ) ) const;
 
     /**

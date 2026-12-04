@@ -73,7 +73,7 @@ CFLAGS   += $(INCLUDES)
 SOURCE = emf.cu laser.cu current.cu udist.cu density.cu species.cu \
          cathode.cu
 
-SOURCE += part/particles.cu
+SOURCE += part2d/particles.cu
 
 SOURCE += main.cu
 
@@ -94,7 +94,7 @@ OBJS := $(patsubst %,$(OBJDIR)/%.o,$(basename $(SOURCE))) \
 
 # Set automatic dependency generation
 # The dependency file mirrors the object path, e.g.
-#   .objs/common/part/sort.o -> .deps/common/part/sort.d
+#   .objs/common/part/sort2d.o -> .deps/common/part/sort2d.d
 DEPFILE  = $(patsubst $(OBJDIR)/%.o,$(DEPDIR)/%.d,$@)
 DEPFLAGS = -MT $@ -MMD -MP -MF $(DEPFILE)
 DEPS := $(patsubst $(OBJDIR)/%.o,$(DEPDIR)/%.d,$(OBJS))

@@ -108,7 +108,7 @@ SOURCE = emf.cpp laser.cpp current.cpp charge.cpp \
 SOURCE += main.cpp
 
 # Support classes
-SOURCE += part/particles.cpp
+SOURCE += part2d/particles.cpp
 
 TARGET = zpic
 
@@ -127,7 +127,7 @@ OBJS := $(patsubst %,$(OBJDIR)/%.o,$(basename $(SOURCE))) \
 
 # Set automatic dependency generation
 # The dependency file mirrors the object path, e.g.
-#   .objs/common/part/sort.o -> .deps/common/part/sort.d
+#   .objs/common/part/sort2d.o -> .deps/common/part/sort2d.d
 DEPFILE  = $(patsubst $(OBJDIR)/%.o,$(DEPDIR)/%.d,$@)
 DEPFLAGS = -MT $@ -MMD -MP -MF $(DEPFILE)
 DEPS := $(patsubst $(OBJDIR)/%.o,$(DEPDIR)/%.d,$(OBJS))

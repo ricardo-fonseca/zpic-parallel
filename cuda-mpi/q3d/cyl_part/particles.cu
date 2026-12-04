@@ -8,4 +8,4 @@
 #include "particles.hpp"
 
 #define PARTICLES_NAMESPACE cyl_part
-#include "part/particles_impl.cuh"
+#include "part/particles2d_impl.cuh"

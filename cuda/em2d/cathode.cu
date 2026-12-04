@@ -184,7 +184,7 @@ void cathode_np_inject(
 template< edge::pos wall >
 __global__
 void cathode_inject(
-    part::particles_view const part,
+    part2d::particles_view const part,
     uint2 const ppc, int const n_new, float const d0,
     float const ufl, float3 const uth, uint2 const rnd_key, uint32_t const iter )
 {
@@ -323,7 +323,7 @@ inline void cathode_dep_seg(
 template< edge::pos wall >
 __global__
 void cathode_deposit(
-    part::particles_view const part,
+    part2d::particles_view const part,
     grid::tiled_view<float3> current,
     int const np_tile, float const q, float2 const qnx, float const rmotion )
 {

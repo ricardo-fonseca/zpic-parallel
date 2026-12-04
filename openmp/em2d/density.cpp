@@ -100,7 +100,7 @@ inline float2 cell_pos( unsigned const i0, unsigned const i1, double const dpcx,
  * @brief Global cell offset of the current tile
  * 
  */
-inline int2 tile_shift( part::particles_view const & part, int2 const tile_idx ) {
+inline int2 tile_shift( part2d::particles_view const & part, int2 const tile_idx ) {
     return make_int2(
         tile_idx.x * static_cast<int>( part.tile_dims.x ),
         tile_idx.y * static_cast<int>( part.tile_dims.y )
@@ -114,7 +114,7 @@ inline int2 tile_shift( part::particles_view const & part, int2 const tile_idx )
  * @param f     Function to call for each tile
  */
 template < class F >
-inline void for_each_tile( part::particles const & part, F && f ) {
+inline void for_each_tile( part2d::particles const & part, F && f ) {
     auto const ntiles = part.get_grid_ntiles();
     int const nx = ntiles.x;
     int const ny = ntiles.y;
@@ -142,7 +142,7 @@ void inject_uniform_mk1(
     int2 const tile_idx,
     bounds_2d<unsigned int> range,
     uint2 const ppc,
-    part::particles_view const part )
+    part2d::particles_view const part )
 {
     int2 const tile_dims = make_int2( part.tile_dims.x, part.tile_dims.y );
     int const tile_id = tile_idx.y * static_cast<int>( part.grid_ntiles.x ) + tile_idx.x;
@@ -198,7 +198,7 @@ void inject_uniform(
     int2 const tile_idx,
     bounds_2d<unsigned int> range,
     uint2 const ppc,
-    part::particles_view const part )
+    part2d::particles_view const part )
 {
     int2 const tile_dims = make_int2( part.tile_dims.x, part.tile_dims.y );
     int const tile_id = tile_idx.y * static_cast<int>( part.grid_ntiles.x ) + tile_idx.x;
@@ -248,7 +248,7 @@ void np_uniform(
     int2 const tile_idx,
     bounds_2d<unsigned int> range,
     uint2 const ppc,
-    part::particles_view const part,
+    part2d::particles_view const part,
     int * tile_np )
 {
     int2 const tile_dims = make_int2( part.tile_dims.x, part.tile_dims.y );
@@ -343,7 +343,7 @@ void inject_mask(
     mask_t const & mask,
     bounds_2d<unsigned int> range,
     const uint2 ppc,
-    part::particles_view const part )
+    part2d::particles_view const part )
 {
     int2 const tile_dims = make_int2( part.tile_dims.x, part.tile_dims.y );
     int const tile_id = tile_idx.y * static_cast<int>( part.grid_ntiles.x ) + tile_idx.x;
@@ -400,7 +400,7 @@ void np_mask(
     mask_t const & mask,
     bounds_2d<unsigned int> range,
     const uint2 ppc,
-    part::particles_view const part, int * tile_np )
+    part2d::particles_view const part, int * tile_np )
 {
     int2 const tile_dims = make_int2( part.tile_dims.x, part.tile_dims.y );
     int const tile_id = tile_idx.y * static_cast<int>( part.grid_ntiles.x ) + tile_idx.x;
@@ -434,7 +434,7 @@ void np_mask(
  * 
  */
 template < class mask_t >
-void inject_mask_all( part::particles & part, mask_t const & mask,
+void inject_mask_all( part2d::particles & part, mask_t const & mask,
     bounds_2d<unsigned int> const range, uint2 const ppc )
 {
     auto const view = part.view();
@@ -448,7 +448,7 @@ void inject_mask_all( part::particles & part, mask_t const & mask,
  * 
  */
 template < class mask_t >
-void np_mask_all( part::particles & part, mask_t const & mask,
+void np_mask_all( part2d::particles & part, mask_t const & mask,
     bounds_2d<unsigned int> const range, uint2 const ppc, int * np )
 {
     auto const view = part.view();
@@ -471,7 +471,7 @@ void np_mask_all( part::particles & part, mask_t const & mask,
  *                  units
  * @param range     Cell range in which to inject
  */
-void density::uniform::inject( part::particles & part, 
+void density::uniform::inject( part2d::particles & part, 
     uint2 const ppc, [[maybe_unused]] float2 const dx, [[maybe_unused]] float2 const ref,
     bounds_2d<unsigned int> range ) const
 {
@@ -501,7 +501,7 @@ void density::uniform::inject( part::particles & part,
  * @param range     Cell range in which to inject
  * @param np        (out) Number of particles to inject per tile
  */
-void density::uniform::np_inject( part::particles & part, 
+void density::uniform::np_inject( part2d::particles & part, 
     uint2 const ppc, [[maybe_unused]] float2 const dx, [[maybe_unused]] float2 const ref,
     bounds_2d<unsigned int> range, int * np ) const
 {
@@ -521,7 +521,7 @@ void density::uniform::np_inject( part::particles & part,
  *                  units
  * @param range     Cell range in which to inject
  */
-void density::step::inject( part::particles & part,
+void density::step::inject( part2d::particles & part,
     uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range ) const
 {    
     switch( dir ) {
@@ -549,7 +549,7 @@ void density::step::inject( part::particles & part,
  * @param range     Cell range in which to inject
  * @param np        (out) Number of particles to inject per tile
  */
-void density::step::np_inject( part::particles & part, 
+void density::step::np_inject( part2d::particles & part, 
     uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range,
     int * np ) const
 {
@@ -577,7 +577,7 @@ void density::step::np_inject( part::particles & part,
  *                  units
  * @param range     Cell range in which to inject
  */
-void density::slab::inject( part::particles & part,
+void density::slab::inject( part2d::particles & part,
     uint2 const ppc,float2 const dx, float2 const ref, bounds_2d<unsigned int> range ) const
 {
     switch( dir ) {
@@ -609,7 +609,7 @@ void density::slab::inject( part::particles & part,
  * @param range     Cell range in which to inject
  * @param np        (out) Number of particles to inject per tile
  */
-void density::slab::np_inject( part::particles & part, 
+void density::slab::np_inject( part2d::particles & part, 
     uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range,
     int * np ) const
 {
@@ -641,7 +641,7 @@ void density::slab::np_inject( part::particles & part,
  *                  units
  * @param range     Cell range in which to inject
  */
-void density::sphere::inject( part::particles & part,
+void density::sphere::inject( part2d::particles & part,
     uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range ) const
 {
     kernel::sphere_mask const mask {
@@ -664,7 +664,7 @@ void density::sphere::inject( part::particles & part,
  * @param range     Cell range in which to inject
  * @param np        (out) Number of particles to inject per tile
  */
-void density::sphere::np_inject( part::particles & part, 
+void density::sphere::np_inject( part2d::particles & part, 
     uint2 const ppc, float2 const dx, float2 const ref, bounds_2d<unsigned int> range,
     int * np ) const
 {
