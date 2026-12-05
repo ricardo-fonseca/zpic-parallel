@@ -93,9 +93,7 @@ inline constexpr int edge_ntiles( const int dir, const int3 ntiles ) {
  * @brief Position of the first edge tile of a given direction, relative to
  *        the start of the edge tiles
  * 
- * @note edge_tile_start( ndir, ntiles ) is the total number of edge tiles
- * 
- * @param dir       Direction index (0 to 27)
+ * @param dir       Direction index (0 to 26, not 13)
  * @param ntiles    Local number of tiles
  * @return int      Position of first edge tile
  */
@@ -260,10 +258,19 @@ inline constexpr int local_edge_tid( const int dir, int k, const int3 ntiles ) {
 
 /**
  * @brief Number of edge tiles (all directions)
+ *
+ * @param ntiles    Local number of tiles
+ * @return int      Number of edge tiles
  */
 __host__ __device__
 inline constexpr int msg_tiles( const uint3 ntiles ) {
-    return edge_tile_start( ndir, int3{ (int) ntiles.x, (int) ntiles.y, (int) ntiles.z } );
+    return  2 * ( ntiles.y * ntiles.z +         // x faces
+                  ntiles.x * ntiles.z +         // y faces
+                  ntiles.x * ntiles.y ) +       // z faces
+            4 * ( ntiles.x +                    // edges along x
+                  ntiles.y +                    // edges along y
+                  ntiles.z ) +                  // edges along z
+            8;                                  // corners
 }
 
 /**

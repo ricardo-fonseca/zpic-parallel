@@ -7,8 +7,6 @@
 #include "../util/memory.cuh"
 #include "../util/math.hpp"
 
-#include <cub/device/device_scan.cuh>
-
 #include "comms2d.hpp"
 
 namespace part2d {
@@ -84,11 +82,6 @@ class particle_sort {
     int neighbor[9];
 
     private:
-
-    /// @brief Temporary storage for the device-wide scan of the tile counts
-    void * scan_tmp;
-    /// @brief Size of scan_tmp (bytes)
-    size_t scan_tmp_bytes;
 
     /**
      * @brief Size of the per-tile counters buffer (new_np, nidx and npt)
@@ -184,15 +177,6 @@ class particle_sort {
             // Initialize messages
             recv.requests[dir] = send.requests[dir] = MPI_REQUEST_NULL;
         }
-
-        // Temporary storage for the device-wide scan of the tile counts,
-        // see update_tile_info()
-        scan_tmp_bytes = 0;
-        gpu::check_err(
-            cub::DeviceScan::ExclusiveSum( nullptr, scan_tmp_bytes, (int *) nullptr, (int *) nullptr,
-                                           part2d::all_tiles( ntiles ) ),
-            "Unable to get temporary storage size for tile offset scan" );
-        scan_tmp = gpu::device::malloc<char>( scan_tmp_bytes > 0 ? scan_tmp_bytes : 1 );
     }
 
     /**
@@ -200,8 +184,6 @@ class particle_sort {
      * 
      */
     ~particle_sort() {
-        gpu::device::free( (char *) scan_tmp );
-
         gpu::device::free( send.d_msg_np );
         gpu::device::free( recv.d_msg_np );
 
@@ -255,15 +237,6 @@ class particle_sort {
     void reset() {
         gpu::device::zero( new_np, counters_size() );
     }
-
-    /**
-     * @brief Temporary storage for the device-wide scan of the tile counts
-     *        (num_items = all_tiles), allocated on construction
-     * 
-     * @param bytes     (out) Size of the temporary storage (bytes)
-     * @return void*    Temporary storage (device memory)
-     */
-    void * get_scan_tmp( size_t & bytes ) const { bytes = scan_tmp_bytes; return scan_tmp; }
 
     /**
     * @brief Exchange number of particles in edge cells

@@ -9,7 +9,7 @@
 - [ ] Step 2: particles (`part3d`), tile sort and particle exchange
   - [x] 2a: edge tiles (27 directions), `bnd_check()`, tile counts and
         `update_tile_info()` (device-wide scan)
-  - [ ] 2b: tile sort, local only (`copy_out` / `copy_in` and `copy_sorted`)
+  - [x] 2b: tile sort, local only (`copy_out` / `copy_in` and `copy_sorted`)
   - [ ] 2c: particle exchange with up to 26 neighbors
   - [ ] 2d: generic version in `common/part` (`particles3d_impl.cuh`)
 - [ ] Step 3: fields (3D Yee), boundaries, filters, plane wave laser
@@ -34,6 +34,13 @@ periodic boundaries and several tile / guard cell layouts.
 stage of the tile sort (`bnd_check()`, `particle_sort::exchange_np()` and
 `update_tile_info()`) against a host calculation done on the global tile
 grid, also with non-periodic particle boundaries on a periodic partition.
+
+`test_tile_sort()` runs several tile sorts, moving all particles to a new
+cell before each one, alternating between the two sort paths (`copy_out()` /
+`copy_in()`, and `copy_sorted()` when the buffer must grow), and checks every
+local and edge tile against a host model of all particles. There is no
+particle exchange between nodes yet (step 2c): particles leaving the node
+end up in the edge tiles and are discarded.
 
 The 3D particle code is developed first in `part3d/`, with fixed
 quantities (`ix`, `x`, `u`), and will then be turned into the generic

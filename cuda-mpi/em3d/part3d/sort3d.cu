@@ -7,7 +7,6 @@
 
 #include "sort3d.hpp"
 
-#include <cub/device/device_scan.cuh>
 
 namespace kernel {
 
@@ -120,21 +119,9 @@ part3d::particle_sort::particle_sort( uint3 const ntiles, uint32_t const max_par
         // Initialize messages
         recv.requests[dir] = send.requests[dir] = MPI_REQUEST_NULL;
     }
-
-    // Temporary storage for the device-wide scan of the tile counts
-    // (local and edge tiles, plus one element for the total), see
-    // update_tile_info()
-    scan_tmp_bytes = 0;
-    gpu::check_err( 
-        cub::DeviceScan::ExclusiveSum( nullptr, scan_tmp_bytes, (int *) nullptr, (int *) nullptr, 
-                                       part3d::all_tiles( ntiles ) + 1 ),
-        "Unable to get temporary storage size for tile count scan" );
-    scan_tmp = gpu::device::malloc<char>( scan_tmp_bytes > 0 ? scan_tmp_bytes : 1 );
 }
 
 part3d::particle_sort::~particle_sort() {
-    gpu::device::free( (char *) scan_tmp );
-
     gpu::device::free( send.d_msg_np );
     gpu::device::free( recv.d_msg_np );
 

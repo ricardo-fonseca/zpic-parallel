@@ -68,9 +68,9 @@ struct particles_view {
     const uint3 tile_dims;
     /// @brief Start position of local tiles in global tile grid
     uint3 local_tile_start;
-    /// @brief Number of particles in tile [local + edge tiles + 1]
+    /// @brief Number of particles in tile [local + edge tiles]
     int * tile_np;
-    /// @brief Tile particle position on global array [local + edge tiles + 1]
+    /// @brief Tile particle position on global array [local + edge tiles]
     int * tile_offset;
 
     /// @brief Cell index inside the tile
@@ -120,9 +120,9 @@ class particles {
     const uint3 tile_dims;
     /// @brief Start position of local tiles in global tile grid
     uint3 local_tile_start;
-    /// @brief Number of particles in tile [local + edge tiles + 1]
+    /// @brief Number of particles in tile [local + edge tiles]
     int * tile_np;
-    /// @brief Tile particle position on global array [local + edge tiles + 1]
+    /// @brief Tile particle position on global array [local + edge tiles]
     int * tile_offset;
 
     /// @brief Cell index inside the tile
@@ -137,6 +137,12 @@ class particles {
 
     /// @brief Device variable for returning uint32 values
     gpu::device::var<uint32_t> dev_tmp_uint32;
+
+    /// @brief Temporary storage for the device-wide scan of the tile counts
+    ///        (see update_tile_info())
+    void * scan_tmp;
+    /// @brief Size of scan_tmp (bytes)
+    size_t scan_tmp_bytes;
 
     protected:
 
@@ -197,10 +203,12 @@ class particles {
         };
     }
 
-    /// @brief Tile particle offsets (device memory) [local + edge tiles + 1]
+    /// @brief Tile particle offsets (device memory) [local + edge tiles]
     int * get_tile_offset() const noexcept { return tile_offset; }
-    /// @brief Number of particles per tile (device memory) [local + edge tiles + 1]
+    /// @brief Number of particles per tile (device memory) [local + edge tiles]
     int * get_tile_np() const noexcept { return tile_np; }
+    /// @brief Temporary storage for the tile count scan (device memory), see update_tile_info()
+    void * get_scan_tmp( size_t & bytes ) const noexcept { bytes = scan_tmp_bytes; return scan_tmp; }
     /// @brief Tile size
     uint3 get_tile_dims() const noexcept { return tile_dims; }
     /// @brief Local number of tiles
@@ -245,7 +253,7 @@ class particles {
      * @brief Sets the number of particles in all tiles to 0
      */
     void zero_np() {
-        gpu::device::zero( tile_np, part3d::all_tiles( local_ntiles ) + 1 );
+        gpu::device::zero( tile_np, part3d::all_tiles( local_ntiles ) );
     }
 
     /**
@@ -304,6 +312,40 @@ class particles {
     void validate( std::string msg, int const over = 0 );
 
     /**
+     * @brief Moves particles to the correct tiles
+     *
+     * @note Particles are only expected to have moved no more than 1 tile
+     *       in each direction
+     *
+     * @note If the particle buffer is too small to hold all particles after
+     *       the sort (including `extra` space), the buffer is grown and all
+     *       particles are copied in a single pass (`copy_sorted()`, the
+     *       buffers of `*this` and `tmp` are swapped). Otherwise only the
+     *       particles that leave their tile (or need shifting) are moved
+     *       (`copy_out()` / `copy_in()`).
+     *
+     * @warning Step 2b (development version): there is no particle
+     *          exchange between nodes yet, particles leaving the local node
+     *          are discarded.
+     *
+     * @param tmp       Temporary particle buffer (same tile grid as *this)
+     * @param sort      Temporary sort data
+     * @param extra     (optional) Additional space to add to each local
+     *                  tile, leaving room for particles to be injected later
+     */
+    void tile_sort( particles & tmp, particle_sort & sort, const int * extra = nullptr );
+
+    /**
+     * @brief Moves particles to the correct tiles
+     *
+     * @warning Provided for debug only; temporary buffers are created and
+     *          destroyed on every call.
+     *
+     * @param extra     (optional) Additional space to add to each local tile
+     */
+    void tile_sort( const int * extra = nullptr );
+
+    /**
      * @brief Size of a single particle (all quantities), in bytes
      */
     __host__ __device__
@@ -342,10 +384,55 @@ void bnd_check( particles_view data, particle_sort_view sort, part3d::bnd_type c
  *
  * @param tmp       (out) Particle buffer that will hold the sorted data
  * @param sort      Sort data
+ * @param dev_np    (tmp) Device variable used to return the total
+ * @param scan_tmp  (tmp) Temporary storage for the scan
+ * @param scan_bytes Size of scan_tmp (bytes), as returned by
+ *                  cub::DeviceScan::ExclusiveSum() for the number of local
+ *                  and edge tiles (see particles::get_scan_tmp())
  * @param extra     (optional) Additional space for each local tile, e.g. for
  *                  particles to be injected later
  * @return uint32_t Total number of particles (local and edge tiles)
  */
-uint32_t update_tile_info( particles_view tmp, particle_sort & sort, const int * extra = nullptr );
+uint32_t update_tile_info( particles_view tmp, particle_sort & sort, 
+    gpu::device::var<uint32_t> & dev_np, void * scan_tmp, size_t scan_bytes,
+    const int * extra = nullptr );
+
+/**
+ * @brief   Copies particles leaving their tile (and particles that need to
+ *          be shifted) to the temporary buffer
+ *
+ * @note    Particles leaving the local node go to the edge tiles of `tmp`.
+ *          Requires bnd_check() and update_tile_info( tmp, ... ).
+ *
+ * @param data      Particle data
+ * @param tmp       Temporary particle buffer (has new offsets)
+ * @param sort      Sort data
+ * @param local_bnd Local node boundary types
+ */
+void copy_out( particles_view data, particles_view tmp, const particle_sort_view sort,
+    part3d::bnd_type const local_bnd );
+
+/**
+ * @brief   Copies particles from the temporary buffer into their final
+ *          positions in the particle buffer, after copy_out()
+ *
+ * @param data      Particle data
+ * @param tmp       Temporary particle buffer
+ */
+void copy_in( particles_view data, particles_view tmp );
+
+/**
+ * @brief   Copies all particles to their correct tiles in another buffer
+ *
+ * @note    Requires bnd_check() and update_tile_info( tmp, ... ). Particles
+ *          leaving the local node go to the edge tiles of `tmp`.
+ *
+ * @param data      Particle data
+ * @param tmp       Temporary particle buffer (has new offsets)
+ * @param sort      Sort data
+ * @param local_bnd Local node boundary types
+ */
+void copy_sorted( particles_view data, particles_view tmp, const particle_sort_view sort,
+    part3d::bnd_type const local_bnd );
 
 }

@@ -274,6 +274,28 @@ inline constexpr int local_edge_tid( const int dir, const int k, const int2 ntil
 }
 
 /**
+ * @brief Position of a local tile within the edge tiles of a given
+ *        direction (inverse of `local_edge_tid()`)
+ *
+ * @details Edge tiles are ordered along the shared boundary: by y for
+ *          directions 3 and 5, by x for directions 1 and 7. Corners
+ *          (directions 0, 2, 6, 8) have a single tile.
+ *
+ * @note `coords` must be a local tile on the side(s) of the local tile grid
+ *       facing direction `dir`
+ *
+ * @param coords    Local tile coordinates
+ * @param dir       Direction (0-8, not 4)
+ * @return int      Position within the direction's edge tiles
+ */
+__host__ __device__
+inline constexpr int edge_index( const int2 coords, const int dir ) {
+    if ( dir == 3 || dir == 5 ) return coords.y;    // x boundary
+    if ( dir == 1 || dir == 7 ) return coords.x;    // y boundary
+    return 0;                                       // corners
+}
+
+/**
  * @brief Total number of edge tiles
  * 
  * @param ntiles    Local number of tiles (x,y)

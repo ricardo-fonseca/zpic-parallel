@@ -262,13 +262,16 @@ void tile_info_total( int * const __restrict__ np, int const * const __restrict_
  * 
  * @note The number of particles in each tile is set to 0
  * 
- * @note Uses a device-wide scan (cub::DeviceScan::ExclusiveSum), with the
- *       temporary storage held by the sort object. The tile counts are
- *       stored temporarily in tmp.tile_np.
+ * @note Uses a device-wide scan (cub::DeviceScan::ExclusiveSum). The tile
+ *       counts are stored temporarily in tmp.tile_np.
  * 
  * @param tmp           (out) Temp. Particle buffer
  * @param sort          (in) Sort data, after bnd_check()
  * @param dev_np        (tmp) Device variable used to return the total
+ * @param scan_tmp      (tmp) Temporary storage for the scan
+ * @param scan_bytes    Size of scan_tmp (bytes), as returned by
+ *                      cub::DeviceScan::ExclusiveSum() for the number of
+ *                      tiles
  * @param extra         (in) Additional particles per tile (optional)
  * @return uint32_t     (out) Total number of particles (including additional ones)
  */
@@ -276,6 +279,7 @@ uint32_t update_tile_info(
     particles_view tmp, 
     part2d::particle_sort & sort,
     gpu::device::var<uint32_t> & dev_np,
+    void * const scan_tmp, size_t scan_bytes,
     const int * __restrict__ extra = nullptr ) {
 
     const int ntiles = part2d::grid_tiles( tmp.grid_ntiles );
@@ -290,8 +294,6 @@ uint32_t update_tile_info(
     kernel::tile_counts <<< grid, block >>> ( count, sort.view().new_np, extra, ntiles );
 
     // Device-wide exclusive scan
-    size_t scan_bytes;
-    void * scan_tmp = sort.get_scan_tmp( scan_bytes );
     gpu::check_err(
         cub::DeviceScan::ExclusiveSum( scan_tmp, scan_bytes, count, tmp.tile_offset, ntiles ),
         "Tile offset scan failed" );
@@ -946,7 +948,7 @@ void particles::tile_sort( particles & tmp, part2d::particle_sort & sort, const 
     bnd_check ( view(), sort.view(), periodic );
 
     // Get new offsets, including new particles that will be injected (if any)
-    auto total_np = update_tile_info ( tmp.view(), sort, dev_tmp_uint32, extra );
+    auto total_np = update_tile_info ( tmp.view(), sort, dev_tmp_uint32, scan_tmp, scan_tmp_bytes, extra );
 
     if ( total_np > max_part || total_np > tmp.max_part ) { 
 

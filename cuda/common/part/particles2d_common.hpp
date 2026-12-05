@@ -62,6 +62,8 @@
 #include "../util/math.hpp"
 #include "../util/error.hpp"
 
+#include <cub/device/device_scan.cuh>
+
 #include "part_tiles2d.cuh"
 #include "sort2d.hpp"
 
@@ -307,6 +309,12 @@ class particles {
     /// @brief Device variable for returning uint32 values
     gpu::device::var<uint32_t> dev_tmp_uint32;
 
+    /// @brief Temporary storage for the device-wide scan of the tile counts
+    ///        (see update_tile_info())
+    void * scan_tmp;
+    /// @brief Size of scan_tmp (bytes)
+    size_t scan_tmp_bytes;
+
     protected:
 
     /// @brief Periodic boundaries (x,y)
@@ -348,6 +356,13 @@ class particles {
         gpu::device::zero( tile_np, bsize );
         gpu::device::zero( tile_offset, bsize );
 
+        // Temporary storage for the device-wide scan of the tile counts
+        scan_tmp_bytes = 0;
+        gpu::check_err(
+            cub::DeviceScan::ExclusiveSum( nullptr, scan_tmp_bytes, (int *) nullptr, (int *) nullptr, (int) bsize ),
+            "Unable to get temporary storage size for tile offset scan" );
+        scan_tmp = gpu::device::malloc<char>( scan_tmp_bytes > 0 ? scan_tmp_bytes : 1 );
+
         // Particle data - cell
         ix = gpu::device::malloc<int2>( max_part );
         // Particle data - remaining quantities
@@ -364,6 +379,7 @@ class particles {
 
         gpu::device::free( tile_offset );
         gpu::device::free( tile_np );
+        gpu::device::free( (char *) scan_tmp );
     }
 
     particles( const particles & ) = delete;

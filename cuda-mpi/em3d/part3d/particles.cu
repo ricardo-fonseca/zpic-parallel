@@ -24,6 +24,10 @@ namespace part3d {
 constexpr int opt_bnd_check_block        = 512;
 constexpr int opt_bnd_check_min_blocks   = 2048;
 
+constexpr int opt_copy_out_block         = 1024;
+constexpr int opt_copy_in_block          = 1024;
+constexpr int opt_copy_sorted_block      = 512;
+
 // -----------------------------------------------------------------------------
 // particles class
 // -----------------------------------------------------------------------------
@@ -65,14 +69,21 @@ particles::particles( const uint3 global_ntiles, const uint3 tile_dims, const ui
     // Get local number of tiles and position on tile grid
     parallel.grid_local( global_ntiles, local_ntiles, local_tile_start );
 
-    // Tile information: local tiles, edge tiles and 1 extra element (total)
-    const size_t bsize = part3d::all_tiles( local_ntiles ) + 1;
+    // Tile information: local and edge tiles
+    const size_t bsize = part3d::all_tiles( local_ntiles );
     tile_np     = gpu::device::malloc<int>( bsize );
     tile_offset = gpu::device::malloc<int>( bsize );
 
     // Initially empty
     gpu::device::zero( tile_np, bsize );
     gpu::device::zero( tile_offset, bsize );
+
+    // Temporary storage for the device-wide scan of the tile counts
+    scan_tmp_bytes = 0;
+    gpu::check_err(
+        cub::DeviceScan::ExclusiveSum( nullptr, scan_tmp_bytes, (int *) nullptr, (int *) nullptr, (int) bsize ),
+        "Unable to get temporary storage size for tile offset scan" );
+    scan_tmp = gpu::device::malloc<char>( scan_tmp_bytes > 0 ? scan_tmp_bytes : 1 );
 
     // Particle data
     ix = gpu::device::malloc<int3>( max_part );
@@ -89,6 +100,7 @@ particles::~particles() {
     gpu::device::free( ix );
     gpu::device::free( tile_offset );
     gpu::device::free( tile_np );
+    gpu::device::free( (char *) scan_tmp );
 }
 
 void particles::update_local_bnd() {
@@ -455,48 +467,81 @@ void bnd_check(
 /**
  * @brief Initializes the tile counts for update_tile_info()
  *
- * @param count     (out) Tile counts [nall + 1]
- * @param new_np    New number of particles per tile (local and edge tiles)
- * @param extra     Extra space per local tile (or nullptr)
- * @param nlocal    Number of local tiles
- * @param nall      Number of local and edge tiles
+ * @details For each local tile the count is the new number of particles
+ *          (from this node), plus the extra space (optional), plus the
+ *          particles coming from other nodes. Edge tiles get the number of
+ *          outgoing particles.
+ *
+ *          Incoming particles are gathered: each local tile on the edge of
+ *          the local tile grid reads the counts of the incoming edge tiles
+ *          that map onto it (up to 7: 3 faces, 3 edges and 1 corner), so no
+ *          atomics are needed and this can be done in a single pass.
+ *
+ * @note    Requires the counts for directions with no neighbor to be 0 in
+ *          recv_buffer (see particle_sort::exchange_np())
+ *
+ * @param count         (out) Tile counts [nall]
+ * @param new_np        New number of particles per tile (local and edge tiles)
+ * @param recv_buffer   Number of incoming particles per edge tile
+ * @param extra         Extra space per local tile (or nullptr)
+ * @param ntiles        Local number of tiles
+ * @param nall          Number of local and edge tiles
  */
 __global__
 void tile_counts( int * const __restrict__ count, int const * const __restrict__ new_np,
-    int const * const __restrict__ extra, int const nlocal, int const nall ) {
+    int const * const __restrict__ recv_buffer, int const * const __restrict__ extra, 
+    int3 const ntiles, int const nall ) {
 
-    for( int i = blockIdx.x * blockDim.x + threadIdx.x; i <= nall; i += gridDim.x * blockDim.x ) {
-        int n = 0;
-        if ( i < nall ) {
-            n = new_np[i];
-            if ( extra != nullptr && i < nlocal ) n += extra[i];
+    const int nlocal = ntiles.x * ntiles.y * ntiles.z;
+
+    for( int i = blockIdx.x * blockDim.x + threadIdx.x; i < nall; i += gridDim.x * blockDim.x ) {
+        int n = new_np[i];
+
+        if ( i < nlocal ) {
+            if ( extra != nullptr ) n += extra[i];
+
+            // Particles coming from other nodes (edge of local tile grid only)
+            const int3 c = part3d::tile_coords( i, ntiles );
+            const bool xl = ( c.x == 0 ), xu = ( c.x == ntiles.x - 1 );
+            const bool yl = ( c.y == 0 ), yu = ( c.y == ntiles.y - 1 );
+            const bool zl = ( c.z == 0 ), zu = ( c.z == ntiles.z - 1 );
+
+            if ( xl || xu || yl || yu || zl || zu ) {
+                for( int dz = -1; dz <= 1; dz++ ) {
+                    if ( ( dz < 0 && ! zl ) || ( dz > 0 && ! zu ) ) continue;
+                    for( int dy = -1; dy <= 1; dy++ ) {
+                        if ( ( dy < 0 && ! yl ) || ( dy > 0 && ! yu ) ) continue;
+                        for( int dx = -1; dx <= 1; dx++ ) {
+                            if ( ( dx < 0 && ! xl ) || ( dx > 0 && ! xu ) ) continue;
+                            if ( dx == 0 && dy == 0 && dz == 0 ) continue;
+                            const int dir = part3d::edge_dir_shift( dx, dy, dz );
+                            n += recv_buffer[ part3d::edge_tile_start( dir, ntiles ) +
+                                              part3d::edge_index( c, dir, ntiles ) ];
+                        }
+                    }
+                }
+            }
         }
         count[i] = n;
     }
 }
 
 /**
- * @brief Adds the number of particles coming from other nodes to the tile
- *        counts
+ * @brief Gets the total number of particles after the scan and sets the
+ *        number of particles in each tile to 0
  *
- * @note Launch with one block per direction (27)
- *
- * @param count         (in/out) Tile counts
- * @param recv_buffer   Number of incoming particles per edge tile
- * @param ntiles        Local number of tiles
+ * @param np        (in/out) Tile counts (before the scan), set to 0
+ * @param offset    (in) Tile offsets (exclusive scan of np)
+ * @param size      Number of tiles
+ * @param dev_np    (out) Total number of particles
  */
 __global__
-void incoming_counts( int * const __restrict__ count, int const * const __restrict__ recv_buffer,
-    int3 const ntiles ) {
+void tile_info_total( int * const __restrict__ np, int const * const __restrict__ offset,
+    int const size, uint32_t * const __restrict__ dev_np ) {
 
-    const int dir   = blockIdx.x;
-    const int start = part3d::edge_tile_start( dir, ntiles );
-    const int size  = part3d::edge_ntiles( dir, ntiles );
-
-    for( int k = gpu::block::thread_rank(); k < size; k += gpu::block::num_threads() ) {
-        const int n = recv_buffer[ start + k ];
-        // Corner / edge tiles may receive particles from several directions
-        if ( n > 0 ) gpu::device::atomic_fetch_add( & count[ part3d::local_edge_tid( dir, k, ntiles ) ], n );
+    for( int i = blockIdx.x * blockDim.x + threadIdx.x; i < size; i += gridDim.x * blockDim.x ) {
+        if ( i == size - 1 ) dev_np[0] = offset[i] + np[i];
+        np[i] = 0;
     }
 }
 
@@ -512,40 +557,488 @@ void bnd_check( particles_view data, particle_sort_view sort, part3d::bnd_type c
     kernel::bnd_check <<< grid, block >>> ( data, sort, local_bnd );
 }
 
-uint32_t update_tile_info( particles_view tmp, particle_sort & sort, const int * extra ) {
+uint32_t update_tile_info( particles_view tmp, particle_sort & sort, 
+    gpu::device::var<uint32_t> & dev_np, void * scan_tmp, size_t scan_bytes, const int * extra ) {
 
-    const int nlocal = part3d::local_tiles( tmp.local_ntiles );
     const int nall   = part3d::all_tiles( tmp.local_ntiles );
     const int3 nt    = make_int3( tmp.local_ntiles.x, tmp.local_ntiles.y, tmp.local_ntiles.z );
 
-    // Use tmp.tile_np to hold the tile counts
+    // Tile counts are stored in tmp.tile_np, these are set to 0 below
     int * const count = tmp.tile_np;
 
-    // Counts from bnd_check() and extra space
-    {
-        const int block = 256;
-        const int grid  = std::min( ( nall + 1 + block - 1 ) / block, 4096 );
-        kernel::tile_counts <<< grid, block >>> ( count, sort.view().new_np, extra, nlocal, nall );
+    const int block = 256;
+    const int grid  = std::min( ( nall + block - 1 ) / block, 4096 );
+
+    // Counts from bnd_check(), extra space and particles coming from other nodes
+    kernel::tile_counts <<< grid, block >>> ( count, sort.view().new_np, sort.recv.buffer, extra, nt, nall );
+
+    // Device-wide exclusive scan
+    gpu::check_err(
+        cub::DeviceScan::ExclusiveSum( scan_tmp, scan_bytes, count, tmp.tile_offset, nall ),
+        "Tile offset scan failed" );
+
+    // Get total and set the number of particles to 0
+    kernel::tile_info_total <<< grid, block >>> ( count, tmp.tile_offset, nall, dev_np.ptr() );
+
+    return dev_np.get();
+}
+
+namespace kernel {
+
+/**
+ * @brief Copies outgoing particles to the temporary buffer
+ * 
+ * @details One block per local tile (blockIdx.x is the tile id).
+ * 
+ *          Particles leaving the tile are copied to the temporary buffer,
+ *          into the (currently empty) tile that will hold them after the
+ *          sort. Particles leaving the local node go to the edge tiles of
+ *          `tmp`, particles crossing a non-communicating, non-periodic
+ *          boundary are dropped.
+ * 
+ *          Holes left by outgoing particles in the first `n0` positions
+ *          (`n0` being the number of particles staying in the tile) are
+ *          filled with particles staying in the tile, taken from the end of
+ *          the tile.
+ * 
+ *          If the position / limits of the tile data in the main buffer
+ *          change, particles staying in the tile that would end up in
+ *          invalid positions are also copied to the temporary buffer
+ *          ("shifted").
+ * 
+ * @param part      (in/out) Particle data
+ * @param tmp       (out) Temporary particle buffer (has new offsets)
+ * @param sort      (in) Sort data (new number of particles per tile,
+ *                  indices of particles leaving the tile, etc.)
+ * @param local_bnd (in) Information on local node boundaries
+ */
+__global__ __launch_bounds__(opt_copy_out_block)
+void copy_out( 
+    particles_view part, 
+    particles_view tmp,
+    const particle_sort_view sort,
+    const part3d::bnd_type local_bnd )
+{
+    const int3 ntiles = make_int3( part.local_ntiles.x, part.local_ntiles.y, part.local_ntiles.z );
+    const int3 lim    = make_int3( part.tile_dims.x, part.tile_dims.y, part.tile_dims.z );
+
+    /// @brief [shared] offsets in target buffer, for each of the 27 target tiles
+    __shared__ int _dir_offset[ ndir ];
+
+    /// @brief [shared] index of particle used to fill hole
+    __shared__ int _c;
+
+    const int  tile_id  = blockIdx.x;
+    const int3 tile_idx = part3d::tile_coords( tile_id, ntiles );
+
+    int const old_offset         = part.tile_offset[ tile_id ];
+    int const * __restrict__ npt = &sort.npt[ ndir * tile_id ];
+
+    int3 const * __restrict__ ix = &part.ix[ old_offset ];
+
+    int const * __restrict__ idx = &sort.idx[ old_offset ];
+    int const nidx               = sort.nidx[ tile_id ];
+
+    int const new_offset = tmp.tile_offset[ tile_id ];
+    int const new_np     = sort.new_np[ tile_id ];
+
+    // Number of particles staying in tile
+    const int n0 = npt[ local_dir ];
+
+    // Number of particles staying in the tile that need to be copied to temp
+    // memory because the tile position in memory has shifted
+    int nshift;
+    if ( new_offset >= old_offset ) {
+        // Buffer has shifted right, copy particles left behind to end of buffer
+        nshift = new_offset - old_offset;
+    } else {
+        // Buffer has shifted left, attempt to fill initial space with particles
+        // coming from other tiles, use additional particles from end of buffer
+        // if needed
+        nshift = ( old_offset + n0 ) - ( new_offset + new_np );
+        if ( nshift < 0 ) nshift = 0;
+    }
+    
+    // At most n0 particles will be shifted
+    if ( nshift > n0 ) nshift = n0;
+
+    // Reserve space in the tmp array for shifted particles
+    if ( gpu::block::thread_rank() == 0 ) {
+        _dir_offset[ local_dir ] = new_offset + 
+            gpu::device::atomic_fetch_add( & tmp.tile_np[ tile_id ], nshift );
+        
+        // First candidate to fill holes
+        _c = n0;
     }
 
-    // Particles coming from other nodes
-    kernel::incoming_counts <<< ndir, 64 >>> ( count, sort.recv.buffer, nt );
+    // Reserve space in the tmp array for outgoing particles
+    for( int i = gpu::block::thread_rank(); i < ndir; i += gpu::block::num_threads() ) {
+        if ( i != local_dir ) {
+            int off = -1;
+            const int n = npt[ i ];
+            if ( n > 0 ) {
+                int dx, dy, dz;
+                part3d::edge_shift_dir( i, dx, dy, dz );
+                const int3 target = make_int3( tile_idx.x + dx, tile_idx.y + dy, tile_idx.z + dz );
+                const int target_tid = part3d::tid_coords( target, ntiles, local_bnd );
 
-    // Exclusive scan; the last element (count = 0) gives the total
-    size_t scan_bytes;
-    void * scan_tmp = sort.get_scan_tmp( scan_bytes );
-    gpu::check_err(
-        cub::DeviceScan::ExclusiveSum( scan_tmp, scan_bytes, count, tmp.tile_offset, nall + 1 ),
-        "Tile count scan failed" );
+                // If valid target tile reserve space on tmp. array, otherwise
+                // offset is left as invalid (-1) and particles will be dropped
+                if ( target_tid >= 0 ) {
+                    off = tmp.tile_offset[ target_tid ] + 
+                          gpu::device::atomic_fetch_add( & tmp.tile_np[ target_tid ], n );
+                }
+            }
+            _dir_offset[i] = off;
+        } 
+    }
 
-    // Get total number of particles
-    int total;
-    gpu::device::memcpy_tohost( &total, &tmp.tile_offset[ nall ], 1 );
+    gpu::block::sync();
 
-    // Set the number of particles to 0
-    gpu::device::zero( tmp.tile_np, nall + 1 );
+    // Copy particles moving away from tile and fill holes
+    for( int i = gpu::block::thread_rank(); i < nidx; i += gpu::block::num_threads() ) {
+        
+        const int k = idx[i];
 
-    return total;
+        particle_t p = part.load( old_offset + k );
+        
+        const int xcross = ( p.ix.x >= lim.x ) - ( p.ix.x < 0 );
+        const int ycross = ( p.ix.y >= lim.y ) - ( p.ix.y < 0 );
+        const int zcross = ( p.ix.z >= lim.z ) - ( p.ix.z < 0 );
+
+        const int dir = part3d::edge_dir_shift( xcross, ycross, zcross );
+
+        // Check if particle crossed into a valid neighbor
+        if ( _dir_offset[dir] >= 0 ) {        
+
+            // _dir_offset[] includes the offset in the global tmp particle buffer
+            const int l = gpu::block::atomic_fetch_add( & _dir_offset[dir], 1 );
+
+            // Correct positions - ix is ok for new tile
+            p.ix.x -= xcross * lim.x;
+            p.ix.y -= ycross * lim.y;
+            p.ix.z -= zcross * lim.z;
+
+            tmp.store( l, p );
+        }
+
+        // Fill hole if needed
+        if ( k < n0 ) {
+            int c, invalid;
+
+            do {
+                c = gpu::block::atomic_fetch_add( &_c, 1 );
+                const int3 ic = ix[c];
+                invalid = ( ic.x < 0 ) || ( ic.x >= lim.x ) || 
+                          ( ic.y < 0 ) || ( ic.y >= lim.y ) ||
+                          ( ic.z < 0 ) || ( ic.z >= lim.z );
+            } while (invalid);
+
+            part.store( old_offset + k, part.load( old_offset + c ) );
+        }
+    }
+
+    gpu::block::sync();
+
+    // At this point all particles up to n0 are correct
+
+    // Copy particles that need to be shifted
+    // We've reserved space for nshift particles earlier
+    const int new_idx = _dir_offset[ local_dir ];
+
+    if ( new_offset >= old_offset ) {
+        // Copy from beginning of buffer
+        for( int i = gpu::block::thread_rank(); i < nshift; i += gpu::block::num_threads() ) {
+            tmp.store( new_idx + i, part.load( old_offset + i ) );
+        }
+
+    } else {
+        // Copy from end of buffer
+        const int old_idx = n0 - nshift;
+        for( int i = gpu::block::thread_rank(); i < nshift; i += gpu::block::num_threads() ) {
+            tmp.store( new_idx + i, part.load( old_offset + old_idx + i ) );
+        }
+    }
+
+    // Store current number of local particles
+    // These are already in the correct position in global buffer
+    if ( gpu::block::thread_rank() == 0 ) {
+        part.tile_np[ tile_id ] = n0 - nshift;
+    }
+}
+
+/**
+ * @brief Copies incoming particles from the temporary buffer to the main
+ *        buffer
+ * 
+ * @note One block per local tile. After this kernel the local tiles of the
+ *       main buffer are fully sorted (particles from other nodes are added
+ *       later).
+ * 
+ * @param data      (in/out) Main particle data
+ * @param tmp       (in) Temporary particle data
+ */
+__global__ __launch_bounds__(opt_copy_in_block)
+void copy_in(
+    particles_view data,
+    particles_view tmp )
+{
+    const int tile_id = blockIdx.x;
+
+    const int old_offset = data.tile_offset[ tile_id ];
+    const int old_np     = data.tile_np[ tile_id ];
+
+    const int new_offset = tmp.tile_offset[ tile_id ];
+    const int tmp_np     = tmp.tile_np[ tile_id ];
+
+    // Notice that we are already working with the new offset
+
+    if ( new_offset >= old_offset ) {
+
+        // Add particles to the end of the buffer
+        for( int i = gpu::block::thread_rank(); i < tmp_np; i += gpu::block::num_threads() ) {
+            data.store( new_offset + old_np + i, tmp.load( new_offset + i ) );
+        }
+
+    } else {
+
+        // Add particles to the beginning of buffer
+        int np0 = old_offset - new_offset;
+        if ( np0 > tmp_np ) np0 = tmp_np;
+        
+        for( int i = gpu::block::thread_rank(); i < np0; i += gpu::block::num_threads() ) {
+            data.store( new_offset + i, tmp.load( new_offset + i ) );
+        }
+
+        // If any particles left, add particles to the end of the buffer
+        for( int i = np0 + gpu::block::thread_rank(); i < tmp_np; i += gpu::block::num_threads() ) {
+            data.store( new_offset + old_np + i, tmp.load( new_offset + i ) );
+        }
+    }
+
+    gpu::block::sync();
+
+    // Store the new offset and number of particles
+    if ( gpu::block::thread_rank() == 0 ) {
+        data.tile_np[ tile_id ]     = old_np + tmp_np;
+        data.tile_offset[ tile_id ] = new_offset;
+    }
+}
+
+/**
+ * @brief Copies all particles to their correct tiles in another buffer, in
+ *        a single pass
+ *
+ * @details One block per local tile (blockIdx.x is the tile id). Every
+ *          particle in the tile is read once and written once to its final
+ *          position in `tmp`:
+ *
+ *          - Space for each of the 27 possible destinations (including the
+ *            tile itself) is reserved up front in `tmp` with a single global
+ *            atomic per destination, using the counts from `bnd_check()`
+ *            (`sort.npt`).
+ *          - Particles staying in the tile get their position using a
+ *            warp-aggregated reservation (ballot + popc), so there is only
+ *            1 shared memory atomic per warp, and particles from the same
+ *            warp are stored contiguously and in their original order.
+ *          - Particles leaving the tile use a shared memory atomic per
+ *            particle. Their cell index is corrected for the new tile.
+ *            Particles leaving the node are stored in the edge tiles of
+ *            `tmp`, exactly as in `copy_out()`. Particles crossing a
+ *            non-communicating, non-periodic boundary are dropped.
+ *
+ *          The source buffer is not modified, and `sort.idx` / `sort.nidx`
+ *          are not used.
+ *
+ * @note    Requires a 1D block whose size is a multiple of the warp size.
+ *
+ * @param data      (in)  Particle data
+ * @param tmp       (out) Temporary particle buffer (has new offsets, and
+ *                  tile_np set to 0)
+ * @param sort      (in)  Sort data (number of particles moving in each
+ *                  direction)
+ * @param local_bnd (in)  Information on local node boundaries
+ */
+__global__ __launch_bounds__(opt_copy_sorted_block)
+void copy_sorted( 
+    particles_view data,
+    particles_view tmp,
+    const particle_sort_view sort,
+    const part3d::bnd_type local_bnd )
+{
+    static_assert( opt_copy_sorted_block % gpu::warp_size == 0, 
+        "copy_sorted block size must be a multiple of the warp size" );
+    
+    const int3 ntiles    = make_int3( data.local_ntiles.x, data.local_ntiles.y, data.local_ntiles.z );
+    const int3 tile_dims = make_int3( data.tile_dims.x, data.tile_dims.y, data.tile_dims.z );
+
+    /// @brief [shared] offsets in target buffer, for each of the 27 target tiles
+    __shared__ int _dir_offset[ ndir ];
+
+    const int  tile_id  = blockIdx.x;
+    const int3 tile_idx = part3d::tile_coords( tile_id, ntiles );
+
+    const int offset = data.tile_offset[ tile_id ];
+    const int np     = data.tile_np[ tile_id ];
+
+    /// @brief Number of particles moving in each direction (npt[local_dir] is staying)
+    const int * __restrict__ npt = &sort.npt[ ndir * tile_id ];
+
+    // Reserve space on new buffer for all 27 directions (including local_dir)
+    for( int i = gpu::block::thread_rank(); i < ndir; i += gpu::block::num_threads() ) {
+        const int n = npt[i];
+        int off = -1;
+        if ( n > 0 ) {
+            int dx, dy, dz;
+            part3d::edge_shift_dir( i, dx, dy, dz );
+            const int3 target = make_int3( tile_idx.x + dx, tile_idx.y + dy, tile_idx.z + dz );
+            const int target_tid = part3d::tid_coords( target, ntiles, local_bnd );
+
+            // If valid target tile reserve space on tmp. array, otherwise
+            // offset is left as invalid (-1) and particles will be dropped
+            if ( target_tid >= 0 ) {
+                off = tmp.tile_offset[ target_tid ] + 
+                      gpu::device::atomic_fetch_add( & tmp.tile_np[ target_tid ], n );
+            }
+        }
+        _dir_offset[i] = off;
+    }
+
+    gpu::block::sync();
+
+    const int      lane        = gpu::warp::thread_rank();
+    // mask with all lanes < current lane set to 1
+    const unsigned lanemask_lt = ( 1u << lane ) - 1;
+
+    // Note: the loop bound is uniform across the block so that all warp
+    // lanes are always active for the gpu::warp::ballot / __shfl_sync calls
+    for( int i0 = 0; i0 < np; i0 += gpu::block::num_threads() ) {
+        const int i = i0 + gpu::block::thread_rank();
+        const bool valid = ( i < np );
+
+        particle_t p;
+        int xcross = 0, ycross = 0, zcross = 0;
+        
+        if ( valid ) {
+            p = data.load( offset + i );
+            xcross = ( p.ix.x >= tile_dims.x ) - ( p.ix.x < 0 );
+            ycross = ( p.ix.y >= tile_dims.y ) - ( p.ix.y < 0 );
+            zcross = ( p.ix.z >= tile_dims.z ) - ( p.ix.z < 0 );
+        }
+
+        const bool stay = valid && ( xcross == 0 ) && ( ycross == 0 ) && ( zcross == 0 );
+
+        // Particles staying in tile - warp aggregated reservation
+        const unsigned mask = gpu::warp::ballot( stay );
+        if ( mask ) {   // warp uniform - all lanes will be active
+            int base = 0;
+            if ( lane == 0 ) 
+                base = gpu::block::atomic_fetch_add( &_dir_offset[ local_dir ], __popc( mask ) );
+
+            const int l = __shfl_sync( gpu::full_mask, base, 0 ) + __popc( mask & lanemask_lt );
+
+            if ( stay ) tmp.store( l, p );
+        }
+
+        // Particles leaving the tile
+        if ( valid && ! stay ) {
+            const int dir = part3d::edge_dir_shift( xcross, ycross, zcross );
+
+            // Check if particle crossed into a valid neighbor
+            if ( _dir_offset[dir] >= 0 ) {
+
+                // _dir_offset[] includes the offset in the global tmp particle buffer
+                const int l = gpu::block::atomic_fetch_add( & _dir_offset[dir], 1 );
+
+                // Correct positions - ix is ok for new tile
+                p.ix.x -= xcross * tile_dims.x;
+                p.ix.y -= ycross * tile_dims.y;
+                p.ix.z -= zcross * tile_dims.z;
+
+                tmp.store( l, p );
+            }
+        }
+    }
+}
+
+} // namespace kernel
+
+void copy_out( particles_view data, particles_view tmp, const particle_sort_view sort,
+    const part3d::bnd_type local_bnd )
+{
+    dim3 grid( part3d::local_tiles( data.local_ntiles ) );
+    auto block = opt_copy_out_block;
+    kernel::copy_out <<< grid, block >>> ( data, tmp, sort, local_bnd );
+}
+
+void copy_in( particles_view data, particles_view tmp )
+{
+    dim3 grid( part3d::local_tiles( data.local_ntiles ) );
+    auto block = opt_copy_in_block;
+    kernel::copy_in <<< grid, block >>> ( data, tmp );
+}
+
+void copy_sorted( particles_view data, particles_view tmp, const particle_sort_view sort,
+    const part3d::bnd_type local_bnd )
+{
+    dim3 grid( part3d::local_tiles( data.local_ntiles ) );
+    auto block = opt_copy_sorted_block;
+    kernel::copy_sorted <<< grid, block >>> ( data, tmp, sort, local_bnd );
+}
+
+void particles::tile_sort( particles & tmp, particle_sort & sort, const int * extra ) {
+
+    // Reset sort data
+    sort.reset();
+
+    // Get new number of particles per tile
+    bnd_check( view(), sort.view(), local_bnd );
+
+    // Step 2b: no particle exchange between nodes yet. The incoming counts
+    // (sort.recv.buffer) are left at 0, so update_tile_info() leaves no
+    // room for particles from other nodes. Particles leaving the node are
+    // placed in the edge tiles of tmp, and then discarded.
+
+    // Get new offsets, including new particles that will be injected (if any)
+    const uint32_t total_np = update_tile_info( tmp.view(), sort, dev_tmp_uint32, scan_tmp, scan_tmp_bytes, extra );
+
+    if ( total_np > max_part || total_np > tmp.max_part ) { 
+
+        // Grow tmp particle buffer (tile_offset / tile_np are preserved)
+        tmp.grow_buffer( total_np );
+
+        // Copy all particles to correct tiles in tmp buffer. Particles
+        // leaving the node are placed in the edge tiles of tmp
+        copy_sorted( view(), tmp.view(), sort.view(), local_bnd );
+
+        // Swap buffers, *this now holds the sorted data and new tile info
+        swap_buffers( *this, tmp );
+
+        // Grow tmp particle buffer for future use (old data is discarded)
+        tmp.grow_buffer( max_part );
+
+        // sort.idx is indexed by particle buffer position, so it must also
+        // be able to hold max_part values for the next bnd_check()
+        sort.check_buffer( max_part );
+
+    } else {
+        // Copy outgoing particles (and particles needing shifting) to staging area
+        copy_out( view(), tmp.view(), sort.view(), local_bnd );
+
+        // Copy local particles from staging area into final positions in particle buffer
+        copy_in( view(), tmp.view() );
+    }
+
+    // For debug only, remove from production code
+    // validate( "after tile_sort" );
+}
+
+void particles::tile_sort( const int * extra ) {
+    // Create temporary buffers
+    particles tmp( global_ntiles, tile_dims, max_part, parallel, periodic );
+    particle_sort sort( local_ntiles, max_part, parallel, periodic );
+
+    tile_sort( tmp, sort, extra );
 }
 
 }

@@ -88,12 +88,6 @@ class particle_sort {
     /// @brief Neighbor ranks
     int neighbor[ndir];
 
-    /// @brief Temporary storage for the device-wide scan (see update_tile_info())
-    void * scan_tmp;
-
-    /// @brief Size of scan_tmp (bytes)
-    size_t scan_tmp_bytes;
-
     private:
 
     /**
@@ -211,12 +205,6 @@ class particle_sort {
      * @brief Neighbor rank for a direction (-1 if none)
      */
     int get_neighbor( int const dir ) const { return neighbor[ dir ]; }
-
-    /**
-     * @brief Temporary storage for the device-wide scan of the tile counts
-     *        (num_items = local + edge tiles + 1), allocated on construction
-     */
-    void * get_scan_tmp( size_t & bytes ) const { bytes = scan_tmp_bytes; return scan_tmp; }
 };
 
 }
