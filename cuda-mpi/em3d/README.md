@@ -12,15 +12,16 @@
   - [x] 2b: tile sort, local only (`copy_out` / `copy_in` and `copy_sorted`)
   - [x] 2c: particle exchange with up to 26 neighbors
   - [x] 2d: generic version in `common/part` (`particles3d_impl.cuh`)
-- [ ] Step 3: fields (3D Yee), boundaries, filters, plane wave laser
+- [x] Step 3: fields (3D Yee), boundaries, filters, plane wave laser
   - [x] 3a: 3D Yee solver (`em3d::emf`), periodic boundaries only
   - [x] 3b: PEC / PMC / open (`none`) boundaries on all 6 faces
   - [x] `emf::update_gc()` (guard cells after direct field changes)
   - [x] 3c: digital filters (`em3d::filter`, binomial / compensated, along
         any combination of x, y, z)
-  - [ ] 3d: plane wave laser
+  - [x] 3d: plane wave laser (`em3d::laser::plane_wave`)
 - [ ] Step 4: species (push, current deposition), current, charge
 - [ ] Step 5: moving window, focused Gaussian laser, cathode
+  - [x] Gaussian laser (`em3d::laser::gaussian`)
 - [ ] Step 6: diagnostics
 
 ## Building and running the tests
@@ -82,6 +83,25 @@ are compared with the mode times the exact transfer function, and the
 results must be bit-identical for all partitions and tile sizes.
 `test_tiled3d()` also checks the separable kernels against 1D passes (exact
 integer arithmetic, asymmetric kernel).
+
+`test_laser()` adds a plane wave laser (propagating along x) and compares all
+E and B values, guard cells included, with a host model in double precision
+(a plane wave uniform in y and z reduces the 3D Yee scheme to the 1D scheme),
+right after `laser::pulse::add()` and after advancing the fields. It covers
+periodic boundaries (the pulse wraps around), PEC / PMC walls along y and z
+(with a compatible polarization), PEC / PMC walls along x (the pulse
+overlaps the upper wall when added and reflects from it) and open x
+boundaries, filter levels 0 to 2, and must give bit-identical results for
+all partitions and tile sizes.
+
+`test_gaussian()` adds a Gaussian laser and compares the fields with a host
+model of `laser::gaussian::add()` in double precision (transverse fields,
+longitudinal components from `lon_x()`, filter): all values inside the tiles
+and on the PEC / PMC wall nodes (including the free values on upper PMC
+walls). It also checks that the discrete div E and div B are 0 after the
+laser is added and after advancing the fields, with open, periodic and PEC /
+PMC boundaries (the beam close to the upper walls), and that the results are
+bit-identical for all partitions and tile sizes.
 
 `test_tiled_grid()` (3D version of em2ds `test_tiled_grid()`) sets every tile
 to its global index, exchanges guard cells, shifts the grid left by 10 cells

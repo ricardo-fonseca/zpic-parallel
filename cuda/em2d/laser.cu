@@ -397,9 +397,8 @@ namespace kernel {
 /**
  * @brief Gaussian beam transverse profile and phase
  * 
- * @note The amplitude factor (W0/W)^(1/2) corresponds to 2D slab geometry,
- *       but the Gouy phase atan(z/z0) is the 3D value (the 2D value is
- *       0.5 * atan(z/z0)). This is kept as in the original code.
+ * @note 2D (slab) Gaussian beam: amplitude factor (W0/W)^(1/2) and Gouy
+ *       phase 0.5 * atan(z/z0) (the 3D values are W0/W and atan(z/z0)).
  * 
  * @param p     Gaussian beam parameters
  * @param z     Distance from focal plane

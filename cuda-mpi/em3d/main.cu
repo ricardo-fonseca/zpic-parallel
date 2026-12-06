@@ -35,6 +35,7 @@
 
 #include "emf.hpp"
 #include "filter.hpp"
+#include "laser.hpp"
 
 /// @brief Number of failed checks on the local process
 static int nerr = 0;
@@ -2096,6 +2097,595 @@ int test_filter() {
     return test_result( __func__, nconfig );
 }
 
+/**
+ * @brief Host model of a plane wave laser along x (1D Yee scheme)
+ *
+ * @details A plane wave along x, uniform in y and z, is an exact solution of
+ *          the 3D Yee scheme that reduces to the 1D scheme for the pair
+ *          ( Et, Bt ), with Ey = cos(pol) Et, Ez = sin(pol) Et,
+ *          By = - sin(pol) Bt, Bz = cos(pol) Bt (Et at x = i Δx, Bt at
+ *          x = (i+1/2) Δx). All other components are 0. The model follows
+ *          the operations done by laser::pulse::add() (launch on the interior
+ *          and first upper guard cell, compensated filter along x with the
+ *          upper guard cell extension, guard cell / boundary update) and
+ *          emf::advance() (B/2, E, B/2 on the extended ranges, then guard cell
+ *          / boundary update), in double precision.
+ */
+struct laser_line {
+    int n;
+    em3d::emf::bc::type lo, up;
+    std::vector<double> Et, Bt;     // index i + 2, i in [-2, n+1]
+
+    double & e( int i ) { return Et[ i + 2 ]; }
+    double & b( int i ) { return Bt[ i + 2 ]; }
+
+    bool periodic() const { return lo == em3d::emf::bc::periodic; }
+
+    /// @brief Guard cell update and boundary conditions (emf::update_gc())
+    void update_gc() {
+        using bc = em3d::emf::bc;
+        if ( periodic() ) {
+            for( int g : { -2, -1 } ) { e(g) = e(g+n); b(g) = b(g+n); }
+            for( int g : { n, n+1 } ) { e(g) = e(g-n); b(g) = b(g-n); }
+            return;
+        }
+        // Tangential E / B images (Et, Bt are tangential to x walls)
+        if ( lo == bc::pec ) { e(0) = 0; e(-1) = - e(1); b(-1) =   b(0); }
+        if ( lo == bc::pmc ) {           e(-1) =   e(1); b(-1) = - b(0); }
+        if ( up == bc::pec ) { e(n) = 0; e(n+1) = - e(n-1); b(n) =   b(n-1); b(n+1) =   b(n-2); }
+        if ( up == bc::pmc ) {           e(n+1) =   e(n-1); b(n) = - b(n-1); b(n+1) = - b(n-2); }
+    }
+
+    /// @brief Laser envelope (see laser::kernel::lon_env())
+    static double env( em3d::laser::envelope const & p, double const x ) {
+        if ( x > p.start ) return 0;
+        if ( x > p.start - p.rise ) { double const e = std::sin( M_PI_2 * ( x - p.start ) / p.rise ); return e*e; }
+        if ( x > p.start - ( p.rise + p.flat ) ) return 1;
+        if ( x > p.start - ( p.rise + p.flat + p.fall ) ) {
+            double const e = std::sin( M_PI_2 * ( x - ( p.start - p.rise - p.flat - p.fall ) ) / p.fall ); return e*e;
+        }
+        return 0;
+    }
+
+    /// @brief One 3 point filter pass [a,b,c] on f (see filter::compensated)
+    void kernel3( std::vector<double> & f, double const a, double const bb, double const c ) {
+        std::vector<double> g( f );
+        auto at = [&]( int i ) { return f[ i + 2 ]; };
+        int const imax = periodic() ? n : n + 1;
+        if ( periodic() ) { f[ 1 ] = f[ n + 1 ]; f[ n + 2 ] = f[ 2 ]; }
+        for( int i = 0; i < imax; i++ ) g[ i + 2 ] = a * at( i - 1 ) + bb * at( i ) + c * at( i + 1 );
+        f = g;
+    }
+
+    /// @brief laser::pulse::add() on zero fields
+    laser_line( int const n, em3d::emf::bc::type const lo, em3d::emf::bc::type const up,
+        em3d::laser::pulse const & laser, double const dx ) :
+        n( n ), lo( lo ), up( up ), Et( n + 4, 0. ), Bt( n + 4, 0. ) {
+
+        em3d::laser::envelope const p = laser.get_envelope();
+        double const k = laser.omega0, amp = laser.omega0 * laser.a0;
+
+        // Interior and first upper guard cell (overwritten if periodic)
+        for( int i = 0; i <= n; i++ ) {
+            e(i) = amp * env( p, i * dx ) * std::cos( k * i * dx );
+            b(i) = amp * env( p, ( i + 0.5 ) * dx ) * std::cos( k * ( i + 0.5 ) * dx );
+        }
+        if ( periodic() ) { e(n) = e(0); b(n) = b(0); }
+
+        // Compensated filter along x (non-periodic guard cells stay 0)
+        if ( laser.filter > 0 ) {
+            for( unsigned f = 0; f < laser.filter; f++ ) {
+                kernel3( Et, 0.25, 0.5, 0.25 );
+                kernel3( Bt, 0.25, 0.5, 0.25 );
+            }
+            double const a = -0.25 * laser.filter, bb = 1 + 0.5 * laser.filter;
+            kernel3( Et, a, bb, a );
+            kernel3( Bt, a, bb, a );
+        }
+        update_gc();
+    }
+
+    /// @brief emf::advance()
+    void advance( double const dt_dx ) {
+        using bc = em3d::emf::bc;
+        for( int i = -1; i <= n; i++ ) b(i) -= 0.5 * dt_dx * ( e(i+1) - e(i) );
+        for( int i = 0; i <= n + 1; i++ ) e(i) -= dt_dx * ( b(i) - b(i-1) );
+        if ( lo == bc::pec ) e(0) = 0;
+        if ( up == bc::pec ) e(n) = 0;
+        for( int i = -1; i <= n; i++ ) b(i) -= 0.5 * dt_dx * ( e(i+1) - e(i) );
+        update_gc();
+    }
+};
+
+/// @brief Laser test configuration (see test_laser())
+struct laser_config {
+    char const * name;
+    em3d::emf::bc_type bc;
+    float start, fwhm;
+    float cos_pol, sin_pol, polarization;
+    unsigned filter;
+    int niter;
+};
+
+/**
+ * @brief Tests the plane wave laser, single configuration
+ *
+ * @details Adds a plane wave laser to zero fields, and compares all E and B
+ *          values (including guard cells) with the host model (laser_line)
+ *          after the laser is added, and after `niter` iterations.
+ *
+ * @return  Checksum of the final fields (inside the tiles)
+ */
+uint64_t test_laser_config( uint3 const pdims, uint3 const tile_dims, uint3 const gdims,
+    double3 const box, laser_config const & c, double & max_err ) {
+
+    int3 const periodic = make_int3( c.bc.x.lower == em3d::emf::bc::periodic,
+                                     c.bc.y.lower == em3d::emf::bc::periodic,
+                                     c.bc.z.lower == em3d::emf::bc::periodic );
+    mpi::cart3d parallel( pdims, periodic );
+    uint3 const ntiles = make_uint3( gdims.x / tile_dims.x, gdims.y / tile_dims.y, gdims.z / tile_dims.z );
+
+    float3 const fbox = make_float3( box.x, box.y, box.z );
+    float3 const dx   = make_float3( box.x / gdims.x, box.y / gdims.y, box.z / gdims.z );
+    double const dt   = 0.95 * em3d::emf::courant( dx );
+
+    em3d::emf emf( ntiles, tile_dims, fbox, dt, parallel );
+    emf.set_bc( c.bc );
+
+    em3d::laser::plane_wave laser;
+    laser.start  = c.start;
+    laser.fwhm   = c.fwhm;
+    laser.a0     = 1.0;
+    laser.omega0 = 4.0;
+    laser.cos_pol = c.cos_pol;
+    laser.sin_pol = c.sin_pol;
+    laser.polarization = c.polarization;
+    laser.filter = c.filter;
+
+    laser.add( emf );
+
+    laser_line line( gdims.x, c.bc.x.lower, c.bc.x.upper, laser, dx.x );
+    float2 const pol = laser.get_polarization();
+    double const amp = laser.omega0 * laser.a0;
+
+    double err = 0;
+    uint64_t checksum = 0;
+    auto compare = [&]( bool const final ) {
+        for( int q = 0; q < 2; q++ ) {
+            visit_all( q == 0 ? * emf.E : * emf.B, [&]( float3 const & val, int gi, int gj, int gl, bool inner ) {
+                double ref[3];
+                if ( q == 0 ) { double const f = line.e( gi ); ref[0] = 0; ref[1] = pol.x * f; ref[2] =   pol.y * f; }
+                else          { double const f = line.b( gi ); ref[0] = 0; ref[1] = - pol.y * f; ref[2] = pol.x * f; }
+                float const v3[3] = { val.x, val.y, val.z };
+                for( int k = 0; k < 3; k++ ) err = std::max( err, std::abs( v3[k] - ref[k] ) / amp );
+                if ( final && inner ) {
+                    uint64_t const gidx = ( static_cast<uint64_t>( gl ) * gdims.y + gj ) * gdims.x + gi;
+                    for( int k = 0; k < 3; k++ ) {
+                        uint32_t bits; std::memcpy( &bits, &v3[k], 4 );
+                        checksum ^= hash64( ( gidx * 8 + 3 * q + k ) ^ ( static_cast<uint64_t>( bits ) << 40 ) ^ ( static_cast<uint64_t>( bits ) * 0x2545F4914F6CDD1DULL ) );
+                    }
+                }
+            });
+        }
+    };
+
+    compare( false );
+    double const err0 = err;
+    for( int n = 0; n < c.niter; n++ ) {
+        emf.advance();
+        line.advance( dt / dx.x );
+    }
+    err = 0;
+    compare( true );
+    err = std::max( err, err0 );
+
+    MPI_Allreduce( MPI_IN_PLACE, &err, 1, MPI_DOUBLE, MPI_MAX, parallel.get_comm() );
+    MPI_Allreduce( MPI_IN_PLACE, &checksum, 1, MPI_UINT64_T, MPI_BXOR, parallel.get_comm() );
+
+    double e0 = err0;
+    MPI_Allreduce( MPI_IN_PLACE, &e0, 1, MPI_DOUBLE, MPI_MAX, parallel.get_comm() );
+    CHECK( err < 1e-5, "%s: max. error vs. host model %g (after add() %g) (pdims %u,%u,%u tile %u,%u,%u)",
+        c.name, err, e0, pdims.x, pdims.y, pdims.z, tile_dims.x, tile_dims.y, tile_dims.z );
+    max_err = std::max( max_err, err );
+
+    return checksum;
+}
+
+/**
+ * @brief Tests the plane wave laser on all partitions, for several tile
+ *        sizes
+ *
+ * @details See test_laser_config(). Configurations include periodic
+ *          boundaries (with the pulse wrapping around), PEC / PMC walls along
+ *          y and z (with a polarization compatible with the walls, so that
+ *          the plane wave is still an exact solution), PEC / PMC walls along
+ *          x (with the pulse overlapping the upper PMC wall when added, and
+ *          reflecting from it) and open x boundaries; filter levels 0, 1 and
+ *          2, and the polarization given by angle or by cos / sin. The final
+ *          fields must be bit-identical for all partitions and tile sizes.
+ */
+int test_laser() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    using bc = em3d::emf::bc;
+    uint3   const gdims = make_uint3( 48, 12, 12 );
+    double3 const box   = double3{ 4.8, 1.2, 1.2 };
+    uint3   const tiles[] = { make_uint3( 4, 4, 3 ), make_uint3( 6, 3, 4 ) };
+
+    auto make_bc = []( bc::type xl, bc::type xu, bc::type yl, bc::type yu, bc::type zl, bc::type zu ) {
+        em3d::emf::bc_type b;
+        b.x.lower = xl; b.x.upper = xu;
+        b.y.lower = yl; b.y.upper = yu;
+        b.z.lower = zl; b.z.upper = zu;
+        return b;
+    };
+
+    laser_config const configs[] = {
+        { "periodic, pol. 0.3",       make_bc( bc::periodic, bc::periodic, bc::periodic, bc::periodic, bc::periodic, bc::periodic ),
+            3.6, 1.2, 0, 0, 0.3, 1, 40 },
+        { "y pec, z pmc, pol. y",     make_bc( bc::periodic, bc::periodic, bc::pec, bc::pec, bc::pmc, bc::pmc ),
+            3.6, 1.2, 0, 0, 0.0, 0, 40 },
+        { "y pmc, z pec, pol. z",     make_bc( bc::periodic, bc::periodic, bc::pmc, bc::pmc, bc::pec, bc::pec ),
+            3.6, 1.2, 0, 1, 0.0, 2, 40 },
+        { "x pec/pmc, pol. 0.3",      make_bc( bc::pec, bc::pmc, bc::periodic, bc::periodic, bc::periodic, bc::periodic ),
+            5.0, 1.2, 0, 0, 0.3, 1, 40 },
+        { "x pmc/pec, pol. 0.3",      make_bc( bc::pmc, bc::pec, bc::periodic, bc::periodic, bc::periodic, bc::periodic ),
+            5.0, 1.2, 0, 0, 0.3, 2, 40 },
+        { "x none, pol. 0.3",         make_bc( bc::none, bc::none, bc::periodic, bc::periodic, bc::periodic, bc::periodic ),
+            3.0, 1.0, 0, 0, 0.3, 1, 10 },
+    };
+
+    for( auto const & c : configs ) {
+        uint64_t ref = 0;
+        bool have_ref = false;
+        int n = 0;
+        double max_err = 0;
+        for_all_partitions( [&]( uint3 const dims ) {
+            for( auto const & td : tiles ) {
+                if ( gdims.x / td.x < dims.x || gdims.y / td.y < dims.y || gdims.z / td.z < dims.z ) continue;
+                uint64_t const cs = test_laser_config( dims, td, gdims, box, c, max_err );
+                if ( ! have_ref ) { ref = cs; have_ref = true; }
+                CHECK( cs == ref, "%s: fields not bit-identical to the first configuration (pdims %u,%u,%u tile %u,%u,%u)",
+                    c.name, dims.x, dims.y, dims.z, td.x, td.y, td.z );
+                n++;
+            }
+        });
+        if ( mpi::rank() == 0 ) printf( "  %-28s %3d configurations, max. rel. error %.2e\n", c.name, n, max_err );
+        nconfig += n;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Host model of laser::gaussian::add() (double precision)
+ *
+ * @details Follows the operations done on the temporary laser grids:
+ *          transverse fields set on the interior and first upper guard cell
+ *          (see laser::kernel::gaussian()), guard cell update (periodic
+ *          directions only, since the global grid is modeled), longitudinal
+ *          components (lon_x(), on all rows including the first upper y / z
+ *          guard cells), and the compensated filter along x with the upper
+ *          guard cell extension.
+ */
+struct gaussian_model {
+    int n[3];
+    bool periodic[3];
+    std::vector<double> f[6];   // Ex, Ey, Ez, Bx, By, Bz; index -1 .. n+1 on each axis
+
+    size_t id( int i, int j, int k ) const {
+        return ( ( k + 1 ) * (size_t) ( n[1] + 3 ) + ( j + 1 ) ) * ( n[0] + 3 ) + ( i + 1 );
+    }
+    double & at( int c, int i, int j, int k ) { return f[c][ id( i, j, k ) ]; }
+
+    /// @brief Guard cell update along periodic directions (copy_to_gc())
+    void wrap() {
+        for( int a = 0; a < 3; a++ ) {
+            if ( ! periodic[a] ) continue;
+            for( int c = 0; c < 6; c++ )
+            for( int k = -1; k <= n[2] + 1; k++ ) for( int j = -1; j <= n[1] + 1; j++ ) for( int i = -1; i <= n[0] + 1; i++ ) {
+                int g[3] = { i, j, k };
+                if ( g[a] >= 0 && g[a] < n[a] ) continue;
+                int s[3] = { i, j, k };
+                s[a] = ( g[a] + n[a] ) % n[a];
+                at( c, i, j, k ) = at( c, s[0], s[1], s[2] );
+            }
+        }
+    }
+
+    static double gauss( em3d::laser::gaussian const & p, double const z, double const r2 ) {
+        double const z0   = p.omega0 * p.W0 * p.W0 / 2;
+        double const curv = 0.5 * r2 * z / ( z0*z0 + z*z );
+        double const rWl2 = z0*z0 / ( z0*z0 + z*z );
+        return std::sqrt( rWl2 ) * std::exp( - r2 * rWl2 / ( p.W0 * p.W0 ) ) *
+               std::cos( p.omega0 * ( z + curv ) - std::atan2( z, z0 ) );
+    }
+
+    void kernel3_x( double const a, double const b, double const c ) {
+        for( int q : { 0, 1, 2, 3, 4, 5 } ) {
+            std::vector<double> g( f[q] );
+            for( int k = 0; k <= n[2]; k++ ) for( int j = 0; j <= n[1]; j++ ) for( int i = 0; i <= n[0]; i++ )
+                g[ id( i, j, k ) ] = a * at( q, i-1, j, k ) + b * at( q, i, j, k ) + c * at( q, i+1, j, k );
+            f[q] = g;
+        }
+        wrap();
+    }
+
+    gaussian_model( uint3 const gdims, int3 const per, em3d::laser::gaussian const & p, double3 const dx ) {
+        n[0] = gdims.x; n[1] = gdims.y; n[2] = gdims.z;
+        periodic[0] = per.x; periodic[1] = per.y; periodic[2] = per.z;
+        for( auto & v : f ) v.assign( (size_t) ( n[0] + 3 ) * ( n[1] + 3 ) * ( n[2] + 3 ), 0. );
+
+        em3d::laser::envelope const env = p.get_envelope();
+        float2 const pol = p.get_polarization();
+        double const amp = p.omega0 * p.a0;
+
+        // Transverse fields, interior and first upper guard cell
+        for( int k = 0; k <= n[2]; k++ ) for( int j = 0; j <= n[1]; j++ ) for( int i = 0; i <= n[0]; i++ ) {
+            double const x = i * dx.x, x_2 = ( i + 0.5 ) * dx.x;
+            double const y = j * dx.y - p.axis.x, y_2 = ( j + 0.5 ) * dx.y - p.axis.x;
+            double const z = k * dx.z - p.axis.y, z_2 = ( k + 0.5 ) * dx.z - p.axis.y;
+            double const le = amp * laser_line::env( env, x ), le_2 = amp * laser_line::env( env, x_2 );
+            at( 1, i, j, k ) = + le   * gauss( p, x - p.focus,   y_2*y_2 + z*z   ) * pol.x;
+            at( 2, i, j, k ) = + le   * gauss( p, x - p.focus,   y*y   + z_2*z_2 ) * pol.y;
+            at( 4, i, j, k ) = - le_2 * gauss( p, x_2 - p.focus, y*y   + z_2*z_2 ) * pol.y;
+            at( 5, i, j, k ) = + le_2 * gauss( p, x_2 - p.focus, y_2*y_2 + z*z   ) * pol.x;
+        }
+        wrap();
+
+        // Longitudinal components
+        double const dx_dy = dx.x / dx.y, dx_dz = dx.x / dx.z;
+        // Bx also on the upper x wall node if x is not periodic
+        int const imax = periodic[0] ? n[0] - 1 : n[0];
+        for( int k = 0; k <= n[2]; k++ ) for( int j = 0; j <= n[1]; j++ ) {
+            double sE = 0, sB = 0;
+            for( int i = imax; i >= 0; i-- ) {
+                if ( i < n[0] ) {
+                    sE += dx_dy * ( at( 1, i+1, j, k ) - at( 1, i+1, j-1, k ) ) + dx_dz * ( at( 2, i+1, j, k ) - at( 2, i+1, j, k-1 ) );
+                    at( 0, i, j, k ) = sE;
+                }
+                if ( j < n[1] && k < n[2] ) {
+                    sB += dx_dy * ( at( 4, i, j+1, k ) - at( 4, i, j, k ) ) + dx_dz * ( at( 5, i, j, k+1 ) - at( 5, i, j, k ) );
+                    at( 3, i, j, k ) = sB;
+                }
+            }
+        }
+        wrap();
+
+        // Compensated filter along x
+        if ( p.filter > 0 ) {
+            for( unsigned q = 0; q < p.filter; q++ ) kernel3_x( 0.25, 0.5, 0.25 );
+            double const a = -0.25 * p.filter, b = 1 + 0.5 * p.filter;
+            kernel3_x( a, b, a );
+        }
+    }
+};
+
+/// @brief Gaussian laser test configuration (see test_gaussian())
+struct gaussian_config {
+    char const * name;
+    em3d::emf::bc_type bc;
+    float start, fwhm, W0, focus;
+    float2 axis;
+    float cos_pol, sin_pol, polarization;
+    unsigned filter;
+    int niter;
+};
+
+/**
+ * @brief Tests the Gaussian laser, single configuration
+ *
+ * @details Adds a Gaussian laser to zero fields and compares the values with
+ *          the host model (gaussian_model): all values inside the tiles, and
+ *          the values on the PEC / PMC wall nodes (0 for E tangential / B
+ *          normal on PEC walls, the laser value for E tangential / B normal
+ *          on PMC walls, including the free values on the first upper guard
+ *          cell). Also checks that the discrete div E and div B are 0 (away
+ *          from the walls) after add() and after `niter` iterations.
+ *
+ * @return  Checksum of the final fields (inside the tiles)
+ */
+uint64_t test_gaussian_config( uint3 const pdims, uint3 const tile_dims, uint3 const gdims,
+    double3 const box, gaussian_config const & c, double & max_err, double & max_div ) {
+
+    int3 const periodic = make_int3( c.bc.x.lower == em3d::emf::bc::periodic,
+                                     c.bc.y.lower == em3d::emf::bc::periodic,
+                                     c.bc.z.lower == em3d::emf::bc::periodic );
+    mpi::cart3d parallel( pdims, periodic );
+    uint3 const ntiles = make_uint3( gdims.x / tile_dims.x, gdims.y / tile_dims.y, gdims.z / tile_dims.z );
+
+    float3 const fbox = make_float3( box.x, box.y, box.z );
+    float3 const dx   = make_float3( box.x / gdims.x, box.y / gdims.y, box.z / gdims.z );
+    double const dt   = 0.95 * em3d::emf::courant( dx );
+
+    em3d::emf emf( ntiles, tile_dims, fbox, dt, parallel );
+    emf.set_bc( c.bc );
+
+    em3d::laser::gaussian laser;
+    laser.start  = c.start;
+    laser.fwhm   = c.fwhm;
+    laser.a0     = 1.0;
+    laser.omega0 = 4.0;
+    laser.W0     = c.W0;
+    laser.focus  = c.focus;
+    laser.axis   = c.axis;
+    laser.cos_pol = c.cos_pol;
+    laser.sin_pol = c.sin_pol;
+    laser.polarization = c.polarization;
+    laser.filter = c.filter;
+
+    laser.add( emf );
+
+    gaussian_model model( gdims, periodic, laser, double3{ dx.x, dx.y, dx.z } );
+    double const amp = laser.omega0 * laser.a0;
+
+    using bc = em3d::emf::bc;
+    int const gd[3] = { (int) gdims.x, (int) gdims.y, (int) gdims.z };
+    bc::type const lo[3] = { c.bc.x.lower, c.bc.y.lower, c.bc.z.lower };
+    bc::type const up[3] = { c.bc.x.upper, c.bc.y.upper, c.bc.z.upper };
+    auto wall = []( bc::type t ) { return t == bc::pec || t == bc::pmc; };
+
+    // Expected value of component c of field q (0 - E, 1 - B) at global cell
+    // g, returns false if the value is not checked (guard cells other than
+    // wall nodes, image values)
+    auto expected = [&]( int const q, int const comp, int const g[3], double & val ) {
+        bool zero = false;
+        for( int a = 0; a < 3; a++ ) {
+            bool const lower_node = ( g[a] == 0     && wall( lo[a] ) );
+            bool const upper_node = ( g[a] == gd[a] && wall( up[a] ) );
+            if ( g[a] < 0 || g[a] > gd[a] || ( g[a] == gd[a] && ! upper_node ) ) return false;
+            if ( lower_node || upper_node ) {
+                // Components on the wall plane: E tangential, B normal
+                bool const on_wall = ( q == 0 ) ? ( comp != a ) : ( comp == a );
+                if ( ! on_wall ) {
+                    if ( upper_node ) return false;     // image value
+                    continue;
+                }
+                bc::type const t = lower_node ? lo[a] : up[a];
+                if ( t == bc::pec ) zero = true;
+            }
+        }
+        val = zero ? 0 : model.at( 3 * q + comp, g[0], g[1], g[2] );
+        return true;
+    };
+
+    double err = 0;
+    for( int q = 0; q < 2; q++ ) {
+        visit_all( q == 0 ? * emf.E : * emf.B, [&]( float3 const & v, int gi, int gj, int gl, bool ) {
+            int const g[3] = { gi, gj, gl };
+            float const v3[3] = { v.x, v.y, v.z };
+            for( int comp = 0; comp < 3; comp++ ) {
+                double ref;
+                if ( expected( q, comp, g, ref ) ) err = std::max( err, std::abs( v3[comp] - ref ) / amp );
+            }
+        });
+    }
+
+    // Discrete divergence (global fields, gathered on all ranks)
+    size_t const ncell = (size_t) gd[0] * gd[1] * gd[2];
+    std::vector<double> glob( 6 * ncell );
+    auto div = [&]( ) {
+        std::fill( glob.begin(), glob.end(), 0. );
+        for( int q = 0; q < 2; q++ ) {
+            visit_all( q == 0 ? * emf.E : * emf.B, [&]( float3 const & v, int gi, int gj, int gl, bool inner ) {
+                if ( ! inner ) return;
+                size_t const id = ( (size_t) gl * gd[1] + gj ) * gd[0] + gi;
+                glob[ ( 3 * q + 0 ) * ncell + id ] = v.x;
+                glob[ ( 3 * q + 1 ) * ncell + id ] = v.y;
+                glob[ ( 3 * q + 2 ) * ncell + id ] = v.z;
+            });
+        }
+        MPI_Allreduce( MPI_IN_PLACE, glob.data(), glob.size(), MPI_DOUBLE, MPI_SUM, parallel.get_comm() );
+        auto F = [&]( int q, int i, int j, int k ) { return glob[ q * ncell + ( (size_t) k * gd[1] + j ) * gd[0] + i ]; };
+        // Cells next to lower walls are skipped (div B there uses the normal
+        // B on the wall, set to 0 on PEC walls), and so are the cells next
+        // to the lower x boundary affected by the filter (the filter reads 0
+        // beyond the boundary, while Ex / Bx may be non-zero behind the
+        // pulse, see lon_x())
+        int const i0 = 3 + c.filter;
+        double d = 0;
+        for( int k = 2; k < gd[2] - 1; k++ ) for( int j = 2; j < gd[1] - 1; j++ ) for( int i = i0; i < gd[0] - 1; i++ ) {
+            // div E at node (i,j,k), div B at cell center (i-1/2, j-1/2, k-1/2)
+            double const dE = ( F(0,i,j,k) - F(0,i-1,j,k) ) / dx.x + ( F(1,i,j,k) - F(1,i,j-1,k) ) / dx.y +
+                              ( F(2,i,j,k) - F(2,i,j,k-1) ) / dx.z;
+            double const dB = ( F(3,i,j-1,k-1) - F(3,i-1,j-1,k-1) ) / dx.x + ( F(4,i-1,j,k-1) - F(4,i-1,j-1,k-1) ) / dx.y +
+                              ( F(5,i-1,j-1,k) - F(5,i-1,j-1,k-1) ) / dx.z;
+            d = std::max( d, std::max( std::abs( dE ), std::abs( dB ) ) * dx.x / amp );
+        }
+        return d;
+    };
+
+    double dv = div();
+    for( int n = 0; n < c.niter; n++ ) emf.advance();
+    dv = std::max( dv, div() );
+
+    uint64_t checksum = 0;
+    for( int q = 0; q < 2; q++ ) {
+        visit_all( q == 0 ? * emf.E : * emf.B, [&]( float3 const & v, int gi, int gj, int gl, bool inner ) {
+            if ( ! inner ) return;
+            float const v3[3] = { v.x, v.y, v.z };
+            uint64_t const gidx = ( static_cast<uint64_t>( gl ) * gdims.y + gj ) * gdims.x + gi;
+            for( int k = 0; k < 3; k++ ) {
+                uint32_t bits; std::memcpy( &bits, &v3[k], 4 );
+                checksum ^= hash64( ( gidx * 8 + 3 * q + k ) ^ ( static_cast<uint64_t>( bits ) << 40 ) ^ ( static_cast<uint64_t>( bits ) * 0x2545F4914F6CDD1DULL ) );
+            }
+        });
+    }
+
+    MPI_Allreduce( MPI_IN_PLACE, &err, 1, MPI_DOUBLE, MPI_MAX, parallel.get_comm() );
+    MPI_Allreduce( MPI_IN_PLACE, &checksum, 1, MPI_UINT64_T, MPI_BXOR, parallel.get_comm() );
+
+    CHECK( err < 1e-5, "%s: max. error vs. host model %g (pdims %u,%u,%u tile %u,%u,%u)",
+        c.name, err, pdims.x, pdims.y, pdims.z, tile_dims.x, tile_dims.y, tile_dims.z );
+    CHECK( dv < 1e-5, "%s: max. divergence %g (pdims %u,%u,%u tile %u,%u,%u)",
+        c.name, dv, pdims.x, pdims.y, pdims.z, tile_dims.x, tile_dims.y, tile_dims.z );
+    max_err = std::max( max_err, err );
+    max_div = std::max( max_div, dv );
+
+    return checksum;
+}
+
+/**
+ * @brief Tests the Gaussian laser on all partitions, for several tile sizes
+ *
+ * @details See test_gaussian_config(). Configurations include open and
+ *          periodic boundaries, and PEC / PMC walls along x, y and z with the
+ *          beam close to the upper walls (and overlapping the upper x wall
+ *          when added); filter levels 0 to 2 and the polarization given by
+ *          angle or by cos / sin. The final fields must be bit-identical for
+ *          all partitions and tile sizes.
+ */
+int test_gaussian() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    using bc = em3d::emf::bc;
+    uint3   const gdims = make_uint3( 48, 24, 24 );
+    double3 const box   = double3{ 4.8, 2.4, 2.4 };
+    uint3   const tiles[] = { make_uint3( 4, 4, 3 ), make_uint3( 6, 3, 4 ) };
+
+    auto make_bc = []( bc::type xl, bc::type xu, bc::type yl, bc::type yu, bc::type zl, bc::type zu ) {
+        em3d::emf::bc_type b;
+        b.x.lower = xl; b.x.upper = xu;
+        b.y.lower = yl; b.y.upper = yu;
+        b.z.lower = zl; b.z.upper = zu;
+        return b;
+    };
+
+    gaussian_config const configs[] = {
+        { "x none, y/z per., pol. 0.3",  make_bc( bc::none, bc::none, bc::periodic, bc::periodic, bc::periodic, bc::periodic ),
+            3.6, 1.2, 0.6, 2.4, make_float2( 1.2, 1.2 ), 0, 0, 0.3, 1, 10 },
+        { "x per., y/z pmc, pol. y",     make_bc( bc::periodic, bc::periodic, bc::pmc, bc::pmc, bc::pmc, bc::pmc ),
+            3.6, 1.2, 0.8, 3.0, make_float2( 1.8, 1.6 ), 0, 0, 0.0, 0, 10 },
+        { "x pec/pmc, y pec/pmc, z per.", make_bc( bc::pec, bc::pmc, bc::pec, bc::pmc, bc::periodic, bc::periodic ),
+            5.0, 1.2, 0.8, 4.0, make_float2( 1.8, 1.2 ), 0, 0, 0.3, 2, 10 },
+        { "x none, y pmc/pec, z pec/pmc", make_bc( bc::none, bc::none, bc::pmc, bc::pec, bc::pec, bc::pmc ),
+            3.6, 1.2, 0.8, 2.0, make_float2( 1.6, 1.8 ), 0, 1, 0.0, 1, 10 },
+    };
+
+    for( auto const & c : configs ) {
+        uint64_t ref = 0;
+        bool have_ref = false;
+        int n = 0;
+        double max_err = 0, max_div = 0;
+        for_all_partitions( [&]( uint3 const dims ) {
+            for( auto const & td : tiles ) {
+                if ( gdims.x / td.x < dims.x || gdims.y / td.y < dims.y || gdims.z / td.z < dims.z ) continue;
+                uint64_t const cs = test_gaussian_config( dims, td, gdims, box, c, max_err, max_div );
+                if ( ! have_ref ) { ref = cs; have_ref = true; }
+                CHECK( cs == ref, "%s: fields not bit-identical to the first configuration (pdims %u,%u,%u tile %u,%u,%u)",
+                    c.name, dims.x, dims.y, dims.z, td.x, td.y, td.z );
+                n++;
+            }
+        });
+        if ( mpi::rank() == 0 ) printf( "  %-30s %3d configurations, max. rel. error %.2e, max. div %.2e\n", c.name, n, max_err, max_div );
+        nconfig += n;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
 int main( int argc, char *argv[] ) {
 
     // Initialize the MPI environment
@@ -2114,6 +2704,8 @@ int main( int argc, char *argv[] ) {
     errors += test_yee();
     errors += test_yee_bc();
     errors += test_filter();
+    errors += test_laser();
+    errors += test_gaussian();
 
     if ( mpi::root() ) {
         std::cout << ansi::bold << ( errors ? ansi::red + "Some tests failed" : ansi::green + "All tests passed" )
