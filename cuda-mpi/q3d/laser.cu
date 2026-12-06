@@ -480,10 +480,13 @@ int laser::pulse::add( emf & emf ) const {
             fcomp.apply( tmp_E );
             fcomp.apply( tmp_B );
         }
-        // add() includes guard cells, and tmp_E / tmp_B have valid guard
-        // cells at this point, so no further guard cell update is required
         emf.E -> mode(1).add( tmp_E );
         emf.B -> mode(1).add( tmp_B );
+
+        // Update guard cells, including the image values outside conducting
+        // walls (tmp_E / tmp_B only have valid guard cells between tiles /
+        // nodes and across periodic boundaries)
+        emf.update_gc();
     }
 
     return ierr;
