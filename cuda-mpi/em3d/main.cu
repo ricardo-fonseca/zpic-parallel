@@ -17,6 +17,8 @@
 #include <string>
 #include <algorithm>
 #include <cstring>
+#include <cmath>
+#include <map>
 
 #include "core/gpu.cuh"
 #include "parallel/mpi.hpp"
@@ -29,6 +31,8 @@
 #include "grid/tiled3d_vec3.cuh"
 
 #include "part3d/particles.hpp"
+
+#include "emf.hpp"
 
 /// @brief Number of failed checks on the local process
 static int nerr = 0;
@@ -1307,6 +1311,243 @@ int test_tile_sort() {
     return test_result( __func__, nconfig );
 }
 
+// -----------------------------------------------------------------------------
+// Fields (step 3a): 3D Yee solver, periodic boundaries
+// -----------------------------------------------------------------------------
+
+/**
+ * @brief Exact plane wave eigenmode of the 3D Yee scheme (periodic box)
+ *
+ * @details For a plane wave exp(i(k.r - w t)), with each field component
+ *          evaluated at its staggered position, the Yee curl operator is
+ *          i kappa x, with kappa_i = 2 sin( k_i dx_i / 2 ) / dx_i, and the
+ *          leapfrog time step gives 2 sin( w dt / 2 ) / dt = |kappa|. The
+ *          mode is then
+ *
+ *              E = E0 cos( k.r_E - w t ),  E0 . kappa = 0
+ *              B = cB B0 cos( k.r_B - w t ), B0 = kappa^ x E0
+ *
+ *          with cB = cos( w dt / 2 ): the solver keeps E and B at integer
+ *          times (B/2 - E - B/2 split), and B at integer times is the average
+ *          of the two neighboring half time step values. The Yee solver
+ *          advances this mode exactly, apart from floating point round-off.
+ */
+struct yee_mode {
+    double k[3];        // wavevector
+    double E0[3];       // E amplitude
+    double B0[3];       // B amplitude (including cB)
+    double w;           // numerical frequency
+    double dx[3];       // cell size
+
+    yee_mode( int3 const m, double3 const box, uint3 const gdims, double const dt, double3 const a ) {
+        double const L[3]  = { box.x, box.y, box.z };
+        int    const mm[3] = { m.x, m.y, m.z };
+        unsigned const n[3] = { gdims.x, gdims.y, gdims.z };
+        double kappa[3], k2 = 0;
+        for( int i = 0; i < 3; i++ ) {
+            dx[i] = L[i] / n[i];
+            k[i] = 2 * M_PI * mm[i] / L[i];
+            kappa[i] = 2 * std::sin( k[i] * dx[i] / 2 ) / dx[i];
+            k2 += kappa[i] * kappa[i];
+        }
+        double const kn = std::sqrt( k2 );
+        w = 2 / dt * std::asin( kn * dt / 2 );
+
+        // E0 = a projected perpendicular to kappa, normalized
+        double const av[3] = { a.x, a.y, a.z };
+        double ak = 0;
+        for( int i = 0; i < 3; i++ ) ak += av[i] * kappa[i] / kn;
+        double en = 0;
+        for( int i = 0; i < 3; i++ ) { E0[i] = av[i] - ak * kappa[i] / kn; en += E0[i] * E0[i]; }
+        en = std::sqrt( en );
+        for( int i = 0; i < 3; i++ ) E0[i] /= en;
+
+        // B0 = kappa^ x E0, times cB
+        double const cB = std::cos( w * dt / 2 );
+        double const kh[3] = { kappa[0] / kn, kappa[1] / kn, kappa[2] / kn };
+        B0[0] = cB * ( kh[1] * E0[2] - kh[2] * E0[1] );
+        B0[1] = cB * ( kh[2] * E0[0] - kh[0] * E0[2] );
+        B0[2] = cB * ( kh[0] * E0[1] - kh[1] * E0[0] );
+    }
+
+    /// @brief Phase k.r for global cell (i,j,k) with offsets (in cells) o
+    double phase( int const i, int const j, int const l, double const ox, double const oy, double const oz ) const {
+        return k[0] * ( i + ox ) * dx[0] + k[1] * ( j + oy ) * dx[1] + k[2] * ( l + oz ) * dx[2];
+    }
+
+    /// @brief E component c at global cell (i,j,l), time t
+    double E( int const c, int const i, int const j, int const l, double const t ) const {
+        double const o[3][3] = { { 0.5, 0, 0 }, { 0, 0.5, 0 }, { 0, 0, 0.5 } };
+        return E0[c] * std::cos( phase( i, j, l, o[c][0], o[c][1], o[c][2] ) - w * t );
+    }
+
+    /// @brief B component c at global cell (i,j,l), time t
+    double B( int const c, int const i, int const j, int const l, double const t ) const {
+        double const o[3][3] = { { 0, 0.5, 0.5 }, { 0.5, 0, 0.5 }, { 0.5, 0.5, 0 } };
+        return B0[c] * std::cos( phase( i, j, l, o[c][0], o[c][1], o[c][2] ) - w * t );
+    }
+};
+
+/**
+ * @brief 64 bit hash (splitmix64 finalizer)
+ */
+uint64_t hash64( uint64_t x ) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = ( x ^ ( x >> 30 ) ) * 0xbf58476d1ce4e5b9ULL;
+    x = ( x ^ ( x >> 27 ) ) * 0x94d049bb133111ebULL;
+    return x ^ ( x >> 31 );
+}
+
+/**
+ * @brief Tests the Yee solver for a single partition / tile configuration
+ *
+ * @details Initializes an exact Yee eigenmode (see yee_mode), advances it
+ *          `niter` iterations and checks:
+ *
+ *          + all E and B values against the analytic solution
+ *          + the field energy (constant for a single traveling mode, with
+ *            B energy = cB^2 E energy)
+ *          + that the final fields are bit-identical for all partitions and
+ *            tile sizes (order independent checksum of all values, using the
+ *            global cell index)
+ *
+ * @return uint64_t     Checksum of the final fields
+ */
+uint64_t test_yee_config( uint3 const pdims, uint3 const tile_dims, uint3 const gdims,
+    double3 const box, int const niter, bool const save ) {
+
+    mpi::cart3d parallel( pdims );
+    uint3 const ntiles = make_uint3( gdims.x / tile_dims.x, gdims.y / tile_dims.y, gdims.z / tile_dims.z );
+
+    float3 const fbox = make_float3( box.x, box.y, box.z );
+    float3 const dx   = make_float3( box.x / gdims.x, box.y / gdims.y, box.z / gdims.z );
+    double const dt   = 0.95 * em3d::emf::courant( dx );
+
+    em3d::emf emf( ntiles, tile_dims, fbox, dt, parallel );
+
+    yee_mode const mode( make_int3( 1, -2, 1 ), box, gdims, dt, double3{ 0.3, -1.0, 0.7 } );
+
+    // Local grid
+    uint3 const ldims  = emf.E -> get_local_dims();
+    uint3 const lstart = emf.E -> get_local_tile_start() * tile_dims;
+    size_t const ncells = static_cast<size_t>( ldims.x ) * ldims.y * ldims.z;
+
+    std::vector<float> h[6];
+    for( auto & v : h ) v.resize( ncells );
+    float * d[6];
+    for( auto & p : d ) p = gpu::device::malloc<float>( ncells );
+
+    // Initial fields
+    for( unsigned l = 0; l < ldims.z; l++ ) for( unsigned j = 0; j < ldims.y; j++ ) for( unsigned i = 0; i < ldims.x; i++ ) {
+        size_t const idx = ( static_cast<size_t>( l ) * ldims.y + j ) * ldims.x + i;
+        int const gi = lstart.x + i, gj = lstart.y + j, gl = lstart.z + l;
+        for( int c = 0; c < 3; c++ ) {
+            h[c][idx]   = mode.E( c, gi, gj, gl, 0 );
+            h[3+c][idx] = mode.B( c, gi, gj, gl, 0 );
+        }
+    }
+    for( int q = 0; q < 6; q++ ) gpu::host::memcpy_todevice( d[q], h[q].data(), ncells );
+    emf.E -> scatter( d[0], d[1], d[2], 1.0f );
+    emf.B -> scatter( d[3], d[4], d[5], 1.0f );
+
+    double3 eneE0, eneB0;
+    emf.get_energy( eneE0, eneB0 );
+
+    // Advance
+    for( int n = 0; n < niter; n++ ) emf.advance();
+    CHECK( emf.get_iter() == niter, "iteration counter" );
+
+    if ( save ) {
+        emf.save( em3d::emf::quantity::e, fcomp::z );
+        emf.save( em3d::emf::quantity::b, fcomp::y );
+    }
+
+    // Compare with analytic solution
+    emf.E -> gather( d[0], d[1], d[2] );
+    emf.B -> gather( d[3], d[4], d[5] );
+    for( int q = 0; q < 6; q++ ) gpu::device::memcpy_tohost( h[q].data(), d[q], ncells );
+
+    double const t = niter * dt;
+    double err = 0;
+    uint64_t checksum = 0;
+    for( unsigned l = 0; l < ldims.z; l++ ) for( unsigned j = 0; j < ldims.y; j++ ) for( unsigned i = 0; i < ldims.x; i++ ) {
+        size_t const idx = ( static_cast<size_t>( l ) * ldims.y + j ) * ldims.x + i;
+        int const gi = lstart.x + i, gj = lstart.y + j, gl = lstart.z + l;
+        uint64_t const gidx = ( static_cast<uint64_t>( gl ) * gdims.y + gj ) * gdims.x + gi;
+        for( int c = 0; c < 3; c++ ) {
+            err = std::max( err, std::abs( h[c][idx]   - mode.E( c, gi, gj, gl, t ) ) );
+            err = std::max( err, std::abs( h[3+c][idx] - mode.B( c, gi, gj, gl, t ) ) );
+        }
+        for( int q = 0; q < 6; q++ ) {
+            uint32_t bits; std::memcpy( &bits, &h[q][idx], 4 );
+            checksum ^= hash64( ( gidx * 8 + q ) ^ ( static_cast<uint64_t>( bits ) << 40 ) ^ ( static_cast<uint64_t>( bits ) * 0x2545F4914F6CDD1DULL ) );
+        }
+    }
+    MPI_Allreduce( MPI_IN_PLACE, &err, 1, MPI_DOUBLE, MPI_MAX, parallel.get_comm() );
+    MPI_Allreduce( MPI_IN_PLACE, &checksum, 1, MPI_UINT64_T, MPI_BXOR, parallel.get_comm() );
+
+    // Amplitude is 1; round-off only
+    CHECK( err < 1e-5, "max. error vs. analytic solution %g (pdims %u,%u,%u tile %u,%u,%u)", 
+        err, pdims.x, pdims.y, pdims.z, tile_dims.x, tile_dims.y, tile_dims.z );
+
+    // Energy: constant for a single traveling mode, B energy = cB^2 E energy
+    double3 eneE, eneB;
+    emf.get_energy( eneE, eneB );
+    double ene[4] = { eneE0.x + eneE0.y + eneE0.z, eneB0.x + eneB0.y + eneB0.z, 
+                      eneE.x + eneE.y + eneE.z, eneB.x + eneB.y + eneB.z };
+    MPI_Allreduce( MPI_IN_PLACE, ene, 4, MPI_DOUBLE, MPI_SUM, parallel.get_comm() );
+    double const cB = std::cos( mode.w * dt / 2 );
+    double const vol = box.x * box.y * box.z;
+    CHECK( std::abs( ene[0] / ( 0.25 * vol ) - 1 ) < 1e-5, "initial E energy %g, expected %g", ene[0], 0.25 * vol );
+    CHECK( std::abs( ene[2] / ene[0] - 1 ) < 1e-6, "E energy changed by %g", ene[2] / ene[0] - 1 );
+    CHECK( std::abs( ene[3] / ( cB * cB * ene[2] ) - 1 ) < 1e-5, "B / E energy ratio %g, expected %g", ene[3] / ene[2], cB * cB );
+
+    if ( save && parallel.root() ) {
+        printf( "  %d iterations, dt = %g: max. error vs. analytic %.2e, E energy change %.2e\n", 
+            niter, dt, err, ene[2] / ene[0] - 1 );
+        printf( "  wrote EMF/Ez-%06d.zdf and EMF/By-%06d.zdf\n", niter, niter );
+    }
+
+    for( auto & p : d ) gpu::device::free( p );
+    return checksum;
+}
+
+/**
+ * @brief Tests the 3D Yee solver (periodic boundaries) on all partitions,
+ *        for several tile sizes
+ *
+ * @note The final fields must be bit-identical for all configurations
+ */
+int test_yee() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    // Tile sizes must be >= 3 (1 lower + 2 upper guard cells) along each
+    // direction
+    uint3   const gdims = make_uint3( 36, 24, 24 );
+    double3 const box   = double3{ 3.6, 2.0, 1.8 };
+    int     const niter = 20;
+    uint3   const tiles[] = { make_uint3( 4, 4, 3 ), make_uint3( 3, 4, 6 ), make_uint3( 6, 3, 4 ), make_uint3( 12, 8, 12 ) };
+
+    uint64_t ref = 0;
+    bool have_ref = false;
+
+    for_all_partitions( [&]( uint3 const dims ) {
+        for( auto const & td : tiles ) {
+            // Each node must have at least one tile along each direction
+            if ( gdims.x / td.x < dims.x || gdims.y / td.y < dims.y || gdims.z / td.z < dims.z ) continue;
+
+            uint64_t const cs = test_yee_config( dims, td, gdims, box, niter, ! have_ref );
+            if ( ! have_ref ) { ref = cs; have_ref = true; }
+            CHECK( cs == ref, "fields not bit-identical to the first configuration (pdims %u,%u,%u tile %u,%u,%u)",
+                dims.x, dims.y, dims.z, td.x, td.y, td.z );
+            nconfig++;
+        }
+    });
+
+    return test_result( __func__, nconfig );
+}
+
 int main( int argc, char *argv[] ) {
 
     // Initialize the MPI environment
@@ -1322,6 +1563,7 @@ int main( int argc, char *argv[] ) {
     test_tiled_grid();
     errors += test_part_counts();
     errors += test_tile_sort();
+    errors += test_yee();
 
     if ( mpi::root() ) {
         std::cout << ansi::bold << ( errors ? ansi::red + "Some tests failed" : ansi::green + "All tests passed" )

@@ -1,0 +1,300 @@
+#pragma once
+
+#include "core/vec_types.cuh"
+#include "core/bounds.hpp"
+
+#include "grid/tiled3d_vec3.cuh"
+#include "parallel/partition.hpp"
+
+#include <cmath>
+#include <memory>
+#include <ostream>
+#include <sstream>
+#include <string>
+
+namespace em3d {
+
+/**
+ * @brief Electro-magnetic fields (FDTD based solver)
+ *
+ * @details 3D Yee solver. Field components are staggered as usual:
+ *
+ *          | Component | Position             |
+ *          |-----------|----------------------|
+ *          | Ex        | (i+1/2, j    , k    ) |
+ *          | Ey        | (i    , j+1/2, k    ) |
+ *          | Ez        | (i    , j    , k+1/2) |
+ *          | Bx        | (i    , j+1/2, k+1/2) |
+ *          | By        | (i+1/2, j    , k+1/2) |
+ *          | Bz        | (i+1/2, j+1/2, k    ) |
+ *
+ *          E and B are both defined at integer times; each iteration does a
+ *          half B advance, a full E advance and another half B advance.
+ *
+ * @note    Step 3a (development version): only periodic boundaries are
+ *          supported.
+ */
+class emf {
+    public:
+
+    enum class quantity {e = 0, b};
+    /**
+     * @brief Boundary condition types
+     *
+     */
+    struct bc {
+        enum type { none = 0, periodic, pec, pmc };
+
+        /**
+         * @brief Name of boundary condition type
+         *
+         * @param t                 Boundary condition type
+         * @return std::string      Name of boundary condition type
+         */
+        static std::string name( const type t ) {
+            switch( t ) {
+                case none:      return "none";
+                case periodic:  return "periodic";
+                case pec:       return "pec";
+                case pmc:       return "pmc";
+            }
+            return "-";
+        }
+    };
+    using bc_type = bounds_3d<bc::type>;
+
+    /**
+    * @brief CFL time limit from cell size
+    *
+    * @param dx        Cell size
+    * @return float    CFL time limit
+    */
+    static float courant( const float3 dx ) {
+        return std::sqrt( 1.0f/( 1.0f/(dx.x*dx.x) + 1.0f/(dx.y*dx.y) + 1.0f/(dx.z*dx.z) ) );
+    }
+
+    private:
+
+    /// @brief Boundary condition (global values)
+    emf::bc_type global_bc;
+
+    /// @brief Boundary condition (local rank values)
+    emf::bc_type local_bc;
+
+    /// @brief cell size
+    const float3 dx;
+
+    /// @brief time step
+    const double dt;
+
+    /// @brief Iteration number
+    int iter = 0;
+
+    /// @brief Device buffer for field energy calculations (6 values)
+    double * d_energy = nullptr;
+
+    /**
+     * @brief Validate boundary conditions against the parallel partition
+     *
+     * @note Calls util::fatal() on invalid combinations
+     *
+     * @param test_bc   Boundary conditions to validate
+     */
+    void validate_bc( const emf::bc_type & test_bc ) const {
+
+        char const axis[] = { 'x', 'y', 'z' };
+        bc::type const lower[] = { test_bc.x.lower, test_bc.y.lower, test_bc.z.lower };
+        bc::type const upper[] = { test_bc.x.upper, test_bc.y.upper, test_bc.z.upper };
+
+        const auto & part = E -> get_part();
+        int const periodic[] = { part.periodic.x, part.periodic.y, part.periodic.z };
+
+        for( int i = 0; i < 3; i++ ) {
+            // Step 3a: only periodic boundaries are implemented
+            if ( lower[i] != emf::bc::periodic || upper[i] != emf::bc::periodic ) {
+                util::fatal( std::string( "EMF boundaries along " ) + axis[i] +
+                    " must be emf::bc::periodic (other boundary types are not implemented yet)." );
+            }
+
+            // Boundary periodicity must match partition periodicity
+            if ( ! periodic[i] ) {
+                util::fatal( std::string( "Periodic " ) + axis[i] +
+                    " boundaries require a periodic " + axis[i] + " parallel partition." );
+            }
+        }
+    }
+
+    public:
+
+    /// @brief Electric field
+    std::unique_ptr< grid::tiled3d_vec3<float> > E;
+    /// @brief Magnetic field
+    std::unique_ptr< grid::tiled3d_vec3<float> > B;
+    /// @brief Simulation box size
+    const float3 box;
+
+    /**
+     * @brief Construct a new EMF object
+     *
+     * @param global_ntiles     Global number of tiles
+     * @param tile_dims         Individual tile size
+     * @param box               Global simulation box size
+     * @param dt                Time step
+     * @param parallel          Parallel partition
+     */
+    emf( uint3 const global_ntiles, uint3 const tile_dims, float3 const box,
+        double const dt, const mpi::cart3d & parallel ) :
+        dx( make_float3( box.x / ( tile_dims.x * global_ntiles.x ),
+                         box.y / ( tile_dims.y * global_ntiles.y ),
+                         box.z / ( tile_dims.z * global_ntiles.z ) ) ),
+        dt( dt ), box(box)
+    {
+        // Verify Courant condition
+        auto cour = courant(dx);
+        if ( dt >=  cour){
+            std::ostringstream msg;
+            msg << "Invalid timestep, courant condition violation."
+                << " For the current resolution " << dx
+                << " the maximum timestep is dt = " << cour;
+            util::fatal( msg.str() );
+        }
+
+        // Guard cells (1 below, 2 above)
+        // These are required for the Yee solver AND for field interpolation
+        bounds_3d<unsigned int> gc;
+        gc.x = {1,2};
+        gc.y = {1,2};
+        gc.z = {1,2};
+
+        E = std::make_unique< grid::tiled3d_vec3<float> >( global_ntiles, tile_dims, gc, parallel );
+        E -> name = "Electric field";
+
+        B = std::make_unique< grid::tiled3d_vec3<float> >( global_ntiles, tile_dims, gc, parallel );
+        B -> name = "Magnetic field";
+
+        // Check shared memory buffer
+        // E and B tiles (including guard cells) are loaded into shared memory
+        // by the Yee solver
+        auto local_mem_size = gpu::block::shared_mem_size();
+        if ( local_mem_size < 2 * E->tile_vol * sizeof( float3 ) ) {
+            std::ostringstream msg;
+            msg << "Tile size too large " << tile_dims << " (plus guard cells),"
+                << " insufficient local memory (" << local_mem_size << " B) for EMF object.";
+            util::fatal( msg.str() );
+        }
+
+        // Zero fields
+        E -> zero();
+        B -> zero();
+
+        // Default boundary conditions follow the partition periodicity:
+        // periodic where the partition is periodic, none otherwise
+        emf::bc_type default_bc = emf::bc_type (emf::bc::periodic);
+        if ( ! parallel.periodic.x ) default_bc.x.lower = default_bc.x.upper = emf::bc::none;
+        if ( ! parallel.periodic.y ) default_bc.y.lower = default_bc.y.upper = emf::bc::none;
+        if ( ! parallel.periodic.z ) default_bc.z.lower = default_bc.z.upper = emf::bc::none;
+        set_bc( default_bc );
+
+        // Reserve device memory for energy diagnostic
+        d_energy = gpu::device::malloc<double>( 6 );
+    }
+
+    emf( const emf& ) = delete;
+    emf& operator=( const emf& ) = delete;
+
+    /**
+     * @brief Destroy the EMF object
+     *
+     */
+    ~emf() {
+        gpu::device::free( d_energy );
+    }
+
+    /**
+     * @brief Stream extraction
+     *
+     * @param os
+     * @param obj
+     * @return std::ostream&
+     */
+    friend std::ostream& operator<<(std::ostream& os, const emf & obj) {
+        return os << "EMF object";
+    }
+
+    /**
+     * @brief Get the iteration number
+     *
+     * @return int
+     */
+    int get_iter() const noexcept { return iter; }
+
+    /**
+     * @brief Get the cell size
+     *
+     * @return float3
+     */
+    float3 get_dx() const noexcept { return dx; }
+
+    /**
+     * @brief Get the time step
+     *
+     * @return double
+     */
+    double get_dt() const noexcept { return dt; }
+
+    /**
+     * @brief Get the type of global boundary conditions
+     *
+     * @return emf::bc_type
+     */
+    emf::bc_type get_bc( ) const noexcept { return global_bc; }
+
+    /**
+     * @brief Set the boundary conditions
+     *
+     * @param new_bc    New boundary condition values
+     */
+    void set_bc( emf::bc_type new_bc ) {
+
+        // Validate parameters
+        validate_bc( new_bc );
+
+        // Store new values
+        local_bc = global_bc = new_bc;
+
+        // Correct local rank values
+        const auto & part = E -> get_part();
+        if ( ! part.on_edge( coord::cart3d::x, edge::lower ) ) local_bc.x.lower = emf::bc::none;
+        if ( ! part.on_edge( coord::cart3d::x, edge::upper ) ) local_bc.x.upper = emf::bc::none;
+        if ( ! part.on_edge( coord::cart3d::y, edge::lower ) ) local_bc.y.lower = emf::bc::none;
+        if ( ! part.on_edge( coord::cart3d::y, edge::upper ) ) local_bc.y.upper = emf::bc::none;
+        if ( ! part.on_edge( coord::cart3d::z, edge::lower ) ) local_bc.z.lower = emf::bc::none;
+        if ( ! part.on_edge( coord::cart3d::z, edge::upper ) ) local_bc.z.upper = emf::bc::none;
+    }
+
+    /**
+     * @brief Advance EM field 1 iteration assuming no current
+     *
+     */
+    void advance( );
+
+    /**
+     * @brief Save EM field component to file
+     *
+     * @param quant     Which field to save (E, or B)
+     * @param fc        Which field component to save (x, y or z)
+     */
+    void save( const emf::quantity quant, const fcomp::cart fc ) const;
+
+    /**
+     * @brief Get local EM field energy
+     *
+     * @note The energy is recalculated each time this routine is called
+     *
+     * @param ene_E     Electric field energy (per component)
+     * @param ene_B     Magnetic field energy (per component)
+     */
+    void get_energy( double3 & ene_E, double3 & ene_B ) const;
+};
+
+} // namespace em3d

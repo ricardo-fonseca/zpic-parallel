@@ -70,7 +70,9 @@ CFLAGS   += $(INCLUDES)
 
 # --------------------------------------------------------------------------- #
 
-SOURCE = part3d/particles.cu
+SOURCE = emf.cu
+
+SOURCE += part3d/particles.cu
 
 SOURCE += main.cu
 
