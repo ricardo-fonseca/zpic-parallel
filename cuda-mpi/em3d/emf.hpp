@@ -302,6 +302,27 @@ class emf {
     }
 
     /**
+     * @brief Updates all guard cells after the field values have been
+     *        modified directly (e.g. initial fields, laser injection)
+     *
+     * @details Copies the guard cell values between tiles / nodes (including
+     *          periodic boundaries) and applies the boundary conditions, so
+     *          that the guard cells outside conducting walls hold the image
+     *          values. Only the values inside the tiles need to be set before
+     *          calling this function, with one exception: the field components
+     *          located exactly on an upper PMC wall (tangential E and normal
+     *          B, including the edges where two upper PMC walls meet) are in
+     *          the first upper guard cell and are not image values (they are
+     *          evolved by the Yee solver), so they must also be set by the
+     *          caller.
+     *
+     * @note Guard cells on open (none) boundaries are not modified
+     *
+     * @warning Collective operation, must be called by all parallel nodes.
+     */
+    void update_gc( );
+
+    /**
      * @brief Advance EM field 1 iteration assuming no current
      *
      */

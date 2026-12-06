@@ -1650,16 +1650,12 @@ struct yee_standing {
 };
 
 /**
- * @brief Sets all values of a tiled vector grid, including guard cells,
- *        from a function of the global cell index
- *
- * @note Unlike scatter(), this also sets the guard cells on non-periodic
- *       global boundaries (e.g. outside conducting walls), which copy_to_gc()
- *       never writes
+ * @brief Sets all values of a tiled vector grid, including guard cells
  *
  * @param g     Tiled grid
- * @param f     Function f( c, i, j, k ) returning component c at global
- *              cell (i,j,k) (indices may be outside the global grid)
+ * @param f     Function f( c, i, j, k, inner ) returning component c at
+ *              global cell (i,j,k); `inner` is true for cells inside the tile
+ *              (not guard cells)
  */
 template< class F >
 void fill_all( grid::tiled3d_vec3<float> & g, F f ) {
@@ -1674,10 +1670,14 @@ void fill_all( grid::tiled3d_vec3<float> & g, F f ) {
         int const oy = ( v.local_tile_start.y + ty ) * v.tile_dims.y - v.gc.y.lower;
         int const oz = ( v.local_tile_start.z + tz ) * v.tile_dims.z - v.gc.z.lower;
         for( unsigned k = 0; k < ext.z; k++ ) for( unsigned j = 0; j < ext.y; j++ ) for( unsigned i = 0; i < ext.x; i++ ) {
+            bool const inner = ( i >= v.gc.x.lower && i < v.gc.x.lower + v.tile_dims.x ) &&
+                               ( j >= v.gc.y.lower && j < v.gc.y.lower + v.tile_dims.y ) &&
+                               ( k >= v.gc.z.lower && k < v.gc.z.lower + v.tile_dims.z );
             float3 & val = h[ t0 + ( k * ext.y + j ) * ext.x + i ];
-            val.x = f( 0, ox + (int) i, oy + (int) j, oz + (int) k );
-            val.y = f( 1, ox + (int) i, oy + (int) j, oz + (int) k );
-            val.z = f( 2, ox + (int) i, oy + (int) j, oz + (int) k );
+            int const gi = ox + (int) i, gj = oy + (int) j, gk = oz + (int) k;
+            val.x = f( 0, gi, gj, gk, inner );
+            val.y = f( 1, gi, gj, gk, inner );
+            val.z = f( 2, gi, gj, gk, inner );
         }
     }
     gpu::host::memcpy_todevice( v.d_buffer, h.data(), h.size() );
@@ -1723,6 +1723,10 @@ void visit_all( grid::tiled3d_vec3<float> & g, F f ) {
  *          boundary cannot have reached is checked). The guard cells outside
  *          conducting walls must hold the image values.
  *
+ *          The initial fields are only set inside the tiles (and on the
+ *          upper PMC wall nodes); all other guard cells start with an invalid
+ *          value and must be set by emf::update_gc().
+ *
  * @return uint64_t     Checksum of the final fields (cells inside tiles)
  */
 uint64_t test_yee_bc_config( uint3 const pdims, uint3 const tile_dims, uint3 const gdims,
@@ -1744,11 +1748,34 @@ uint64_t test_yee_bc_config( uint3 const pdims, uint3 const tile_dims, uint3 con
 
     yee_standing const mode( m, bc, box, gdims, dt, double3{ 0.3, -1.0, 0.7 } );
 
-    // Initial fields, including the guard cells outside the walls: the
-    // cavity mode satisfies the image conditions of all wall types, so its
-    // values outside the global grid are the correct guard cell values
-    fill_all( * emf.E, [&]( int c, int i, int j, int l ) { return mode.E( c, i, j, l, 0 ); } );
-    fill_all( * emf.B, [&]( int c, int i, int j, int l ) { return mode.B( c, i, j, l, 0 ); } );
+    // Initial fields: set the values inside the tiles (and on upper PMC wall
+    // nodes, see emf::update_gc()), with all other guard cells set to an
+    // invalid value, then update the guard cells. Guard cells beyond open
+    // (none) boundaries are not modified by update_gc(), these are set to 0.
+    {
+        int const gd[3] = { (int) gdims.x, (int) gdims.y, (int) gdims.z };
+        em3d::emf::bc::type const lo[3] = { bc.x.lower, bc.y.lower, bc.z.lower };
+        em3d::emf::bc::type const up[3] = { bc.x.upper, bc.y.upper, bc.z.upper };
+        auto init = [&]( bool isE, int c, int gi, int gj, int gl, bool inner ) -> float {
+            int const g[3] = { gi, gj, gl };
+            // `wall_node` is true if the cell is outside the global grid only
+            // along axes where it is on an upper PMC wall node
+            bool open_out = false, wall_node = true;
+            for( int a = 0; a < 3; a++ ) {
+                if ( g[a] < 0 && lo[a] == em3d::emf::bc::none ) open_out = true;
+                if ( g[a] >= gd[a] && up[a] == em3d::emf::bc::none ) open_out = true;
+                if ( ( g[a] < 0 || g[a] >= gd[a] ) &&
+                    ! ( g[a] == gd[a] && up[a] == em3d::emf::bc::pmc ) ) wall_node = false;
+            }
+            if ( inner || wall_node )
+                return isE ? mode.E( c, gi, gj, gl, 0 ) : mode.B( c, gi, gj, gl, 0 );
+            if ( open_out ) return 0;
+            return 1e30f;
+        };
+        fill_all( * emf.E, [&]( int c, int i, int j, int l, bool inner ) { return init( true,  c, i, j, l, inner ); } );
+        fill_all( * emf.B, [&]( int c, int i, int j, int l, bool inner ) { return init( false, c, i, j, l, inner ); } );
+    }
+    emf.update_gc();
 
     for( int n = 0; n < niter; n++ ) emf.advance();
 

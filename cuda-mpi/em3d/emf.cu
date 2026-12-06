@@ -447,6 +447,17 @@ void emf::process_bc() {
 }
 
 /**
+ * @brief Updates all guard cells after the field values have been
+ *        modified directly
+ *
+ */
+void emf::update_gc() {
+    E -> copy_to_gc();
+    B -> copy_to_gc();
+    process_bc();
+}
+
+/**
  * @brief Save EMF data to diagnostic file
  *
  * @param quant     Field to save (emf::quantity::e or emf::quantity::b)

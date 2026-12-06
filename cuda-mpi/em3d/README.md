@@ -60,10 +60,12 @@ partitions and tile sizes. The fields of the first configuration are saved to
 `EMF/Ez-000020.zdf` and `EMF/By-000020.zdf`.
 
 `test_yee_bc()` does the same with exact standing wave (cavity) modes for
-PEC, PMC, mixed PEC / PMC, periodic and open boundaries on all faces (the
-fields are initialized including the guard cells outside the walls, which
-the cavity mode sets to the correct image values). For open boundaries only
-the cells that the boundary cannot have reached are compared.
+PEC, PMC, mixed PEC / PMC, periodic and open boundaries on all faces, and
+also checks the guard cells (which must hold the image values outside the
+walls). The initial fields are set inside the tiles only (plus the free
+values on upper PMC wall nodes), all other guard cells start with an invalid
+value and are set by `emf::update_gc()`. For open boundaries only the cells that the boundary
+cannot have reached are compared.
 
 `test_tiled_grid()` (3D version of em2ds `test_tiled_grid()`) sets every tile
 to its global index, exchanges guard cells, shifts the grid left by 10 cells
