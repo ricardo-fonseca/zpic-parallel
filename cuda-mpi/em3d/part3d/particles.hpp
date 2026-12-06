@@ -37,6 +37,7 @@
 #include "bnd_type3d.hpp"
 #include "part_tiles3d.cuh"
 #include "sort3d.hpp"
+#include "message3d.hpp"
 
 namespace part3d {
 
@@ -54,6 +55,61 @@ struct particle_t {
     /// @brief Generalized velocity
     float3 u;
 };
+
+/**
+ * @brief Byte offsets of each quantity block inside a packed message
+ *
+ * @details Messages are packed as `np` cell indices, followed by `np`
+ *          positions and `np` velocities, where `np` is the total number of
+ *          particles in the message. Offsets are relative to the start of
+ *          the message.
+ */
+struct packed_offsets {
+    size_t ix;
+    size_t x;
+    size_t u;
+
+    /**
+     * @brief Construct a new packed offsets object
+     * 
+     * @param offset_   Number of particles in the message before this group
+     * @param total_    Total number of particles in the message
+     */
+    __host__ __device__
+    explicit packed_offsets( size_t const offset_, uint32_t const total_ ) {
+        ix = offset_ * sizeof( int3 );
+        x  = offset_ * sizeof( float3 ) + total_ * sizeof( int3 );
+        u  = offset_ * sizeof( float3 ) + total_ * ( sizeof( int3 ) + sizeof( float3 ) );
+    }
+};
+
+namespace detail {
+
+/**
+ * @brief Copies particle quantity data into / from a (packed) message buffer
+ * 
+ * @note Data is copied as 32 bit words, so that it works with the 4 byte
+ *       alignment of the packed message buffer.
+ * 
+ * @warning Must be called by all threads in the block
+ */
+template< class T >
+__device__ inline void pack_words( uint8_t * __restrict__ dst, T const * __restrict__ src, int const np ) {
+    static_assert( sizeof( T ) % 4 == 0, "particle quantities must be a multiple of 4 bytes" );
+    gpu::block::memcpy( reinterpret_cast< uint32_t * >( dst ),
+                        reinterpret_cast< uint32_t const * >( src ),
+                        np * ( sizeof( T ) / 4 ) );
+}
+
+template< class T >
+__device__ inline void unpack_words( T * __restrict__ dst, uint8_t const * __restrict__ src, int const np ) {
+    static_assert( sizeof( T ) % 4 == 0, "particle quantities must be a multiple of 4 bytes" );
+    gpu::block::memcpy( reinterpret_cast< uint32_t * >( dst ),
+                        reinterpret_cast< uint32_t const * >( src ),
+                        np * ( sizeof( T ) / 4 ) );
+}
+
+} // namespace detail
 
 /**
  * @brief View of a particle buffer (no memory management), to be passed to
@@ -104,6 +160,40 @@ struct particles_view {
         x[ idx ]  = p.x;
         u[ idx ]  = p.u;
     }
+
+    /**
+     * @brief Packs particle data into a message buffer
+     * 
+     * @warning Must be called by all threads in the block
+     * 
+     * @param buffer_   Message buffer (for this direction)
+     * @param off_      Offsets inside message buffer
+     * @param src_      Index of first particle in this buffer
+     * @param np_       Number of particles to pack
+     */
+    __device__
+    void pack( uint8_t * __restrict__ buffer_, packed_offsets const & off_, int const src_, int const np_ ) const {
+        detail::pack_words( &buffer_[ off_.ix ], &ix[ src_ ], np_ );
+        detail::pack_words( &buffer_[ off_.x  ], &x[ src_ ],  np_ );
+        detail::pack_words( &buffer_[ off_.u  ], &u[ src_ ],  np_ );
+    }
+
+    /**
+     * @brief Unpacks particle data from a message buffer
+     * 
+     * @warning Must be called by all threads in the block
+     * 
+     * @param buffer_   Message buffer (for this direction)
+     * @param off_      Offsets inside message buffer
+     * @param dst_      Index of first particle in this buffer
+     * @param np_       Number of particles to unpack
+     */
+    __device__
+    void unpack( uint8_t const * __restrict__ buffer_, packed_offsets const & off_, int const dst_, int const np_ ) const {
+        detail::unpack_words( &ix[ dst_ ], &buffer_[ off_.ix ], np_ );
+        detail::unpack_words( &x[ dst_ ],  &buffer_[ off_.x  ], np_ );
+        detail::unpack_words( &u[ dst_ ],  &buffer_[ off_.u  ], np_ );
+    }
 };
 
 /**
@@ -151,6 +241,43 @@ class particles {
 
     /// @brief Local node boundary type
     part3d::bnd_type local_bnd;
+
+    /// @brief Outgoing particle data messages
+    part3d::particle_message send;
+
+    /// @brief Incoming particle data messages
+    part3d::particle_message recv;
+
+    /**
+     * @brief Copies the number of incoming particles per message to the
+     *        host, posts the particle data receives and sets the position of
+     *        each incoming edge tile in the messages (sort.recv.offset)
+     * 
+     * @param sort      Sort data, after exchange_np()
+     * @param recv      Receive message object
+     */
+    void irecv_msg( particle_sort & sort, part3d::particle_message & recv );
+
+    /**
+     * @brief Packs the particles leaving the node (edge tiles of tmp) into
+     *        the send message buffer and starts the sends
+     * 
+     * @param tmp       Temporary buffer holding the particles leaving the
+     *                  node in its edge tiles
+     * @param sort      Sort data, after exchange_np()
+     * @param send      Send message object
+     */
+    void isend_msg( particles & tmp, particle_sort & sort, part3d::particle_message & send );
+
+    /**
+     * @brief Unpacks received particle data into the local tiles
+     * 
+     * @note Must be called after recv.wait()
+     * 
+     * @param sort      Sort data
+     * @param recv      Receive message object
+     */
+    void unpack_msg( particle_sort & sort, part3d::particle_message & recv );
 
     public:
 
@@ -324,9 +451,11 @@ class particles {
      *       particles that leave their tile (or need shifting) are moved
      *       (`copy_out()` / `copy_in()`).
      *
-     * @warning Step 2b (development version): there is no particle
-     *          exchange between nodes yet, particles leaving the local node
-     *          are discarded.
+     * @note Particles leaving the local node are sent to the
+     *       corresponding neighbor (up to 26), and particles from other nodes
+     *       are added to the local tiles.
+     *
+     * @warning Collective operation, must be called by all parallel nodes.
      *
      * @param tmp       Temporary particle buffer (same tile grid as *this)
      * @param sort      Temporary sort data

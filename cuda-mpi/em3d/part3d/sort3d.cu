@@ -94,6 +94,7 @@ part3d::particle_sort::particle_sort( uint3 const ntiles, uint32_t const max_par
 
     // Send buffer
     send.buffer = &new_np[ local_tiles ];
+    send.offset = nullptr;
     send.d_msg_np = gpu::device::malloc<int>( ndir );
     send.h_msg_np = gpu::host::malloc<int>( ndir );
     gpu::host::zero( send.h_msg_np, ndir );
@@ -103,6 +104,8 @@ part3d::particle_sort::particle_sort( uint3 const ntiles, uint32_t const max_par
     // Receive buffer
     recv.buffer = gpu::device::malloc<int>( msg_tiles );
     gpu::device::zero( recv.buffer, msg_tiles );
+    recv.offset = gpu::device::malloc<int>( msg_tiles );
+    gpu::device::zero( recv.offset, msg_tiles );
     recv.d_msg_np = gpu::device::malloc<int>( ndir );
     recv.h_msg_np = gpu::host::malloc<int>( ndir );
     gpu::host::zero( recv.h_msg_np, ndir );
@@ -128,6 +131,7 @@ part3d::particle_sort::~particle_sort() {
     gpu::host::free( send.h_msg_np );
     gpu::host::free( recv.h_msg_np );
 
+    gpu::device::free( recv.offset );
     gpu::device::free( recv.buffer );
 
     // new_np, nidx and npt share the same buffer

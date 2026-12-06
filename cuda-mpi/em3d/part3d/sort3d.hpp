@@ -70,8 +70,12 @@ class particle_sort {
      * 
      */
     struct message {
-        /// @brief Buffer for all 26 messages
+        /// @brief Buffer for all 26 messages (number of particles per edge tile)
         int * buffer;
+        /// @brief Exclusive scan of buffer, i.e. position of the data of each
+        ///        edge tile in the particle data messages (recv only, set by
+        ///        particles::irecv_msg(); nullptr for send)
+        int * offset;
         /// @brief Number of particles per message (in device memory)
         int * d_msg_np;
         /// @brief Number of particles per message (in host memory)

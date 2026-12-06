@@ -11,6 +11,7 @@
 #include <sstream>
 #include <string>
 #include <cmath>
+#include <algorithm>
 #include <vector>
 #include <limits>
 
@@ -35,7 +36,9 @@ constexpr int opt_copy_sorted_block      = 512;
 particles::particles( const uint3 global_ntiles, const uint3 tile_dims, const uint32_t max_part,
     const mpi::cart3d & parallel, const int3 periodic ) :
     global_ntiles( global_ntiles ), tile_dims( tile_dims ), max_part( max_part ),
-    periodic( periodic ), parallel( parallel )
+    periodic( periodic ), 
+    send( parallel, periodic ), recv( parallel, periodic ),
+    parallel( parallel )
 {
     // Grid parameters
     if ( global_ntiles.x == 0 || global_ntiles.y == 0 || global_ntiles.z == 0 ) {
@@ -78,11 +81,20 @@ particles::particles( const uint3 global_ntiles, const uint3 tile_dims, const ui
     gpu::device::zero( tile_np, bsize );
     gpu::device::zero( tile_offset, bsize );
 
-    // Temporary storage for the device-wide scan of the tile counts
-    scan_tmp_bytes = 0;
-    gpu::check_err(
-        cub::DeviceScan::ExclusiveSum( nullptr, scan_tmp_bytes, (int *) nullptr, (int *) nullptr, (int) bsize ),
-        "Unable to get temporary storage size for tile offset scan" );
+    // Temporary storage for the device-wide scans of the tile counts (local
+    // and edge tiles, see update_tile_info()) and of the incoming edge tile
+    // counts (edge tiles only, see irecv_msg())
+    {
+        size_t bytes_all = 0, bytes_msg = 0;
+        gpu::check_err(
+            cub::DeviceScan::ExclusiveSum( nullptr, bytes_all, (int *) nullptr, (int *) nullptr, (int) bsize ),
+            "Unable to get temporary storage size for tile offset scan" );
+        gpu::check_err(
+            cub::DeviceScan::ExclusiveSum( nullptr, bytes_msg, (int *) nullptr, (int *) nullptr, 
+                part3d::msg_tiles( local_ntiles ) ),
+            "Unable to get temporary storage size for message offset scan" );
+        scan_tmp_bytes = std::max( bytes_all, bytes_msg );
+    }
     scan_tmp = gpu::device::malloc<char>( scan_tmp_bytes > 0 ? scan_tmp_bytes : 1 );
 
     // Particle data
@@ -122,6 +134,10 @@ void particles::update_local_bnd() {
         local_bnd.y.lower = local_bnd.y.upper = part3d::bnd_t::periodic;
     if ( periodic.z && parallel.dims.z == 1 )
         local_bnd.z.lower = local_bnd.z.upper = part3d::bnd_t::periodic;
+
+    // Neighbors for particle data messages
+    send.update_neighbors( parallel, periodic );
+    recv.update_neighbors( parallel, periodic );
 }
 
 void particles::set_periodic( int3 new_periodic ) {
@@ -986,6 +1002,211 @@ void copy_sorted( particles_view data, particles_view tmp, const particle_sort_v
     kernel::copy_sorted <<< grid, block >>> ( data, tmp, sort, local_bnd );
 }
 
+// -----------------------------------------------------------------------------
+// Particle exchange between nodes
+// -----------------------------------------------------------------------------
+
+void particles::irecv_msg( particle_sort & sort, part3d::particle_message & recv ) {
+
+    /// @brief Total size (bytes) of data to be received
+    uint32_t total_size = 0;
+
+    // Copy msg_np from device memory
+    gpu::device::memcpy_tohost( sort.recv.h_msg_np, sort.recv.d_msg_np, ndir );
+
+    // Set individual message sizes
+    for( int i = 0; i < ndir; i++ ) {
+        if ( i != local_dir ) {
+            recv.size[i] = sort.recv.h_msg_np[i] * particle_size();
+            total_size += recv.size[i];
+        } else {
+            recv.size[i] = 0;
+        }
+    }
+
+    // Grow message buffer if need be
+    recv.check_buffer( total_size );
+
+    // Start receive
+    recv.irecv();
+
+    // Position of each incoming edge tile in the messages (in particles,
+    // relative to the start of the receive buffer). Edge tiles are grouped
+    // by direction, in the same order as the messages, so this is a single
+    // scan over all edge tiles. Overlaps with the incoming messages.
+    if ( total_size > 0 ) {
+        gpu::check_err(
+            cub::DeviceScan::ExclusiveSum( scan_tmp, scan_tmp_bytes, sort.recv.buffer, sort.recv.offset,
+                part3d::msg_tiles( local_ntiles ) ),
+            "Message offset scan failed" );
+    }
+}
+
+namespace kernel {
+
+/**
+ * @brief Packs the particles in the edge tiles of `tmp` into the send
+ *        message buffer
+ * 
+ * @note    Launch with grid( msg_tiles ), one block per edge tile
+ * 
+ * @details The position of each edge tile in the messages is taken from the
+ *          tile offsets of `tmp` (set by update_tile_info()): edge tiles are
+ *          grouped by direction in the same order as the messages, and hold
+ *          exactly the particles being sent.
+ *
+ * @param tmp           Temporary particle buffer (particles leaving the node
+ *                      are in the edge tiles)
+ * @param send_buffer   Message send buffer (all messages)
+ * @param send_msg_np   Number of particles per message
+ */
+__global__
+void pack_msg( particles_view tmp, uint8_t * __restrict__ send_buffer, int const * __restrict__ send_msg_np ) {
+
+    const int3 ntiles = make_int3( tmp.local_ntiles.x, tmp.local_ntiles.y, tmp.local_ntiles.z );
+    const int nlocal  = ntiles.x * ntiles.y * ntiles.z;
+
+    /// @brief Tile index in message buffer
+    const int msg_idx = blockIdx.x;
+
+    /// @brief Tile position in particle buffer
+    const int source_tid = nlocal + msg_idx;
+
+    /// @brief Number of particles to be sent from this tile
+    const int send_np = tmp.tile_np[ source_tid ];
+
+    // If any particles are sent from this tile (uniform across the block)
+    if ( send_np > 0 ) {
+        /// @brief message direction
+        const int dir = part3d::edge_tile_dir( msg_idx, ntiles );
+
+        /// @brief Position of the first edge tile of this direction in tmp
+        const int dir_tid = nlocal + part3d::edge_tile_start( dir, ntiles );
+
+        /// @brief Offset of this direction's message (in particles)
+        const int dir_offset = tmp.tile_offset[ dir_tid ] - tmp.tile_offset[ nlocal ];
+
+        /// @brief Offset of this tile inside the message (in particles)
+        const int msg_buffer_off = tmp.tile_offset[ source_tid ] - tmp.tile_offset[ dir_tid ];
+
+        uint8_t * msg_buffer = &send_buffer[ dir_offset * particles::particle_size() ];
+        const packed_offsets dst( msg_buffer_off, send_msg_np[ dir ] );
+
+        tmp.pack( msg_buffer, dst, tmp.tile_offset[ source_tid ], send_np );
+    }
+}
+
+/**
+ * @brief Unpacks the received particle data into the local tiles
+ * 
+ * @note Launch with grid( msg_tiles ), one block per incoming edge tile.
+ *       Several edge tiles may write to the same local tile (edges and
+ *       corners of the local tile grid)
+ * 
+ * @param data              Particle data
+ * @param recv_buffer       Message receive buffer (all messages)
+ * @param recv_msg_np       Number of particles per message
+ * @param recv_tile_np      Number of particles per incoming edge tile
+ * @param recv_tile_off     Position of each incoming edge tile in the
+ *                          messages (exclusive scan of recv_tile_np)
+ */
+__global__
+void unpack_msg( particles_view data, 
+    uint8_t const * __restrict__ recv_buffer, 
+    int const * __restrict__ recv_msg_np,
+    int const * __restrict__ recv_tile_np,
+    int const * __restrict__ recv_tile_off ) {
+
+    const int3 ntiles = make_int3( data.local_ntiles.x, data.local_ntiles.y, data.local_ntiles.z );
+
+    /// @brief tile index in message array
+    const int msg_idx = blockIdx.x;
+
+    /// @brief number of particles received on this tile
+    const int recv_np = recv_tile_np[ msg_idx ];
+
+    // If any particles received in this tile (uniform across the block)
+    if ( recv_np > 0 ) {
+
+        /// @brief message direction
+        const int dir = part3d::edge_tile_dir( msg_idx, ntiles );
+
+        /// @brief First edge tile of this direction
+        const int dir_start = part3d::edge_tile_start( dir, ntiles );
+
+        /// @brief target tile on particle buffer
+        const int target_tid = part3d::local_edge_tid( dir, msg_idx - dir_start, ntiles );
+
+        // Reserve space in the target tile
+        __shared__ int tgt_offset;
+        if ( gpu::block::thread_rank() == 0 ) {
+            tgt_offset = data.tile_offset[ target_tid ] + 
+                gpu::device::atomic_fetch_add( &data.tile_np[ target_tid ], recv_np );
+        }
+        gpu::block::sync();
+
+        /// @brief Offset of this direction's message (in particles)
+        const int dir_offset = recv_tile_off[ dir_start ];
+
+        /// @brief Offset of this tile inside the message (in particles)
+        const int msg_buffer_off = recv_tile_off[ msg_idx ] - dir_offset;
+
+        uint8_t const * msg_buffer = &recv_buffer[ dir_offset * particles::particle_size() ];
+        const packed_offsets src( msg_buffer_off, recv_msg_np[ dir ] );
+
+        data.unpack( msg_buffer, src, tgt_offset, recv_np );
+    }
+}
+
+} // namespace kernel
+
+void particles::isend_msg( particles & tmp, particle_sort & sort, part3d::particle_message & send ) {
+
+    /// @brief Total number of particles being sent
+    uint32_t send_np = 0;
+
+    // Copy msg_np from device memory
+    gpu::device::memcpy_tohost( sort.send.h_msg_np, sort.send.d_msg_np, ndir );
+
+    // Get message sizes
+    for( int i = 0; i < ndir; i++ ) {
+        if ( i != local_dir ) {
+            send.size[i] = sort.send.h_msg_np[i] * particle_size();
+            send_np += sort.send.h_msg_np[i];
+        } else {
+            send.size[i] = 0;
+        }
+    }
+
+    if ( send_np > 0 ) {
+        // Check if msg buffer is large enough
+        send.check_buffer( send_np * particle_size() );
+
+        // Pack data
+        dim3 grid( part3d::msg_tiles( tmp.local_ntiles ) );
+        dim3 block( 256 );
+        kernel::pack_msg <<< grid, block >>> ( tmp.view(), send.buffer, sort.send.d_msg_np );
+        gpu::device::sync();
+    }
+
+    // Start sending messages
+    send.isend();
+}
+
+void particles::unpack_msg( particle_sort & sort, part3d::particle_message & recv ) {
+    if ( recv.buffer != nullptr ) {
+        dim3 grid( part3d::msg_tiles( local_ntiles ) );
+        dim3 block( 256 );
+        kernel::unpack_msg <<< grid, block >>> ( 
+            view(),                 // Particle data
+            recv.buffer,            // Message receive buffer (all messages)
+            sort.recv.d_msg_np,     // Number of received particles per message
+            sort.recv.buffer,       // Number of received particles per edge tile
+            sort.recv.offset        // Position of each edge tile in the messages
+        );
+    }
+}
+
 void particles::tile_sort( particles & tmp, particle_sort & sort, const int * extra ) {
 
     // Reset sort data
@@ -994,12 +1215,15 @@ void particles::tile_sort( particles & tmp, particle_sort & sort, const int * ex
     // Get new number of particles per tile
     bnd_check( view(), sort.view(), local_bnd );
 
-    // Step 2b: no particle exchange between nodes yet. The incoming counts
-    // (sort.recv.buffer) are left at 0, so update_tile_info() leaves no
-    // room for particles from other nodes. Particles leaving the node are
-    // placed in the edge tiles of tmp, and then discarded.
+    // Exchange number of particles in edge tiles
+    sort.exchange_np();
 
-    // Get new offsets, including new particles that will be injected (if any)
+    // Post particle data receives
+    irecv_msg( sort, recv );
+
+    // Get new offsets, including:
+    // - Incoming particles from other nodes
+    // - New particles that will be injected (if any)
     const uint32_t total_np = update_tile_info( tmp.view(), sort, dev_tmp_uint32, scan_tmp, scan_tmp_bytes, extra );
 
     if ( total_np > max_part || total_np > tmp.max_part ) { 
@@ -1010,6 +1234,9 @@ void particles::tile_sort( particles & tmp, particle_sort & sort, const int * ex
         // Copy all particles to correct tiles in tmp buffer. Particles
         // leaving the node are placed in the edge tiles of tmp
         copy_sorted( view(), tmp.view(), sort.view(), local_bnd );
+
+        // Pack particle data and start sending (from tmp edge tiles)
+        isend_msg( tmp, sort, send );
 
         // Swap buffers, *this now holds the sorted data and new tile info
         swap_buffers( *this, tmp );
@@ -1025,9 +1252,21 @@ void particles::tile_sort( particles & tmp, particle_sort & sort, const int * ex
         // Copy outgoing particles (and particles needing shifting) to staging area
         copy_out( view(), tmp.view(), sort.view(), local_bnd );
 
+        // Pack particle data and start sending
+        isend_msg( tmp, sort, send );
+
         // Copy local particles from staging area into final positions in particle buffer
         copy_in( view(), tmp.view() );
     }
+
+    // Wait for receive messages to complete
+    recv.wait();
+
+    // Unpack received data
+    unpack_msg( sort, recv );
+
+    // Wait for sends to complete
+    send.wait();
 
     // For debug only, remove from production code
     // validate( "after tile_sort" );

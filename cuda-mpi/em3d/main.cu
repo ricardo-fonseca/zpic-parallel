@@ -981,7 +981,7 @@ int test_part_counts() {
 }
 
 // -----------------------------------------------------------------------------
-// Particles (step 2b): tile sort (local only)
+// Particles (step 2b/2c): tile sort, with particle exchange between nodes
 // -----------------------------------------------------------------------------
 
 /**
@@ -1068,7 +1068,7 @@ bool test_same( std::vector< part3d::particle_t > const & a, std::vector< part3d
 }
 
 /**
- * @brief Tests particles::tile_sort() (local only) for a single configuration
+ * @brief Tests particles::tile_sort() for a single configuration
  *
  * @details Runs several sort iterations, moving all particles to a new cell
  *          (in a neighboring tile for about half of them) before each one,
@@ -1079,9 +1079,13 @@ bool test_same( std::vector< part3d::particle_t > const & a, std::vector< part3d
  *
  *          + the contents of every local tile (all particle data), and that
  *            the tiles are packed with the requested extra space
- *          + the contents of the edge tiles (particles leaving the node),
- *            which are discarded in step 2b
+ *          + the contents of the edge tiles (particles leaving the node,
+ *            as sent to the neighbors)
  *          + which sort path was taken
+ *          + the global number of particles
+ *
+ *          Particles leaving a node must arrive at the correct tile of the
+ *          destination node (up to 26 neighbors), with all their data.
  */
 void test_tile_sort_config( uint3 const pdims, int3 const pperiodic, int3 const periodic,
     uint3 const global_ntiles, uint3 const tile_dims, bool const small_tmp ) {
@@ -1198,12 +1202,12 @@ void test_tile_sort_config( uint3 const pdims, int3 const pperiodic, int3 const 
             q.ix = make_int3( ix[0] - s[0] * td[0], ix[1] - s[1] * td[1], ix[2] - s[2] * td[2] );
             int const t1 = gtid( make_int3( dg[0], dg[1], dg[2] ) );
 
-            if ( owner[t1] == o ) {
-                m.g = make_int3( dg[0], dg[1], dg[2] ); m.ix = q.ix; m.p = q;
-                if ( o == rank ) exp_tile[ owner_lid[t1] ].push_back( q );
-            } else {
-                // Leaving the node: goes to an edge tile of the source node, then discarded
-                m.alive = false;
+            // Particle moves to the destination tile (on this or another node)
+            m.g = make_int3( dg[0], dg[1], dg[2] ); m.ix = q.ix; m.p = q;
+            if ( owner[t1] == rank ) exp_tile[ owner_lid[t1] ].push_back( q );
+
+            if ( owner[t1] != o ) {
+                // Leaving the node: goes through an edge tile of the source node
                 if ( o == rank ) {
                     int3 const lc = owner_lc[t0];
                     int const c[3] = { lc.x, lc.y, lc.z };
@@ -1253,6 +1257,16 @@ void test_tile_sort_config( uint3 const pdims, int3 const pperiodic, int3 const 
             CHECK( (uint32_t) sum <= part.get_max_part(), "iter %d: buffer overflow", iter );
         }
 
+        // Global particle conservation
+        {
+            uint64_t alive = 0;
+            for( auto & m : model ) alive += m.alive;
+            uint64_t np = part.local_np();
+            MPI_Allreduce( MPI_IN_PLACE, &np, 1, MPI_UINT64_T, MPI_SUM, parallel.get_comm() );
+            CHECK( np == alive, "iter %d: global number of particles %lu, expected %lu", 
+                   iter, (unsigned long) np, (unsigned long) alive );
+        }
+
         // Check edge tiles (in tmp before the buffer swap)
         {
             part3d::particles & e = sorted_path ? part : tmp;
@@ -1269,8 +1283,9 @@ void test_tile_sort_config( uint3 const pdims, int3 const pperiodic, int3 const 
 }
 
 /**
- * @brief Tests particles::tile_sort() (local only, step 2b) on all
- *        partitions and periodic boundaries, both sort paths
+ * @brief Tests particles::tile_sort(), including the particle exchange
+ *        between nodes, on all partitions and periodic boundaries, both sort
+ *        paths
  */
 int test_tile_sort() {
     test_header( __func__ );
