@@ -1610,10 +1610,10 @@ int main( int argc, char *argv[] ) {
 
     // test_mov_window_emf();
     // test_mov_window_inj();
-    // test_lwfa();
+    test_lwfa();
 
-    test_cathode_inj();
-    test_cathode_bc();
+    // test_cathode_inj();
+    // test_cathode_bc();
 
     // test_warm( );
     /*

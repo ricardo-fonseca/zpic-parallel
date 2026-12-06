@@ -4,17 +4,16 @@
  * @file sort3d.hpp
  * @brief Temporary data for sorting 3D tiled particle buffers
  * 
- * @note Development version, local to em3d (step 2).
  */
 
 #include <cstdint>
 #include <cstddef>
 
-#include "core/vec_types.cuh"
-#include "parallel/partition.hpp"
-#include "core/gpu.cuh"
-#include "util/memory.cuh"
-#include "util/math.hpp"
+#include "../core/vec_types.cuh"
+#include "../parallel/partition.hpp"
+#include "../core/gpu.cuh"
+#include "../util/memory.cuh"
+#include "../util/math.hpp"
 
 #include "comms3d.hpp"
 

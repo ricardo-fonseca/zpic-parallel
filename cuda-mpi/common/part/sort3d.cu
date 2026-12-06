@@ -2,7 +2,6 @@
  * @file sort3d.cu
  * @brief Temporary data for sorting 3D tiled particle buffers
  * 
- * @note Development version, local to em3d (step 2).
  */
 
 #include "sort3d.hpp"

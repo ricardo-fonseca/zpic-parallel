@@ -6,12 +6,12 @@
 
 - [x] Step 1: 3D parallel partition (`mpi::cart3d`) and tiled grids
       (`grid::tiled3d`, `grid::tiled3d_vec3`), with tests
-- [ ] Step 2: particles (`part3d`), tile sort and particle exchange
+- [x] Step 2: particles (`part3d`), tile sort and particle exchange
   - [x] 2a: edge tiles (27 directions), `bnd_check()`, tile counts and
         `update_tile_info()` (device-wide scan)
   - [x] 2b: tile sort, local only (`copy_out` / `copy_in` and `copy_sorted`)
   - [x] 2c: particle exchange with up to 26 neighbors
-  - [ ] 2d: generic version in `common/part` (`particles3d_impl.cuh`)
+  - [x] 2d: generic version in `common/part` (`particles3d_impl.cuh`)
 - [ ] Step 3: fields (3D Yee), boundaries, filters, plane wave laser
 - [ ] Step 4: species (push, current deposition), current, charge
 - [ ] Step 5: moving window, focused Gaussian laser, cathode
@@ -43,9 +43,11 @@ leaving a node must arrive, with all their data, at the correct tile of the
 destination node (up to 26 neighbors), and the global number of particles is
 checked after every sort.
 
-The 3D particle code is developed first in `part3d/`, with fixed
-quantities (`ix`, `x`, `u`), and will then be turned into the generic
-version in `common/part`.
+The 3D particle code is the generic version in `common/part`
+(`particles3d_common.hpp` / `particles3d_impl.cuh`, with the shared helpers
+`part_tiles3d.cuh`, `comms3d.hpp`, `message3d.hpp` and `sort3d.hpp`). em3d
+defines its particle quantities (`x`, `u`; the cell index `ix` is always
+present) in `part3d/particles.hpp`.
 
 `test_tiled_grid()` (3D version of em2ds `test_tiled_grid()`) sets every tile
 to its global index, exchanges guard cells, shifts the grid left by 10 cells

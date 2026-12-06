@@ -1,33 +1,40 @@
 #pragma once
 
 /**
- * @file message3d.hpp
- * @brief Particle data messages for 3D tiled particle buffers
+ * @file message.hpp
+ * @brief Particle data messages (any number of dimensions)
  *
- * @note Development version, local to em3d (step 2). Port of the 2D
- *       part2d::particle_message class to 27 directions.
+ * @details Shared implementation of the particle data messages, used by
+ *          the 2D (`part2d::particle_message`, message2d.hpp) and 3D
+ *          (`part3d::particle_message`, message3d.hpp) particle classes. The
+ *          dimension specific wrappers only set the neighbor ranks.
  */
 
 #include <cstdint>
 
-#include "parallel/partition.hpp"
-#include "util/memory.cuh"
-#include "util/math.hpp"
-#include "util/error.hpp"
+#include "../parallel/partition.hpp"
+#include "../util/memory.cuh"
+#include "../util/math.hpp"
+#include "../util/error.hpp"
 
-#include "part_tiles3d.cuh"
-#include "comms3d.hpp"
-
-namespace part3d {
+namespace part {
 
 /**
  * @brief Class for handling particle data messages
  *
  * @details Holds a single (device) buffer for the messages to / from all
- *          26 neighbors. Messages are stored in direction order, and
- *          messages to / from directions with no neighbor, or with no data,
- *          are not sent / posted.
+ *          neighbors. Messages are stored in direction order, and messages
+ *          to / from directions with no neighbor, or with no data, are not
+ *          sent / posted.
+ *
+ * @note    Not meant to be used directly; use the dimension specific
+ *          wrappers (`part2d::particle_message`, `part3d::particle_message`)
+ *
+ * @tparam ndir     Number of directions (including the local one), e.g. 9
+ *                  for 2D, 27 for 3D. Direction `dir` and direction
+ *                  `( ndir - 1 ) - dir` must be opposite.
  */
+template< int ndir >
 class particle_message {
 
     private:
@@ -35,7 +42,7 @@ class particle_message {
     /**
      * @brief Message tag for incoming messages
      *
-     * @param dir   Communication direction (0-26)
+     * @param dir   Communication direction
      * @return int
      */
     inline int source_tag( int dir ) {
@@ -45,7 +52,7 @@ class particle_message {
     /**
      * @brief Message tag for outgoing messages
      *
-     * @param dir   Communication direction (0-26)
+     * @param dir   Communication direction
      * @return int
      */
     inline int dest_tag( int dir ) {
@@ -66,20 +73,17 @@ class particle_message {
     /// @brief Message handles
     MPI_Request requests[ ndir ];
 
-    public:
-
-    /// @brief Particle data (packed)
-    uint8_t * buffer;
-    /// @brief Individual message size (bytes)
-    int size[ ndir ];
+    protected:
 
     /**
      * @brief Construct a new particle message object
      *
-     * @param par       Parallel partition
-     * @param periodic  Global periodic boundaries for particles
+     * @note Neighbor ranks are initialized to -1 (no neighbor), the wrapper
+     *       classes must call set_neighbors()
+     *
+     * @param par   Parallel partition
      */
-    particle_message( const mpi::cart3d & par, int3 const periodic ) {
+    explicit particle_message( const mpi::cart & par ) {
 
         // Buffers for particle data messages (initially empty)
         buffer = nullptr;
@@ -90,7 +94,7 @@ class particle_message {
 
         // Initialize neighbor ranks and message requests
         for( int dir = 0; dir < ndir; dir++ ) {
-            neighbor[ dir ] = part3d::dir_neighbor( dir, par, periodic );
+            neighbor[ dir ] = -1;
             requests[ dir ] = MPI_REQUEST_NULL;
             size[ dir ] = 0;
         }
@@ -112,6 +116,27 @@ class particle_message {
         }
         gpu::device::free( buffer );
     }
+
+    /**
+     * @brief Sets the neighbor ranks
+     *
+     * @param rank  Function returning the neighbor rank for a direction (-1
+     *              if no neighbor)
+     */
+    template< class F >
+    void set_neighbors( F && rank ) {
+        if ( active != message_type::none )
+            util::fatal( "particle_message::update_neighbors() - called on an active message" );
+        for( int dir = 0; dir < ndir; dir++ )
+            neighbor[ dir ] = rank( dir );
+    }
+
+    public:
+
+    /// @brief Particle data (packed)
+    uint8_t * buffer;
+    /// @brief Individual message size (bytes)
+    int size[ ndir ];
 
     particle_message( const particle_message & ) = delete;
     particle_message( particle_message && ) = delete;
@@ -191,20 +216,6 @@ class particle_message {
         for( int i = 0; i < ndir; i++ ) size[i] = 0;
         return ierr;
     }
-
-    /**
-     * @brief Update neighbor ranks
-     *
-     * @param par           Parallel partition
-     * @param periodic      Global periodic boundaries
-     */
-    void update_neighbors( const mpi::cart3d & par, const int3 periodic ) {
-        if ( active != message_type::none )
-            util::fatal( "particle_message::update_neighbors() - called on an active message" );
-        for( int dir = 0; dir < ndir; dir++ )
-            neighbor[ dir ] = part3d::dir_neighbor( dir, par, periodic );
-    }
-
 };
 
 }

@@ -4,10 +4,9 @@
  * @file comms3d.hpp
  * @brief Neighbor nodes for exchanging particles (3D)
  * 
- * @note Development version, local to em3d (step 2).
  */
 
-#include "parallel/partition.hpp"
+#include "../parallel/partition.hpp"
 #include "part_tiles3d.cuh"
 
 namespace part3d {

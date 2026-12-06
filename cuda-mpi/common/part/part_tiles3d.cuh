@@ -28,11 +28,10 @@
  *          tile coordinates along the directions with a 0 component, x
  *          varying fastest.
  * 
- * @note Development version, local to em3d (step 2).
  */
 
-#include "core/vec_types.cuh"
-#include "bnd_type3d.hpp"
+#include "../core/vec_types.cuh"
+#include "bnd_type.hpp"
 
 namespace part3d {
 
