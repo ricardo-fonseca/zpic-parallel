@@ -168,6 +168,10 @@ class tiled3d_vec3 : public grid::tiled3d< vec3<S> >
     using grid::tiled3d< V > :: kernel3_x;
     using grid::tiled3d< V > :: kernel3_y;
     using grid::tiled3d< V > :: kernel3_z;
+    using grid::tiled3d< V > :: kernel3_xy;
+    using grid::tiled3d< V > :: kernel3_xz;
+    using grid::tiled3d< V > :: kernel3_yz;
+    using grid::tiled3d< V > :: kernel3_xyz;
     using grid::tiled3d< V > :: buffer;
     using grid::tiled3d< V > :: tile_data;
     using grid::tiled3d< V > :: tile_buffer;

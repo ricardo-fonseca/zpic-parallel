@@ -697,6 +697,102 @@ void kernel3( tiled3d_view<T> tiles, S const a, S const b, S const c, int const 
     );
 }
 
+/**
+ * @brief One pass of a separable 3 point convolution, see kernel3_sep()
+ *
+ * @note Computes dst = [a,b,c] ⊗ src along `axis`. The result is computed
+ *       on the tile interior (plus the first upper guard cell if ext = 1)
+ *       along all directions except those in `ext_mask`, where it is also
+ *       computed on the first lower and on one additional upper guard cell,
+ *       as needed by the following passes.
+ */
+template< int axis, unsigned int ext_mask, typename T, typename S >
+__device__ inline void kernel3_pass( tiled3d_view<T> const & tiles,
+    T const * __restrict__ src, T * __restrict__ dst,
+    S const a, S const b, S const c, int const ext )
+{
+    const auto ystride = tiles.tile_ystride();
+    const auto zstride = tiles.tile_zstride();
+    const int stride = ( axis == 0 ) ? 1 : ( ( axis == 1 ) ? ystride : zstride );
+
+    uint3 origin = make_uint3( tiles.gc.x.lower, tiles.gc.y.lower, tiles.gc.z.lower );
+    uint3 size   = make_uint3( tiles.tile_dims.x + ext, tiles.tile_dims.y + ext, tiles.tile_dims.z + ext );
+    if constexpr ( ext_mask & 1 ) { origin.x -= 1; size.x += 2; }
+    if constexpr ( ext_mask & 2 ) { origin.y -= 1; size.y += 2; }
+    if constexpr ( ext_mask & 4 ) { origin.z -= 1; size.z += 2; }
+
+    box_for( origin, size, ystride, zstride,
+        [&]( unsigned int const off, unsigned int ) {
+            dst[ off ] = src[ off - stride ] * a +
+                         src[ off          ] * b +
+                         src[ off + stride ] * c;
+        }
+    );
+}
+
+/**
+ * @brief CUDA kernel for a separable 3 point convolution [a,b,c] along all
+ *        directions in `mask` (bit 0 - x, bit 1 - y, bit 2 - z)
+ *
+ * @note The passes are done in x, y, z order with a single kernel launch.
+ *       Every pass except the last one is also computed on the guard cell
+ *       layers immediately before / after the tile along the directions
+ *       filtered afterwards, so that the following passes can be done
+ *       locally. This reads the edge / corner guard cells, which must be up
+ *       to date (as is the case after copy_to_gc()). The result is the same
+ *       as applying the 1D passes in sequence with a guard cell update after
+ *       each pass.
+ *
+ * @note Uses 2 * tile_vol elements of dynamic shared memory. Only the tile
+ *       interior (plus the extension below, if requested) is written; guard
+ *       cells must be updated afterwards. Launch with
+ *       grid( local_ntiles.x, local_ntiles.y, local_ntiles.z ).
+ *
+ * @note With ext = 1 the result is also computed on the first upper guard
+ *       cell along all directions (ix = nx, iy = ny, iz = nz). Requires 2
+ *       upper guard cells along the filtered directions and 1 along the
+ *       other directions. See kernel3().
+ *
+ * @tparam mask     Filtered directions, must have at least 2 bits set
+ * @param ext       0 - interior only, 1 - include first upper guard cells
+ */
+template< unsigned int mask, typename T, typename S >
+__global__
+void kernel3_sep( tiled3d_view<T> tiles, S const a, S const b, S const c, int const ext )
+{
+    static_assert( mask == 3 || mask == 5 || mask == 6 || mask == 7, 
+        "kernel3_sep requires at least 2 filtered directions" );
+
+    T * __restrict__ shm = gpu::block::shared_mem<T>();
+    T * __restrict__ A = & shm[ 0 ];
+    T * __restrict__ B = & shm[ tiles.tile_vol ];
+
+    const uint3 tile_idx = make_uint3( blockIdx.x, blockIdx.y, blockIdx.z );
+    T * __restrict__ buffer = tiles.tile_buffer( tile_idx );
+
+    // Copy data from tile buffer
+    gpu::block::memcpy( A, buffer, tiles.tile_vol );
+    gpu::block::sync();
+
+    if constexpr ( mask == 7 ) {
+        // x pass: A -> B, extended along y and z
+        kernel3_pass< 0, 6 >( tiles, A, B, a, b, c, ext );
+        gpu::block::sync();
+        // y pass: B -> A, extended along z
+        kernel3_pass< 1, 4 >( tiles, B, A, a, b, c, ext );
+        gpu::block::sync();
+        // z pass: A -> tile buffer
+        kernel3_pass< 2, 0 >( tiles, A, buffer, a, b, c, ext );
+    } else {
+        // 2 directions
+        constexpr int first  = ( mask & 1 ) ? 0 : 1;
+        constexpr int second = ( mask & 4 ) ? 2 : 1;
+        kernel3_pass< first, ( 1u << second ) >( tiles, A, B, a, b, c, ext );
+        gpu::block::sync();
+        kernel3_pass< second, 0 >( tiles, B, buffer, a, b, c, ext );
+    }
+}
+
 } // namespace tiled3d
 } // namespace kernel
 
@@ -1577,6 +1673,53 @@ class tiled3d {
         copy_to_gc();
     }
 
+    /**
+     * @brief Separable convolution with a 3 point kernel [a,b,c] along all
+     *        directions in `mask`
+     * 
+     * @note See kernel3_xy(), kernel3_xz(), kernel3_yz() and kernel3_xyz()
+     */
+    template < unsigned int mask, typename S >
+    void kernel3_sep_dirs( S const a, S const b, S const c, bool const upper_ext ) {
+
+        char const * const name = ( mask == 3 ) ? "xy" : ( mask == 5 ) ? "xz" : ( mask == 6 ) ? "yz" : "xyz";
+        unsigned int const gcl[3] = { gc.x.lower, gc.y.lower, gc.z.lower };
+        unsigned int const gcu[3] = { gc.x.upper, gc.y.upper, gc.z.upper };
+
+        for( int d = 0; d < 3; d++ ) {
+            if ( ( mask & ( 1u << d ) ) && ( gcl[d] == 0 || gcu[d] == 0 ) ) {
+                util::fatal( std::string( "kernel3_" ) + name + "() requires at least 1 guard cell at both "
+                             "the lower and upper boundaries along the filtered directions." );
+            }
+        }
+
+        if ( upper_ext ) {
+            bool ok = true;
+            for( int d = 0; d < 3; d++ ) 
+                ok = ok && ( gcu[d] >= ( ( mask & ( 1u << d ) ) ? 2u : 1u ) );
+            if ( ! ok ) {
+                util::fatal( std::string( "kernel3_" ) + name + "() with upper_ext requires at least 2 upper " +
+                             "guard cells along the filtered directions and 1 along the other directions." );
+            }
+        }
+
+        size_t const shm_size = 2 * tile_vol * sizeof(T);
+        if ( shm_size > gpu::block::shared_mem_size() ) {
+            util::fatal( std::string( "grid::tiled3d::kernel3_" ) + name + 
+                         "(), tile size too large, insufficient shared memory" );
+        }
+
+        dim3 grid( local_ntiles.x, local_ntiles.y, local_ntiles.z );
+
+        gpu::block::set_shmem_size( kernel::tiled3d::kernel3_sep<mask,T,S>, shm_size );
+        kernel::tiled3d::kernel3_sep<mask> <<< grid, 1024, shm_size >>> ( 
+            view(), a, b, c, upper_ext ? 1 : 0
+        ); 
+
+        // Update guard cells
+        copy_to_gc();
+    }
+
     public:
 
     /**
@@ -1620,6 +1763,64 @@ class tiled3d {
     template < typename S >
     void kernel3_z( S const a, S const b, S const c, bool const upper_ext = false ) {
         kernel3_dir<2>( a, b, c, upper_ext );
+    }
+
+    /**
+     * @brief Perform a separable convolution with a 3 point kernel [a,b,c]
+     *        along x and y (single kernel launch and guard cell update)
+     * 
+     * @note Same result as kernel3_x() followed by kernel3_y(). Guard cells
+     *       must be up to date on entry (including edge / corner guard
+     *       cells). Guard cells are updated on exit. Requires 2 * tile_vol
+     *       elements of shared memory.
+     * 
+     * @warning Collective operation, must be called by all parallel nodes.
+     * 
+     * @param a             Kernel value a
+     * @param b             Kernel value b
+     * @param c             Kernel value c
+     * @param upper_ext     (optional) Also compute the result on the first
+     *                      upper guard cell along all directions, see 
+     *                      kernel::tiled3d::kernel3_sep(). Requires 2 upper
+     *                      guard cells along the filtered directions and 1
+     *                      along the other directions.
+     */
+    template < typename S >
+    void kernel3_xy( S const a, S const b, S const c, bool const upper_ext = false ) {
+        kernel3_sep_dirs<3>( a, b, c, upper_ext );
+    }
+
+    /**
+     * @brief Perform a separable convolution with a 3 point kernel [a,b,c]
+     *        along x and z
+     * 
+     * @note See kernel3_xy()
+     */
+    template < typename S >
+    void kernel3_xz( S const a, S const b, S const c, bool const upper_ext = false ) {
+        kernel3_sep_dirs<5>( a, b, c, upper_ext );
+    }
+
+    /**
+     * @brief Perform a separable convolution with a 3 point kernel [a,b,c]
+     *        along y and z
+     * 
+     * @note See kernel3_xy()
+     */
+    template < typename S >
+    void kernel3_yz( S const a, S const b, S const c, bool const upper_ext = false ) {
+        kernel3_sep_dirs<6>( a, b, c, upper_ext );
+    }
+
+    /**
+     * @brief Perform a separable convolution with a 3 point kernel [a,b,c]
+     *        along x, y and z
+     * 
+     * @note See kernel3_xy()
+     */
+    template < typename S >
+    void kernel3_xyz( S const a, S const b, S const c, bool const upper_ext = false ) {
+        kernel3_sep_dirs<7>( a, b, c, upper_ext );
     }
 
     /**

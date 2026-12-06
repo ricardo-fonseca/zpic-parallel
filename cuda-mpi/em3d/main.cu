@@ -19,6 +19,7 @@
 #include <cstring>
 #include <cmath>
 #include <map>
+#include <memory>
 
 #include "core/gpu.cuh"
 #include "parallel/mpi.hpp"
@@ -33,6 +34,7 @@
 #include "part3d/particles.hpp"
 
 #include "emf.hpp"
+#include "filter.hpp"
 
 /// @brief Number of failed checks on the local process
 static int nerr = 0;
@@ -180,8 +182,8 @@ int64_t buffer_value( int64_t const t, int64_t const p ) {
  *          on all nodes) that map to it
  *       3. tiled3d_vec3 scatter( x, y, z, scale ), gather( fc ),
  *          gather( x, y, z ) and copy_to_gc()
- *       Also checks kernel3_x / y / z() (when there are guard cells on all
- *       sides) and x_shift_left() (up to gc.x.upper cells), comparing every
+ *       Also checks kernel3_x / y / z() and the separable kernel3_xy / xz /
+ *       yz / xyz() (when there are guard cells on all sides) and x_shift_left() (up to gc.x.upper cells), comparing every
  *       cell of every tile buffer with the expected values.
  */
 void test_tiled3d_config( grid_config const & c ) {
@@ -292,6 +294,31 @@ void test_tiled3d_config( grid_config const & c ) {
             }
             cur = next;
             check_buffer( name[d] );
+        }
+
+        // Separable filters [2,1,-1] (asymmetric, to catch direction errors)
+        // along 2 and 3 directions, compared with 1D passes in x, y, z order
+        unsigned const masks[] = { 3, 5, 6, 7 };
+        char const * const sname[] = { "kernel3_xy", "kernel3_xz", "kernel3_yz", "kernel3_xyz" };
+        for( int s = 0; s < 4; s++ ) {
+            switch( masks[s] ) {
+                case 3: g.kernel3_xy ( 2, 1, -1 ); break;
+                case 5: g.kernel3_xz ( 2, 1, -1 ); break;
+                case 6: g.kernel3_yz ( 2, 1, -1 ); break;
+                case 7: g.kernel3_xyz( 2, 1, -1 ); break;
+            }
+            for( int d = 0; d < 3; d++ ) {
+                if ( ! ( masks[s] & ( 1u << d ) ) ) continue;
+                std::vector<int64_t> next( cur.size() );
+                for( unsigned k = 0; k < G.z; k++ ) for( unsigned j = 0; j < G.y; j++ ) for( unsigned i = 0; i < G.x; i++ ) {
+                    next[ ( k * G.y + j ) * (size_t) G.x + i ] = 
+                        2 * value_at( cur, i - dir[d].x, j - dir[d].y, k - dir[d].z ) +
+                            value_at( cur, i, j, k ) -
+                            value_at( cur, i + dir[d].x, j + dir[d].y, k + dir[d].z );
+                }
+                cur = next;
+            }
+            check_buffer( sname[s] );
         }
     }
 
@@ -1714,6 +1741,41 @@ void visit_all( grid::tiled3d_vec3<float> & g, F f ) {
 }
 
 /**
+ * @brief Sets the E and B fields of an emf object to a cavity mode at time t
+ *
+ * @details Only the values inside the tiles (and on the upper PMC wall nodes,
+ *          see emf::update_gc()) are set from the mode; all other guard
+ *          cells are set to an invalid value and then updated with
+ *          emf::update_gc(). Guard cells beyond open (none) boundaries are
+ *          not modified by update_gc(), these are set to 0.
+ */
+void set_mode_fields( em3d::emf & emf, yee_standing const & mode, em3d::emf::bc_type const bc,
+    uint3 const gdims, double const t ) {
+    int const gd[3] = { (int) gdims.x, (int) gdims.y, (int) gdims.z };
+    em3d::emf::bc::type const lo[3] = { bc.x.lower, bc.y.lower, bc.z.lower };
+    em3d::emf::bc::type const up[3] = { bc.x.upper, bc.y.upper, bc.z.upper };
+    auto init = [&]( bool isE, int c, int gi, int gj, int gl, bool inner ) -> float {
+        int const g[3] = { gi, gj, gl };
+        // `wall_node` is true if the cell is outside the global grid only
+        // along axes where it is on an upper PMC wall node
+        bool open_out = false, wall_node = true;
+        for( int a = 0; a < 3; a++ ) {
+            if ( g[a] < 0 && lo[a] == em3d::emf::bc::none ) open_out = true;
+            if ( g[a] >= gd[a] && up[a] == em3d::emf::bc::none ) open_out = true;
+            if ( ( g[a] < 0 || g[a] >= gd[a] ) &&
+                ! ( g[a] == gd[a] && up[a] == em3d::emf::bc::pmc ) ) wall_node = false;
+        }
+        if ( inner || wall_node )
+            return isE ? mode.E( c, gi, gj, gl, t ) : mode.B( c, gi, gj, gl, t );
+        if ( open_out ) return 0;
+        return 1e30f;
+    };
+    fill_all( * emf.E, [&]( int c, int i, int j, int l, bool inner ) { return init( true,  c, i, j, l, inner ); } );
+    fill_all( * emf.B, [&]( int c, int i, int j, int l, bool inner ) { return init( false, c, i, j, l, inner ); } );
+    emf.update_gc();
+}
+
+/**
  * @brief Tests the Yee solver with boundary conditions, single configuration
  *
  * @details Initializes an exact cavity mode (see yee_standing), advances it
@@ -1748,34 +1810,8 @@ uint64_t test_yee_bc_config( uint3 const pdims, uint3 const tile_dims, uint3 con
 
     yee_standing const mode( m, bc, box, gdims, dt, double3{ 0.3, -1.0, 0.7 } );
 
-    // Initial fields: set the values inside the tiles (and on upper PMC wall
-    // nodes, see emf::update_gc()), with all other guard cells set to an
-    // invalid value, then update the guard cells. Guard cells beyond open
-    // (none) boundaries are not modified by update_gc(), these are set to 0.
-    {
-        int const gd[3] = { (int) gdims.x, (int) gdims.y, (int) gdims.z };
-        em3d::emf::bc::type const lo[3] = { bc.x.lower, bc.y.lower, bc.z.lower };
-        em3d::emf::bc::type const up[3] = { bc.x.upper, bc.y.upper, bc.z.upper };
-        auto init = [&]( bool isE, int c, int gi, int gj, int gl, bool inner ) -> float {
-            int const g[3] = { gi, gj, gl };
-            // `wall_node` is true if the cell is outside the global grid only
-            // along axes where it is on an upper PMC wall node
-            bool open_out = false, wall_node = true;
-            for( int a = 0; a < 3; a++ ) {
-                if ( g[a] < 0 && lo[a] == em3d::emf::bc::none ) open_out = true;
-                if ( g[a] >= gd[a] && up[a] == em3d::emf::bc::none ) open_out = true;
-                if ( ( g[a] < 0 || g[a] >= gd[a] ) &&
-                    ! ( g[a] == gd[a] && up[a] == em3d::emf::bc::pmc ) ) wall_node = false;
-            }
-            if ( inner || wall_node )
-                return isE ? mode.E( c, gi, gj, gl, 0 ) : mode.B( c, gi, gj, gl, 0 );
-            if ( open_out ) return 0;
-            return 1e30f;
-        };
-        fill_all( * emf.E, [&]( int c, int i, int j, int l, bool inner ) { return init( true,  c, i, j, l, inner ); } );
-        fill_all( * emf.B, [&]( int c, int i, int j, int l, bool inner ) { return init( false, c, i, j, l, inner ); } );
-    }
-    emf.update_gc();
+    // Initial fields (all guard cells are set by emf::update_gc())
+    set_mode_fields( emf, mode, bc, gdims, 0 );
 
     for( int n = 0; n < niter; n++ ) emf.advance();
 
@@ -1880,6 +1916,186 @@ int test_yee_bc() {
     return test_result( __func__, nconfig );
 }
 
+/// @brief Filter used by test_filter()
+struct filter_config {
+    char const * name;
+    bool compensated;
+    em3d::filter::axis dirs;
+    unsigned order;
+
+    std::unique_ptr<em3d::filter::digital> make() const {
+        if ( compensated ) return std::make_unique<em3d::filter::compensated>( dirs, order );
+        return std::make_unique<em3d::filter::binomial>( dirs, order );
+    }
+
+    /// @brief Transfer function for a mode with phase advance θ = k Δ along `axis`
+    double transfer( int const axis, double const theta ) const {
+        if ( ! ( static_cast<unsigned>( dirs ) & ( 1u << axis ) ) ) return 1;
+        double const c = std::cos( theta );
+        double f = std::pow( 0.5 + 0.5 * c, order );
+        if ( compensated ) f *= 1 + 0.5 * order * ( 1 - c );
+        return f;
+    }
+};
+
+/**
+ * @brief Tests a digital filter on E and B, single configuration
+ *
+ * @details Sets the fields to a cavity mode (see yee_standing), applies the
+ *          filter to E and B with `ext` (and, with conducting walls, a
+ *          post-pass hook calling emf::update_gc()), and compares all values
+ *          in the range xmin <= ix < xmax, including guard cells, with the
+ *          mode times the exact filter transfer function (any 3 point
+ *          symmetric kernel multiplies a sinusoid by a constant, regardless
+ *          of its phase / staggering).
+ *
+ * @return  Checksum of the final fields (inside the tiles)
+ */
+uint64_t test_filter_config( uint3 const pdims, uint3 const tile_dims, uint3 const gdims,
+    double3 const box, em3d::emf::bc_type const bc, int3 const m, filter_config const & fc,
+    unsigned const xmin, unsigned const xmax, double & max_err ) {
+
+    int3 const periodic = make_int3( bc.x.lower == em3d::emf::bc::periodic,
+                                     bc.y.lower == em3d::emf::bc::periodic,
+                                     bc.z.lower == em3d::emf::bc::periodic );
+    mpi::cart3d parallel( pdims, periodic );
+    uint3 const ntiles = make_uint3( gdims.x / tile_dims.x, gdims.y / tile_dims.y, gdims.z / tile_dims.z );
+
+    float3 const fbox = make_float3( box.x, box.y, box.z );
+    float3 const dx   = make_float3( box.x / gdims.x, box.y / gdims.y, box.z / gdims.z );
+    double const dt   = 0.95 * em3d::emf::courant( dx );
+
+    em3d::emf emf( ntiles, tile_dims, fbox, dt, parallel );
+    emf.set_bc( bc );
+
+    yee_standing const mode( m, bc, box, gdims, dt, double3{ 0.3, -1.0, 0.7 } );
+
+    // Time at which both E and B are non-zero
+    double const t = 0.3 / mode.w;
+    set_mode_fields( emf, mode, bc, gdims, t );
+
+    auto cond = []( em3d::emf::bc::type const t ) { return t == em3d::emf::bc::pec || t == em3d::emf::bc::pmc; };
+    bool const walls = cond( bc.x.lower ) || cond( bc.x.upper ) || cond( bc.y.lower ) ||
+                       cond( bc.y.upper ) || cond( bc.z.lower ) || cond( bc.z.upper );
+    em3d::filter::digital::hook post_pass;
+    if ( walls ) post_pass = [ &emf ]() { emf.update_gc(); };
+
+    auto filter = fc.make();
+    filter -> apply( * emf.E, true, post_pass );
+    filter -> apply( * emf.B, true, post_pass );
+
+    double factor = 1;
+    for( int a = 0; a < 3; a++ ) factor *= fc.transfer( a, mode.k[a] * mode.dx[a] );
+
+    double err = 0;
+    uint64_t checksum = 0;
+    for( int q = 0; q < 2; q++ ) {
+        visit_all( q == 0 ? * emf.E : * emf.B, [&]( float3 const & val, int gi, int gj, int gl, bool inner ) {
+            float const v3[3] = { val.x, val.y, val.z };
+            if ( gi >= (int) xmin && gi < (int) xmax ) {
+                for( int c = 0; c < 3; c++ ) {
+                    double const ref = factor * ( ( q == 0 ) ? mode.E( c, gi, gj, gl, t ) : mode.B( c, gi, gj, gl, t ) );
+                    err = std::max( err, std::abs( v3[c] - ref ) );
+                }
+            }
+            if ( inner ) {
+                uint64_t const gidx = ( static_cast<uint64_t>( gl ) * gdims.y + gj ) * gdims.x + gi;
+                for( int c = 0; c < 3; c++ ) {
+                    uint32_t bits; std::memcpy( &bits, &v3[c], 4 );
+                    checksum ^= hash64( ( gidx * 8 + 3 * q + c ) ^ ( static_cast<uint64_t>( bits ) << 40 ) ^ ( static_cast<uint64_t>( bits ) * 0x2545F4914F6CDD1DULL ) );
+                }
+            }
+        });
+    }
+    MPI_Allreduce( MPI_IN_PLACE, &err, 1, MPI_DOUBLE, MPI_MAX, parallel.get_comm() );
+    MPI_Allreduce( MPI_IN_PLACE, &checksum, 1, MPI_UINT64_T, MPI_BXOR, parallel.get_comm() );
+
+    CHECK( err < 1e-5, "%s: max. error vs. analytic solution %g (pdims %u,%u,%u tile %u,%u,%u)", 
+        fc.name, err, pdims.x, pdims.y, pdims.z, tile_dims.x, tile_dims.y, tile_dims.z );
+    max_err = std::max( max_err, err );
+
+    return checksum;
+}
+
+/**
+ * @brief Tests the digital filters (all filter directions, binomial and
+ *        compensated) with periodic, PEC / PMC and open boundaries, on all
+ *        partitions, for several tile sizes
+ *
+ * @details See test_filter_config(). The filtered fields must also be
+ *          bit-identical for all partitions and tile sizes. For open (none)
+ *          boundaries only the cells that the boundary cannot affect (1 cell
+ *          per pass) are checked.
+ */
+int test_filter() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    using bc = em3d::emf::bc;
+    using ax = em3d::filter::axis;
+    uint3   const gdims = make_uint3( 36, 24, 24 );
+    double3 const box   = double3{ 3.6, 2.0, 1.8 };
+    uint3   const tiles[] = { make_uint3( 4, 4, 3 ), make_uint3( 6, 3, 4 ) };
+
+    auto make_bc = []( bc::type xl, bc::type xu, bc::type yl, bc::type yu, bc::type zl, bc::type zu ) {
+        em3d::emf::bc_type b;
+        b.x.lower = xl; b.x.upper = xu;
+        b.y.lower = yl; b.y.upper = yu;
+        b.z.lower = zl; b.z.upper = zu;
+        return b;
+    };
+
+    struct bc_config {
+        const char * name;
+        em3d::emf::bc_type bc;
+        unsigned xmin, xmax;
+    };
+
+    bc_config const bcs[] = {
+        { "periodic",                    make_bc( bc::periodic, bc::periodic, bc::periodic, bc::periodic, bc::periodic, bc::periodic ), 0, gdims.x },
+        { "pec (all faces)",             make_bc( bc::pec, bc::pec, bc::pec, bc::pec, bc::pec, bc::pec ), 0, gdims.x },
+        { "pmc (all faces)",             make_bc( bc::pmc, bc::pmc, bc::pmc, bc::pmc, bc::pmc, bc::pmc ), 0, gdims.x },
+        { "x pec/pmc, y pmc/pec, z per", make_bc( bc::pec, bc::pmc, bc::pmc, bc::pec, bc::periodic, bc::periodic ), 0, gdims.x },
+        { "x none, y pec, z pmc/pec",    make_bc( bc::none, bc::none, bc::pec, bc::pec, bc::pmc, bc::pec ), 6, gdims.x - 6 },
+    };
+
+    filter_config const filters[] = {
+        { "binomial x 1",      false, ax::x,   1 },
+        { "compensated y 2",   true,  ax::y,   2 },
+        { "binomial z 2",      false, ax::z,   2 },
+        { "compensated xy 1",  true,  ax::xy,  1 },
+        { "binomial xz 3",     false, ax::xz,  3 },
+        { "compensated yz 1",  true,  ax::yz,  1 },
+        { "binomial xyz 1",    false, ax::xyz, 1 },
+        { "compensated xyz 2", true,  ax::xyz, 2 },
+    };
+
+    for( auto const & b : bcs ) {
+        int n = 0;
+        double max_err = 0;
+        for( auto const & f : filters ) {
+            uint64_t ref = 0;
+            bool have_ref = false;
+            for_all_partitions( [&]( uint3 const dims ) {
+                for( auto const & td : tiles ) {
+                    if ( gdims.x / td.x < dims.x || gdims.y / td.y < dims.y || gdims.z / td.z < dims.z ) continue;
+
+                    uint64_t const cs = test_filter_config( dims, td, gdims, box, b.bc, 
+                        make_int3( 3, 2, 2 ), f, b.xmin, b.xmax, max_err );
+                    if ( ! have_ref ) { ref = cs; have_ref = true; }
+                    CHECK( cs == ref, "%s, %s: fields not bit-identical to the first configuration (pdims %u,%u,%u tile %u,%u,%u)",
+                        b.name, f.name, dims.x, dims.y, dims.z, td.x, td.y, td.z );
+                    n++;
+                }
+            });
+        }
+        if ( mpi::rank() == 0 ) printf( "  %-28s %3d configurations, max. error %.2e\n", b.name, n, max_err );
+        nconfig += n;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
 int main( int argc, char *argv[] ) {
 
     // Initialize the MPI environment
@@ -1897,6 +2113,7 @@ int main( int argc, char *argv[] ) {
     errors += test_tile_sort();
     errors += test_yee();
     errors += test_yee_bc();
+    errors += test_filter();
 
     if ( mpi::root() ) {
         std::cout << ansi::bold << ( errors ? ansi::red + "Some tests failed" : ansi::green + "All tests passed" )

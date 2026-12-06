@@ -15,6 +15,10 @@
 - [ ] Step 3: fields (3D Yee), boundaries, filters, plane wave laser
   - [x] 3a: 3D Yee solver (`em3d::emf`), periodic boundaries only
   - [x] 3b: PEC / PMC / open (`none`) boundaries on all 6 faces
+  - [x] `emf::update_gc()` (guard cells after direct field changes)
+  - [x] 3c: digital filters (`em3d::filter`, binomial / compensated, along
+        any combination of x, y, z)
+  - [ ] 3d: plane wave laser
 - [ ] Step 4: species (push, current deposition), current, charge
 - [ ] Step 5: moving window, focused Gaussian laser, cathode
 - [ ] Step 6: diagnostics
@@ -66,6 +70,18 @@ walls). The initial fields are set inside the tiles only (plus the free
 values on upper PMC wall nodes), all other guard cells start with an invalid
 value and are set by `emf::update_gc()`. For open boundaries only the cells that the boundary
 cannot have reached are compared.
+
+`test_filter()` sets the fields to an exact cavity mode and applies binomial
+and compensated filters along every combination of directions (single
+direction passes use `kernel3_x / y / z()`, 2 and 3 direction passes the
+separable `kernel3_xy / xz / yz / xyz()`, with a single kernel launch and
+guard cell update), with periodic, PEC, PMC, mixed and open boundaries. The
+filters are applied with the upper guard cell extension and, with conducting
+walls, `emf::update_gc()` after every pass; all values, guard cells included,
+are compared with the mode times the exact transfer function, and the
+results must be bit-identical for all partitions and tile sizes.
+`test_tiled3d()` also checks the separable kernels against 1D passes (exact
+integer arithmetic, asymmetric kernel).
 
 `test_tiled_grid()` (3D version of em2ds `test_tiled_grid()`) sets every tile
 to its global index, exchanges guard cells, shifts the grid left by 10 cells
