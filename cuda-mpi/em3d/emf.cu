@@ -93,6 +93,93 @@ void yee_e(
 }
 
 /**
+ * @brief Enforce zero tangential E on the PEC wall nodes of a tile
+ * 
+ * @details The bc kernels only run after the full B/2 - E - B/2 step. Without
+ *          this the second B half step would use the tangential E evolved on
+ *          the wall node, polluting B next to the wall.
+ * 
+ * @note Must be called after the E update and before the second B half
+ *       step, with a block synchronization before and after.
+ * 
+ * @note Edge / corner cells may be written by the loops for 2 or 3 walls;
+ *       all of them write zero to the shared (tangential) component, so this
+ *       is benign.
+ * 
+ * @param E             Pointer to 0,0,0 coordinate of E field (shared memory)
+ * @param tile_idx      Tile index
+ * @param local_ntiles  Local number of tiles
+ * @param tile_dims     Internal tile size
+ * @param ystride       Stride for y coordinate
+ * @param zstride       Stride for z coordinate
+ * @param bc            Local rank boundary conditions
+ */
+__device__
+void pec_walls( 
+    float3 * const __restrict__ E, 
+    uint3 const tile_idx, uint3 const local_ntiles,
+    uint3 const tile_dims, int const ystride, int const zstride,
+    emf::bc_type const bc )
+{
+    const int nx = tile_dims.x;
+    const int ny = tile_dims.y;
+    const int nz = tile_dims.z;
+
+    // E is updated on cells 0 .. n+1 along each direction
+
+    // x walls (zero Ey, Ez)
+    if ( tile_idx.x == 0 && bc.x.lower == emf::bc::pec ) {
+        for( int idx = gpu::block::thread_rank(); idx < (ny+2) * (nz+2); idx += gpu::block::num_threads() ) {
+            const int i = ( idx % (ny+2) ) * ystride + ( idx / (ny+2) ) * zstride;
+            E[ i ].y = 0;
+            E[ i ].z = 0;
+        }
+    }
+
+    if ( tile_idx.x == local_ntiles.x - 1 && bc.x.upper == emf::bc::pec ) {
+        for( int idx = gpu::block::thread_rank(); idx < (ny+2) * (nz+2); idx += gpu::block::num_threads() ) {
+            const int i = nx + ( idx % (ny+2) ) * ystride + ( idx / (ny+2) ) * zstride;
+            E[ i ].y = 0;
+            E[ i ].z = 0;
+        }
+    }
+
+    // y walls (zero Ex, Ez)
+    if ( tile_idx.y == 0 && bc.y.lower == emf::bc::pec ) {
+        for( int idx = gpu::block::thread_rank(); idx < (nx+2) * (nz+2); idx += gpu::block::num_threads() ) {
+            const int i = ( idx % (nx+2) ) + ( idx / (nx+2) ) * zstride;
+            E[ i ].x = 0;
+            E[ i ].z = 0;
+        }
+    }
+
+    if ( tile_idx.y == local_ntiles.y - 1 && bc.y.upper == emf::bc::pec ) {
+        for( int idx = gpu::block::thread_rank(); idx < (nx+2) * (nz+2); idx += gpu::block::num_threads() ) {
+            const int i = ( idx % (nx+2) ) + ny * ystride + ( idx / (nx+2) ) * zstride;
+            E[ i ].x = 0;
+            E[ i ].z = 0;
+        }
+    }
+
+    // z walls (zero Ex, Ey)
+    if ( tile_idx.z == 0 && bc.z.lower == emf::bc::pec ) {
+        for( int idx = gpu::block::thread_rank(); idx < (nx+2) * (ny+2); idx += gpu::block::num_threads() ) {
+            const int i = ( idx % (nx+2) ) + ( idx / (nx+2) ) * ystride;
+            E[ i ].x = 0;
+            E[ i ].y = 0;
+        }
+    }
+
+    if ( tile_idx.z == local_ntiles.z - 1 && bc.z.upper == emf::bc::pec ) {
+        for( int idx = gpu::block::thread_rank(); idx < (nx+2) * (ny+2); idx += gpu::block::num_threads() ) {
+            const int i = ( idx % (nx+2) ) + ( idx / (nx+2) ) * ystride + nz * zstride;
+            E[ i ].x = 0;
+            E[ i ].y = 0;
+        }
+    }
+}
+
+/**
  * @brief Complete Yee step (no current)
  *
  * @note Launch with grid( local_ntiles.x, local_ntiles.y, local_ntiles.z ),
@@ -101,14 +188,16 @@ void yee_e(
  * @param E_grid    Electric field
  * @param B_grid    Magnetic field
  * @param dt_dx     time step over cell size ratio
+ * @param local_bc  Local rank boundary conditions
  */
 __global__ __launch_bounds__(opt_yee_block)
 void yee(
     grid::tiled3d_vec3_view<float> E_grid,
     grid::tiled3d_vec3_view<float> B_grid,
-    float3 const dt_dx ) {
+    float3 const dt_dx, emf::bc_type const local_bc ) {
 
-    const int tile_id     = E_grid.tile_id( blockIdx.x, blockIdx.y, blockIdx.z );
+    const uint3 tile_idx  = make_uint3( blockIdx.x, blockIdx.y, blockIdx.z );
+    const int tile_id     = E_grid.tile_id( tile_idx.x, tile_idx.y, tile_idx.z );
     const uint3 tile_dims = E_grid.tile_dims;
 
     // Copy E and B into shared memory
@@ -134,6 +223,10 @@ void yee(
 
     // Full E advance
     yee_e( E, B, tile_dims, ystride, zstride, dt_dx );
+    gpu::block::sync();
+
+    // Keep tangential E zero on PEC walls
+    pec_walls( E, tile_idx, E_grid.local_ntiles, tile_dims, ystride, zstride, local_bc );
     gpu::block::sync();
 
     // Half B advance
@@ -163,15 +256,194 @@ void emf::advance() {
 
     gpu::block::set_shmem_size( kernel::yee, shm_size );
     kernel::yee <<< grid, block, shm_size >>> (
-        E -> view(), B -> view(), dt_dx
+        E -> view(), B -> view(), dt_dx, local_bc
     );
 
     // Update guard cells with new values
     E -> copy_to_gc();
     B -> copy_to_gc();
 
+    // Do additional bc calculations if needed
+    process_bc();
+
     // Advance internal iteration number
     iter += 1;
+}
+
+namespace kernel {
+
+/**
+ * @brief Physical boundary conditions (conducting walls) for one direction
+ * 
+ * @details For a wall normal to direction `axis` the normal (n) and
+ *          tangential (t) components outside the wall are set from the
+ *          image conditions:
+ * 
+ *          | Wall | E normal | E tangential   | B normal       | B tangential |
+ *          |------|----------|----------------|----------------|--------------|
+ *          | PEC  | even     | odd, 0 on wall | odd, 0 on wall | even         |
+ *          | PMC  | odd      | even           | even           | odd          |
+ * 
+ *          Normal E and tangential B sit on half cell positions along
+ *          `axis`, tangential E and normal B on the cell nodes. The wall is
+ *          at node 0 for the lower boundary and at node tile_dims (the first
+ *          upper guard cell) for the upper boundary. For PMC walls the
+ *          tangential E and normal B on the upper wall node are evolved by
+ *          the Yee solver and are not modified here.
+ * 
+ * @note Launch with grid( 2, n1, n2 ): blockIdx.x selects the boundary
+ *       (0 - lower, 1 - upper), blockIdx.y / blockIdx.z the tile along
+ *       directions (axis+1)%3 and (axis+2)%3. The full extended tile layer
+ *       (including guard cells along the other directions) is processed.
+ *       The directions must be processed one after the other: the image
+ *       conditions along different directions commute, so the edge / corner
+ *       guard cells are set correctly by whichever direction is processed
+ *       last (the order itself does not matter).
+ * 
+ * @tparam axis         Wall normal direction (0 - x, 1 - y, 2 - z)
+ * @param E_grid        View of tiled electric field grid
+ * @param B_grid        View of tiled magnetic field grid
+ * @param local_bc      Local rank boundary conditions
+ */
+template< int axis >
+__global__
+void emf_bc( 
+    grid::tiled3d_vec3_view<float> E_grid,
+    grid::tiled3d_vec3_view<float> B_grid,
+    emf::bc_type local_bc ) {
+
+    using grid::kernel::tiled3d::comp;
+
+    constexpr int a1 = ( axis + 1 ) % 3;
+    constexpr int a2 = ( axis + 2 ) % 3;
+
+    const int bnd = blockIdx.x;
+
+    const emf::bc::type type = ( bnd == 0 ) ? comp<axis>( local_bc ).lower : comp<axis>( local_bc ).upper;
+    if ( type != emf::bc::pec && type != emf::bc::pmc ) return;
+
+    // Tile on the boundary
+    uint3 tile_idx;
+    comp<axis>( tile_idx ) = ( bnd == 0 ) ? 0 : comp<axis>( E_grid.local_ntiles ) - 1;
+    comp<a1>( tile_idx ) = blockIdx.y;
+    comp<a2>( tile_idx ) = blockIdx.z;
+
+    // Strides along the wall normal and along the other two directions
+    const int stride[3] = { 1, (int) E_grid.tile_ystride(), (int) E_grid.tile_zstride() };
+    const int s  = stride[ axis ];
+    const int s1 = stride[ a1 ];
+    const int s2 = stride[ a2 ];
+
+    // Wall position (lower: node 0, upper: node tile_dims, first upper guard cell)
+    const int iwall = (int) grid::kernel::tiled3d::gc_lower<axis>( E_grid.gc ) + 
+                      ( ( bnd == 0 ) ? 0 : (int) comp<axis>( E_grid.tile_dims ) );
+
+    float3 * const __restrict__ E0 = & E_grid.tile_buffer( tile_idx )[ iwall * s ];
+    float3 * const __restrict__ B0 = & B_grid.tile_buffer( tile_idx )[ iwall * s ];
+
+    // Extended layer (including guard cells) along the other two directions
+    const int ext1 = comp<a1>( E_grid.tile_ext_dims );
+    const int ext2 = comp<a2>( E_grid.tile_ext_dims );
+
+    for( int idx = gpu::block::thread_rank(); idx < ext1 * ext2; idx += gpu::block::num_threads() ) {
+        const int off = ( idx % ext1 ) * s1 + ( idx / ext1 ) * s2;
+        float3 * const __restrict__ E = & E0[ off ];
+        float3 * const __restrict__ B = & B0[ off ];
+
+        if ( bnd == 0 ) {
+            // Lower boundary, wall at E[0] / B[0]
+            if ( type == emf::bc::pec ) {
+                comp<axis>( E[-s] ) =  comp<axis>( E[0] );
+                comp<a1>  ( E[-s] ) = -comp<a1>  ( E[s] );
+                comp<a2>  ( E[-s] ) = -comp<a2>  ( E[s] );
+
+                comp<a1>( E[0] ) = 0;
+                comp<a2>( E[0] ) = 0;
+
+                comp<axis>( B[-s] ) = -comp<axis>( B[s] );
+                comp<a1>  ( B[-s] ) =  comp<a1>  ( B[0] );
+                comp<a2>  ( B[-s] ) =  comp<a2>  ( B[0] );
+
+                comp<axis>( B[0] ) = 0;
+            } else {
+                // pmc
+                comp<axis>( E[-s] ) = -comp<axis>( E[0] );
+                comp<a1>  ( E[-s] ) =  comp<a1>  ( E[s] );
+                comp<a2>  ( E[-s] ) =  comp<a2>  ( E[s] );
+
+                comp<axis>( B[-s] ) =  comp<axis>( B[s] );
+                comp<a1>  ( B[-s] ) = -comp<a1>  ( B[0] );
+                comp<a2>  ( B[-s] ) = -comp<a2>  ( B[0] );
+            }
+        } else {
+            // Upper boundary, wall at E[0] / B[0] (first upper guard cell)
+            if ( type == emf::bc::pec ) {
+                comp<axis>( E[0] ) = comp<axis>( E[-s] );
+                comp<a1>  ( E[0] ) = 0;
+                comp<a2>  ( E[0] ) = 0;
+
+                comp<axis>( E[s] ) =  comp<axis>( E[-2*s] );
+                comp<a1>  ( E[s] ) = -comp<a1>  ( E[-s] );
+                comp<a2>  ( E[s] ) = -comp<a2>  ( E[-s] );
+
+                comp<axis>( B[0] ) = 0;
+                comp<a1>  ( B[0] ) = comp<a1>( B[-s] );
+                comp<a2>  ( B[0] ) = comp<a2>( B[-s] );
+
+                comp<axis>( B[s] ) = -comp<axis>( B[-s] );
+                comp<a1>  ( B[s] ) =  comp<a1>  ( B[-2*s] );
+                comp<a2>  ( B[s] ) =  comp<a2>  ( B[-2*s] );
+            } else {
+                // pmc
+                comp<axis>( E[0] ) = -comp<axis>( E[-s] );
+
+                comp<axis>( E[s] ) = -comp<axis>( E[-2*s] );
+                comp<a1>  ( E[s] ) =  comp<a1>  ( E[-s] );
+                comp<a2>  ( E[s] ) =  comp<a2>  ( E[-s] );
+
+                comp<a1>  ( B[0] ) = -comp<a1>( B[-s] );
+                comp<a2>  ( B[0] ) = -comp<a2>( B[-s] );
+
+                comp<axis>( B[s] ) =  comp<axis>( B[-s] );
+                comp<a1>  ( B[s] ) = -comp<a1>  ( B[-2*s] );
+                comp<a2>  ( B[s] ) = -comp<a2>  ( B[-2*s] );
+            }
+        }
+    }
+}
+
+} // namespace kernel
+
+/**
+ * @brief Processes "physical" boundary conditions
+ * 
+ * @note Physical boundaries are only applied on ranks that sit on the
+ *       corresponding edge of the global domain; internal partition
+ *       boundaries were already handled by copy_to_gc(). Directions are
+ *       processed one after the other (see kernel::emf_bc).
+ */
+void emf::process_bc() {
+
+    dim3 block( 64 );
+    const uint3 ntiles = E -> get_local_ntiles();
+
+    // x boundaries
+    if ( is_conducting( local_bc.x.lower ) || is_conducting( local_bc.x.upper ) ) {
+        dim3 grid( 2, ntiles.y, ntiles.z );
+        kernel::emf_bc<0> <<< grid, block >>> ( E -> view(), B -> view(), local_bc );
+    }
+
+    // y boundaries
+    if ( is_conducting( local_bc.y.lower ) || is_conducting( local_bc.y.upper ) ) {
+        dim3 grid( 2, ntiles.z, ntiles.x );
+        kernel::emf_bc<1> <<< grid, block >>> ( E -> view(), B -> view(), local_bc );
+    }
+
+    // z boundaries
+    if ( is_conducting( local_bc.z.lower ) || is_conducting( local_bc.z.upper ) ) {
+        dim3 grid( 2, ntiles.x, ntiles.y );
+        kernel::emf_bc<2> <<< grid, block >>> ( E -> view(), B -> view(), local_bc );
+    }
 }
 
 /**

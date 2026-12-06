@@ -14,6 +14,7 @@
   - [x] 2d: generic version in `common/part` (`particles3d_impl.cuh`)
 - [ ] Step 3: fields (3D Yee), boundaries, filters, plane wave laser
   - [x] 3a: 3D Yee solver (`em3d::emf`), periodic boundaries only
+  - [x] 3b: PEC / PMC / open (`none`) boundaries on all 6 faces
 - [ ] Step 4: species (push, current deposition), current, charge
 - [ ] Step 5: moving window, focused Gaussian laser, cathode
 - [ ] Step 6: diagnostics
@@ -57,6 +58,12 @@ with the analytic solution (only floating point round-off is expected), checks
 the field energy, and checks that the final fields are bit-identical for all
 partitions and tile sizes. The fields of the first configuration are saved to
 `EMF/Ez-000020.zdf` and `EMF/By-000020.zdf`.
+
+`test_yee_bc()` does the same with exact standing wave (cavity) modes for
+PEC, PMC, mixed PEC / PMC, periodic and open boundaries on all faces (the
+fields are initialized including the guard cells outside the walls, which
+the cavity mode sets to the correct image values). For open boundaries only
+the cells that the boundary cannot have reached are compared.
 
 `test_tiled_grid()` (3D version of em2ds `test_tiled_grid()`) sets every tile
 to its global index, exchanges guard cells, shifts the grid left by 10 cells

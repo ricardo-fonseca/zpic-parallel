@@ -31,8 +31,12 @@ namespace em3d {
  *          E and B are both defined at integer times; each iteration does a
  *          half B advance, a full E advance and another half B advance.
  *
- * @note    Step 3a (development version): only periodic boundaries are
- *          supported.
+ *          Boundary conditions (each face): periodic, none (open, guard
+ *          cells are not updated), pec (perfect electric conductor) or pmc
+ *          (perfect magnetic conductor). Conducting walls sit on the cell
+ *          nodes at the edge of the global grid (0 and global_dims along
+ *          each direction); fields outside the walls are set from the image
+ *          (mirror) conditions.
  */
 class emf {
     public:
@@ -94,10 +98,27 @@ class emf {
     double * d_energy = nullptr;
 
     /**
+     * @brief Process boundary conditions
+     *
+     */
+    void process_bc( );
+
+    /// @brief Check if a boundary type is a conducting wall (pec or pmc)
+    static bool is_conducting( emf::bc::type t ) noexcept {
+        return t == emf::bc::pec || t == emf::bc::pmc;
+    }
+
+    /**
      * @brief Validate boundary conditions against the parallel partition
-     *
+     * 
      * @note Calls util::fatal() on invalid combinations
-     *
+     * 
+     * @note Conducting walls require tiles with at least 3 cells along the
+     *       wall normal (so that the lower and upper wall blocks of the bc
+     *       kernels do not overlap when local_ntiles == 1). This is always
+     *       true here, since the tiled grids require tile_dims >= gc.lower +
+     *       gc.upper = 3 along each direction.
+     * 
      * @param test_bc   Boundary conditions to validate
      */
     void validate_bc( const emf::bc_type & test_bc ) const {
@@ -110,15 +131,23 @@ class emf {
         int const periodic[] = { part.periodic.x, part.periodic.y, part.periodic.z };
 
         for( int i = 0; i < 3; i++ ) {
-            // Step 3a: only periodic boundaries are implemented
-            if ( lower[i] != emf::bc::periodic || upper[i] != emf::bc::periodic ) {
-                util::fatal( std::string( "EMF boundaries along " ) + axis[i] +
-                    " must be emf::bc::periodic (other boundary types are not implemented yet)." );
+            // Periodic boundaries must be set on both sides
+            if ( ( lower[i] == emf::bc::periodic ) || ( upper[i] == emf::bc::periodic ) ) {
+                if ( lower[i] != upper[i] ) {
+                    util::fatal( std::string( "EMF boundary type mismatch along " ) + axis[i] + "."
+                                " When choosing periodic boundaries both lower and upper types"
+                                " must be set to emf::bc::periodic." );
+                }
             }
 
-            // Boundary periodicity must match partition periodicity
-            if ( ! periodic[i] ) {
-                util::fatal( std::string( "Periodic " ) + axis[i] +
+            // Boundary periodicity must match partition periodicity (both ways)
+            if ( periodic[i] && lower[i] != emf::bc::periodic ) {
+                util::fatal( std::string( "Only periodic " ) + axis[i] + 
+                    " boundaries are supported with periodic " + axis[i] + " parallel partitions." );
+            }
+
+            if ( ! periodic[i] && lower[i] == emf::bc::periodic ) {
+                util::fatal( std::string( "Periodic " ) + axis[i] + 
                     " boundaries require a periodic " + axis[i] + " parallel partition." );
             }
         }
