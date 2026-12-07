@@ -1,0 +1,550 @@
+#pragma once
+
+#include <string>
+#include <memory>
+#include <cmath>
+
+#include "parallel/partition.hpp"
+#include "part3d/particles.hpp"
+
+#include "emf.hpp"
+#include "current.hpp"
+
+#include "density.hpp"
+#include "udist.hpp"
+
+namespace em3d {
+
+/**
+ * @brief Charged particles class
+ *
+ * @note Port of the em2d species class. The moving window (step 5) and the
+ *       diagnostics (save(), save_charge(), phasespaces, step 6) are not
+ *       implemented yet.
+ */
+class species {
+
+public:
+
+    enum class pusher{ boris = 0, euler };
+
+    /**
+     * @brief Boundary condition types
+     *
+     * @note Reflecting boundaries must be used together with emf / current
+     *       pec or pmc walls (the current fold assumes particle reflection),
+     *       and open boundaries with emf / current `none` boundaries or
+     *       emf pec / current pec_absorbing walls.
+     */
+    struct bc {
+        enum type { open = 0, comm, periodic, reflecting };
+
+        /**
+         * @brief Name of boundary condition type
+         *
+         * @param t                 Boundary condition type
+         * @return std::string      Name of boundary condition type
+         */
+        static std::string name( const type t ) {
+            switch( t ) {
+                case open:       return "open";
+                case comm:       return "comm";
+                case periodic:   return "periodic";
+                case reflecting: return "reflecting";
+            }
+            return "-";
+        }
+    };
+    using bc_type = bounds_3d<bc::type>;
+
+protected:
+
+    /// @brief Unique species identifier
+    int id;
+
+    /// @brief Number of particles per cell
+    uint3 ppc;
+
+    /// @brief reference particle charge
+    float q;
+
+    /// @brief Cell size
+    float3 dx;
+
+    /// @brief Simulation box size
+    float3 box;
+
+    /// @brief Time step
+    double dt;
+
+    /// @brief Iteration
+    int iter;
+
+     /// @brief Particle data buffer
+    part3d::particles *particles;
+
+    /// @brief Secondary data buffer to speed up some calculations
+    part3d::particles *tmp;
+
+    /// @brief Particle tile sort aux. data
+    part3d::particle_sort *sort;
+
+    /// @brief Initial density profile
+    std::unique_ptr<density::profile> density;
+
+    /// @brief Initial velocity distribution
+    std::unique_ptr<udist::type> udist;
+
+    /// @brief Number of particles being injected
+    int * np_inj;
+
+    /**
+     * @brief Process (physical) boundary conditions
+     *
+     */
+    void process_bc();
+
+private:
+
+    /// @brief Boundary condition (global values)
+    species::bc_type global_bc;
+
+    /// @brief Boundary condition (local rank values)
+    species::bc_type local_bc;
+
+    /// @brief Total species energy on device
+    double * d_energy;
+
+    /// @brief Total number of particles moved
+    unsigned long long * d_nmove;
+
+    /**
+     * @brief Periodic flags (x,y,z) corresponding to the current global_bc
+     *
+     * @return int3
+     */
+    int3 global_periodic() const {
+        return make_int3(
+            global_bc.x.lower == species::bc::periodic,
+            global_bc.y.lower == species::bc::periodic,
+            global_bc.z.lower == species::bc::periodic
+        );
+    }
+
+    /**
+     * @brief Validate boundary conditions against the parallel partition
+     *
+     * @note Calls util::fatal() on invalid combinations
+     *
+     * @param test_bc   Global boundary conditions to validate
+     */
+    void validate_bc( const species::bc_type & test_bc, const mpi::cart3d & parallel ) const {
+
+        bounds<bc::type> const axis_bc[3] = { test_bc.x, test_bc.y, test_bc.z };
+        int const par_periodic[3] = { parallel.periodic.x, parallel.periodic.y, parallel.periodic.z };
+        char const axis[3] = { 'x', 'y', 'z' };
+
+        for( int i = 0; i < 3; i++ ) {
+            if ( axis_bc[i].lower == species::bc::comm || axis_bc[i].upper == species::bc::comm ) {
+                util::fatal( "invalid species boundary type, bc::comm is for internal use only");
+            }
+        }
+
+        for( int i = 0; i < 3; i++ ) {
+            if ( (axis_bc[i].lower == species::bc::periodic) || (axis_bc[i].upper == species::bc::periodic) ) {
+                if ( axis_bc[i].lower != axis_bc[i].upper ) {
+                    util::fatal( std::string("species boundary type mismatch along ") + axis[i] + "."
+                                " When choosing periodic boundaries both lower and upper types"
+                                " must be set to species::bc::periodic." );
+                }
+            }
+
+            // Test against parallel partition (both ways)
+            if ( ! par_periodic[i] && axis_bc[i].lower == species::bc::periodic ) {
+                util::fatal( std::string("Periodic ") + axis[i] + " boundaries require a periodic " +
+                             axis[i] + " parallel partition." );
+            }
+
+            if ( par_periodic[i] && axis_bc[i].lower != species::bc::periodic ) {
+                util::fatal( std::string("Only periodic ") + axis[i] + " boundaries are supported with periodic " +
+                             axis[i] + " parallel partitions." );
+            }
+        }
+    }
+
+    /**
+     * @brief Update values of local_bc and other objects from global_bc
+     *
+     * @note Assumes global_bc have been validated
+     */
+    void update_bc( const mpi::cart3d & parallel ) {
+        // update local rank boundary conditions
+        local_bc = global_bc;
+        if ( ! parallel.on_edge( coord::cart3d::x, edge::lower ) ) local_bc.x.lower = species::bc::comm;
+        if ( ! parallel.on_edge( coord::cart3d::x, edge::upper ) ) local_bc.x.upper = species::bc::comm;
+        if ( ! parallel.on_edge( coord::cart3d::y, edge::lower ) ) local_bc.y.lower = species::bc::comm;
+        if ( ! parallel.on_edge( coord::cart3d::y, edge::upper ) ) local_bc.y.upper = species::bc::comm;
+        if ( ! parallel.on_edge( coord::cart3d::z, edge::lower ) ) local_bc.z.lower = species::bc::comm;
+        if ( ! parallel.on_edge( coord::cart3d::z, edge::upper ) ) local_bc.z.upper = species::bc::comm;
+
+        // Update particles, tmp and sort objects, if initialized
+        int3 periodic = global_periodic();
+        if ( particles ) particles -> set_periodic( periodic );
+        if ( tmp )  tmp -> set_periodic( periodic );
+        if ( sort ) sort -> update_neighbors( parallel, periodic );
+    };
+
+public:
+
+    /// @brief Species name
+    const std::string name;
+
+    /// @brief  Mass over charge ratio
+    const float m_q;
+
+    /// @brief Type of particle pusher to use
+    species::pusher push_type;
+
+    /**
+     * @brief Construct a new Species object
+     *
+     * @param name  Name for the species object (used for diagnostics)
+     * @param m_q   Mass over charge ratio
+     * @param ppc   Number of particles per cell
+     */
+    species( std::string const name, float const m_q, uint3 const ppc ):
+    ppc(ppc), name(name), m_q(m_q)
+    {
+
+        // Validate parameters
+        if ( m_q == 0 ) {
+            util::fatal( "Invalid m_q value (0.0) must be not 0" );
+        }
+
+        if ( ppc.x < 1 || ppc.y < 1 || ppc.z < 1 ) {
+            util::fatal( "Invalid ppc value (" + to_string(ppc) +
+                "), must be >= 1 in all directions" );
+        }
+
+        // Set default parameters
+        density   = std::make_unique<density::uniform>( 1.0 );
+        udist     = std::make_unique<udist::none>();
+        // Upon initialization, open boundaries on periodic domains will be replaced
+        global_bc = species::bc_type (species::bc::open);
+        local_bc  = global_bc;
+        push_type = species::pusher::boris;
+
+        // Nullify pointers to data structures
+        particles = nullptr;
+        tmp = nullptr;
+        sort = nullptr;
+        np_inj = nullptr;
+
+        // Invalidate parameters that will be set on initialize
+        id = 0;
+        q = 0;
+        dx = make_float3( 0, 0, 0 );
+        box = make_float3( 0, 0, 0 );
+        dt = 0;
+        iter = -1;
+
+        d_energy = nullptr;
+        d_nmove = nullptr;
+    }
+
+    species( const species & ) = delete;
+    species( species && ) = delete;
+    species & operator=( const species & ) = delete;
+    species & operator=( species && ) = delete;
+
+    /**
+     * @brief Initialize data structures and inject initial particle distribution
+     *
+     * @param box               Global simulation box size
+     * @param global_ntiles     Global number of tiles
+     * @param tile_dims         Individual tile grid size
+     * @param dt                Time step
+     * @param id                Species unique identifier
+     * @param parallel          Parallel configuration
+     */
+    virtual void initialize( float3 const box_, uint3 const global_ntiles, uint3 const tile_dims,
+    double const dt_, int const id_, mpi::cart3d & parallel );
+
+    /**
+     * @brief Destroy the Species object
+     *
+     */
+    virtual ~species() {
+        gpu::device::free( np_inj );
+        gpu::device::free( d_energy );
+        gpu::device::free( d_nmove );
+
+        delete( tmp );
+        delete( sort );
+        delete( particles );
+    };
+
+    /**
+     * @brief Set the density profile object
+     *
+     * @param new_density   New density object to be cloned
+     */
+    virtual void set_density( density::profile const & new_density ) {
+        density = new_density.clone();
+
+        // Recompute charge normalization factor in case initialize()
+        // has already been called
+        q = copysign( density->n0 , m_q ) / (ppc.x * ppc.y * ppc.z);
+    }
+
+    /// @brief Get the density object
+    density::profile & get_density() { return * density; }
+
+    /// @brief Get the density object (read only)
+    const density::profile & get_density() const { return * density; }
+
+    /**
+     * @brief Set the velocity distribution object
+     *
+     * @param new_udist     New udist object to be cloned
+     */
+    virtual void set_udist( udist::type const & new_udist ) {
+        udist = new_udist.clone();
+    }
+
+    /// @brief Get the udist object
+    udist::type & get_udist() { return *udist; }
+
+    /// @brief Get the udist object (read only)
+    const udist::type & get_udist() const { return *udist; }
+
+    /**
+     * @brief Sets the boundary condition type
+     *
+     * @note Virtual so that derived classes (e.g. cathode) can restrict the
+     *       allowed boundary conditions
+     *
+     * @param new_bc
+     */
+    virtual void set_bc( species::bc_type new_bc ) {
+
+        // Store new values
+        global_bc = new_bc;
+
+        // If initialized, update local_bc and other objects
+        if ( particles ) {
+            const auto & parallel = particles -> get_parallel();
+            validate_bc( new_bc, parallel );
+            update_bc( parallel );
+        }
+    }
+
+    /**
+     * @brief Get the current boundary condition types
+     *
+     * @return species::bc_type
+     */
+    species::bc_type get_bc( ) const noexcept { return global_bc; }
+
+    /**
+     * @brief Inject particles in the specified range of the simulation
+     *
+     * @param range     Range in which to inject particles
+     */
+    virtual void inject( bounds_3d<unsigned int> range ){
+
+        /// @brief position of lower corner of global grid in simulation units
+        float3 const global_ref = make_float3( 0, 0, 0 );
+
+        density -> inject( *particles, ppc, dx, global_ref, range );
+    }
+
+    /**
+     * @brief Inject particles in the complete simulation box
+     *
+     */
+    void inject() {
+        inject( particles -> local_range() );
+    }
+
+    /**
+     * @brief Gets number of particles that will be injected per tile
+     *
+     * Although the routine only considers injection in a specific range, the
+     * number of particles to be injected is calculated on all tiles (returning
+     * zero on those, as expected)
+     *
+     * @param range     Range in which to inject particles
+     * @param np        Device pointer to number of particles to be injected per tile
+     */
+    virtual void np_inject( bounds_3d<unsigned int> range, int * np ) {
+
+        /// @brief position of lower corner of global grid in simulation units
+        float3 const global_ref = make_float3( 0, 0, 0 );
+
+        density -> np_inject( *particles, ppc, dx, global_ref, range, np );
+    }
+
+    /**
+     * @brief Advance particle velocities
+     *
+     * @param E     Electric field
+     * @param B     Magnetic field
+     */
+    void push( grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3<float> const & B );
+
+    /**
+     * @brief Move particles (advance positions) and deposit current
+     *
+     * @param current   Electric current density
+     * @param shift     (optional) Cell index shift applied after the move
+     */
+    void move( grid::tiled3d_vec3<float> & current, int3 const shift = make_int3(0,0,0) );
+
+    /**
+     * @brief Move particles (advance positions) without depositing current
+     *
+     */
+    void move( int3 const shift = make_int3(0,0,0) );
+
+    /**
+     * @brief Free stream particles 1 timestep
+     *
+     * @note Particles are free-streamed (no momentum update), no current is deposited.
+     *       Used mostly for debug purposes.
+     *
+     */
+    virtual void advance() {
+
+        // Advance positions
+        move();
+
+        // Process physical boundary conditions
+        process_bc();
+
+        // Sort particles according to tile
+        particles -> tile_sort( *tmp, *sort );
+
+        // Increase internal iteration number
+        iter++;
+    }
+
+    /**
+     * @brief Advance particle positions 1 timestep (no momentum update)
+     *
+     * This routine will:
+     * 1. Advance positions and deposit current
+     * 2. Process boundary conditions
+     * 3. Sort particles according to tiles
+     *
+     * @param current   Electric current density
+     */
+    virtual void advance( current &current ) {
+
+        // Advance positions and deposit current
+        move( * current.J );
+
+        // Process physical boundary conditions
+        process_bc();
+
+        // Sort particles according to tile
+        particles -> tile_sort( *tmp, *sort );
+
+        // Increase internal iteration number
+        iter++;
+    }
+
+    /**
+    * @brief Advance particles 1 iteration
+    *
+    * This routine will:
+    * 1. Advance momenta
+    * 2. Advance positions and deposit current
+    * 3. Process boundary conditions
+    * 4. Sort particles according to tiles
+    *
+    * @param emf       EM fields
+    * @param current   Electric current density
+    */
+    virtual void advance( emf const &emf, current &current ){
+
+        // Advance momenta
+        push( * emf.E, * emf.B );
+
+        // Advance positions and deposit current
+        move( * current.J );
+
+        // Process physical boundary conditions
+        process_bc();
+
+        // Sort particles according to tile
+        particles -> tile_sort( *tmp, *sort );
+
+        // Increase internal iteration number
+        iter++;
+    }
+
+    /**
+     * @brief Deposit species charge
+     *
+     * @param charge    Charge density grid
+     */
+    void deposit_charge( grid::tiled3d<float> &charge ) const;
+
+    /**
+     * @brief Returns total time centered kinetic energy
+     *
+     * @note The energy is computed during push(); the value refers to the
+     *       last push and is not updated by advance( current & )
+     *
+     * @return double
+     */
+    double get_energy() const {
+        double energy;
+        gpu::device::memcpy_tohost( &energy, d_energy, 1 );
+
+        // Normalize and return
+        return energy * q * m_q * dx.x * dx.y * dx.z;
+    }
+
+    /**
+     * @brief Returns total number of particles moved on local node
+     *
+     * @return uint64_t
+     */
+    unsigned long long get_nmove() const {
+        unsigned long long nmove;
+        gpu::device::memcpy_tohost( &nmove, d_nmove, 1 );
+        return nmove;
+    }
+
+    /// @brief Gets the number of iterations
+    auto get_iter() const { return iter; }
+
+    /// @brief Reference particle charge
+    float get_q() const { return q; }
+
+    /// @brief Returns the maximum number of particles per tile
+    uint32_t tile_np_max() const { return particles -> tile_np_max(); }
+
+    /// @brief Returns the (node) local number of particles
+    uint64_t local_np() const { return particles -> local_np(); }
+
+    /**
+     * @brief Gets global number of particles
+     * @note By default, the correct result is only returned on root node
+     *
+     * @param all           Return result on all parallel nodes (defaults to false)
+     * @return uint64_t     Global number of particles
+     */
+    uint64_t global_np( bool all = false ) {
+        return particles -> global_np( all );
+    }
+
+    /**
+     * @brief Access to the particle data (e.g. for tests)
+     */
+    part3d::particles & get_particles() const { return * particles; }
+};
+
+} // namespace em3d

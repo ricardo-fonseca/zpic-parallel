@@ -775,6 +775,20 @@ class particles {
     uint32_t tile_np_max(); // implemented in particles3d_impl.cuh
 
     /**
+     * @brief Local grid range (local cell coordinates, inclusive on both ends)
+     */
+    bounds_3d<uint32_t> local_range() const {
+        uint3 const dims = get_local_dims();
+
+        bounds_3d<uint32_t> range;
+        range.x = bounds<uint32_t>( 0, dims.x - 1 );
+        range.y = bounds<uint32_t>( 0, dims.y - 1 );
+        range.z = bounds<uint32_t>( 0, dims.z - 1 );
+
+        return range;
+    }
+
+    /**
      * @brief Checks particle buffer data for errors (debug only)
      *
      * @details In case of invalid particle data prints out an error message and aborts

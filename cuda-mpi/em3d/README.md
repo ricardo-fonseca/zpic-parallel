@@ -19,10 +19,11 @@
   - [x] 3c: digital filters (`em3d::filter`, binomial / compensated, along
         any combination of x, y, z)
   - [x] 3d: plane wave laser (`em3d::laser::plane_wave`)
-- [ ] Step 4: species (push, current deposition), current, charge
+- [x] Step 4: species (push, current deposition), current, charge
   - [x] 4a: charge conserving current deposition (`dep_current.cuh`)
   - [x] 4b: current class (guard cells, walls, filter), `emf::advance( current )`
-  - [ ] 4c: species (push, move / deposit, boundaries)
+  - [x] 4c: species (push, move / deposit, boundaries), density profiles and
+    momentum distributions
 - [ ] Step 5: moving window, focused Gaussian laser, cathode
   - [x] Gaussian laser (`em3d::laser::gaussian`)
 - [ ] Step 6: diagnostics
@@ -105,6 +106,45 @@ the final positions reflected / removed / wrapped), the image currents in the
 guard cells beyond the walls, Gauss's law (div E = Δρ) after one
 `emf::advance( current )` from zero fields, and the filtered current against
 a host model of the filter passes with image refresh.
+
+`test_inject()` injects all density profiles (uniform, step / slab along x,
+y and z, sphere) in the full box, in a partial range and in a single cell
+layer (as a moving window would), and compares the number of particles per
+tile (`np_inject()`) and every particle (cell, position, order inside the
+tile) with a host model. It also checks the momentum distributions (`cold`,
+`thermal` moments, `thermal_corr` cell fluid velocity) and that the initial
+particle data does not depend on the partition (the thermal distributions use
+the global tile id in the Philox counter). Positions and `thermal` momenta
+must be bit-identical; the hash is printed so it can also be compared between
+runs with different numbers of processes. `thermal_corr` momenta are compared
+with a tolerance, since the cell averages are accumulated with shared memory
+atomics (summation order is not deterministic on the GPU).
+
+`test_push()` sets E and B, on all cells including the guard cells, to linear
+functions of the position of each Yee component (reproduced exactly by the
+linear interpolation), randomizes the particle positions by free streaming a
+thermal distribution, and compares the result of one `push()` (Boris and
+Euler-Rodrigues pushers, E only, B only, E and B) with a double precision host
+pusher using the analytic fields at the particle positions. The time centered
+kinetic energy is also checked.
+
+`test_species()` advances a 2 species (electrons / ions) thermal plasma, with
+both species injected at the same positions (zero initial charge density and
+fields), for periodic, PEC / PMC (reflecting particles) and open boundaries,
+and checks: Gauss's law (div E = ρ, with image charges on the wall nodes;
+nodes near open boundaries are skipped), the device charge deposit
+(`deposit_charge()`) against a host deposit, that all particles are inside the
+box, and the number of particles.
+
+`test_reflect()` free streams particles (no fields) in a box with reflecting
+walls on all faces, with and without current deposition, and compares the
+position and velocity of every particle after each iteration with the host
+solution (unfolded trajectory folded back into the box, velocity sign flipped
+on every reflection).
+
+`test_plasma_osc()` runs a cold plasma (Langmuir) oscillation along x, y and
+z (anisotropic cells, heavy ions) and checks the plasma frequency measured
+from the kinetic energy.
 
 `test_dep_current()` deposits the current of ~20000 random and special case
 trajectories (all cell crossing combinations, simultaneous crossings,

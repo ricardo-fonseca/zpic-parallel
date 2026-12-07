@@ -74,6 +74,9 @@ SOURCE = emf.cu
 
 SOURCE += laser.cu
 SOURCE += current.cu
+SOURCE += density.cu
+SOURCE += udist.cu
+SOURCE += species.cu
 
 SOURCE += part3d/particles.cu
 
