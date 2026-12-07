@@ -6,6 +6,8 @@
 #include "grid/tiled3d_vec3.cuh"
 #include "parallel/partition.hpp"
 
+#include "current.hpp"
+
 #include <cmath>
 #include <memory>
 #include <ostream>
@@ -327,6 +329,19 @@ class emf {
      *
      */
     void advance( );
+
+    /**
+     * @brief Advance EM fields 1 iteration including current
+     * 
+     * @note The current must have been advanced (current::advance()) so that
+     *       its guard cells are valid. The current boundary conditions must
+     *       match the field boundary conditions.
+     * 
+     * @warning Collective operation, must be called by all parallel nodes.
+     * 
+     * @param current   Electric current density
+     */
+    void advance( current & current );
 
     /**
      * @brief Save EM field component to file

@@ -93,6 +93,57 @@ void yee_e(
 }
 
 /**
+ * @brief E advance for Yee algorithm, including current
+ * 
+ * @note Same as yee_e() with the additional - Δt J term. The current is
+ *       read on the same (extended) range as E is updated, so the J guard
+ *       cells must be valid (see current::advance()).
+ *
+ * @param E         Pointer to 0,0,0 coordinate of E field (shared memory)
+ * @param B         Pointer to 0,0,0 coordinate of B field (shared memory)
+ * @param tile_dims Internal tile size
+ * @param ystride   Stride for y coordinate
+ * @param zstride   Stride for z coordinate
+ * @param J         Pointer to 0,0,0 coordinate of J (global memory)
+ * @param J_ystride J stride for y coordinate
+ * @param J_zstride J stride for z coordinate
+ * @param dt_dx     Time step over cell size
+ * @param dt        Time step
+ */
+__device__
+void yeeJ_e(
+    float3 * const __restrict__ E,
+    float3 const * const __restrict__ B,
+    uint3 const tile_dims, int const ystride, int const zstride,
+    float3 const * const __restrict__ J, int const J_ystride, int const J_zstride,
+    float3 const dt_dx, float const dt )
+{
+    int const range_x = tile_dims.x + 2;
+    int const range_y = tile_dims.y + 2;
+    int const range_z = tile_dims.z + 2;
+
+    for( int idx = gpu::block::thread_rank(); idx < range_z * range_y * range_x; idx += gpu::block::num_threads() ) {
+        const int ix = idx % range_x;
+        const int iy = ( idx / range_x ) % range_y;
+        const int iz = idx / ( range_x * range_y );
+
+        const int i  = ix + iy * ystride + iz * zstride;
+        const float3 j = J[ ix + iy * J_ystride + iz * J_zstride ];
+
+        // E += dt * ( curl B - J )
+        E[ i ].x += ( + dt_dx.y * ( B[ i ].z - B[ i - ystride ].z )
+                      - dt_dx.z * ( B[ i ].y - B[ i - zstride ].y ) )
+                    - dt * j.x;
+        E[ i ].y += ( + dt_dx.z * ( B[ i ].x - B[ i - zstride ].x )
+                      - dt_dx.x * ( B[ i ].z - B[ i - 1       ].z ) )
+                    - dt * j.y;
+        E[ i ].z += ( + dt_dx.x * ( B[ i ].y - B[ i - 1       ].y )
+                      - dt_dx.y * ( B[ i ].x - B[ i - ystride ].x ) )
+                    - dt * j.z;
+    }
+}
+
+/**
  * @brief Enforce zero tangential E on the PEC wall nodes of a tile
  * 
  * @details The bc kernels only run after the full B/2 - E - B/2 step. Without
@@ -185,16 +236,22 @@ void pec_walls(
  * @note Launch with grid( local_ntiles.x, local_ntiles.y, local_ntiles.z ),
  *       and 2 * tile_vol * sizeof(float3) bytes of dynamic shared memory
  *
+ * @tparam with_current  Include the current (- Δt J) in the E advance
  * @param E_grid    Electric field
  * @param B_grid    Magnetic field
+ * @param J_grid    Current density (read only, ignored if with_current is
+ *                  false)
  * @param dt_dx     time step over cell size ratio
+ * @param dt        time step
  * @param local_bc  Local rank boundary conditions
  */
+template< bool with_current >
 __global__ __launch_bounds__(opt_yee_block)
 void yee(
     grid::tiled3d_vec3_view<float> E_grid,
     grid::tiled3d_vec3_view<float> B_grid,
-    float3 const dt_dx, emf::bc_type const local_bc ) {
+    grid::tiled3d_view<const float3> J_grid,
+    float3 const dt_dx, float const dt, emf::bc_type const local_bc ) {
 
     const uint3 tile_idx  = make_uint3( blockIdx.x, blockIdx.y, blockIdx.z );
     const int tile_id     = E_grid.tile_id( tile_idx.x, tile_idx.y, tile_idx.z );
@@ -222,7 +279,13 @@ void yee(
     gpu::block::sync();
 
     // Full E advance
-    yee_e( E, B, tile_dims, ystride, zstride, dt_dx );
+    if constexpr ( with_current ) {
+        yeeJ_e( E, B, tile_dims, ystride, zstride, 
+                J_grid.tile_data( tile_idx ), J_grid.tile_ystride(), J_grid.tile_zstride(),
+                dt_dx, dt );
+    } else {
+        yee_e( E, B, tile_dims, ystride, zstride, dt_dx );
+    }
     gpu::block::sync();
 
     // Keep tangential E zero on PEC walls
@@ -254,9 +317,40 @@ void emf::advance() {
     auto block = opt_yee_block;
     size_t shm_size = 2 * E -> tile_vol * sizeof(float3);
 
-    gpu::block::set_shmem_size( kernel::yee, shm_size );
-    kernel::yee <<< grid, block, shm_size >>> (
-        E -> view(), B -> view(), dt_dx, local_bc
+    gpu::block::set_shmem_size( kernel::yee<false>, shm_size );
+    kernel::yee<false> <<< grid, block, shm_size >>> (
+        E -> view(), B -> view(), grid::tiled3d_view<const float3>{}, dt_dx, dt, local_bc
+    );
+
+    // Update guard cells with new values
+    E -> copy_to_gc();
+    B -> copy_to_gc();
+
+    // Do additional bc calculations if needed
+    process_bc();
+
+    // Advance internal iteration number
+    iter += 1;
+}
+
+/**
+ * @brief Advance EM fields 1 time step including current
+ * 
+ * @param current   Electric current (after current::advance())
+ */
+void emf::advance( current & current ) {
+
+    const auto ntiles   = E -> get_local_ntiles();
+
+    float3 const dt_dx   = make_float3( dt/dx.x, dt/dx.y, dt/dx.z );
+
+    dim3 grid( ntiles.x, ntiles.y, ntiles.z );
+    auto block = opt_yee_block;
+    size_t shm_size = 2 * E -> tile_vol * sizeof(float3);
+
+    gpu::block::set_shmem_size( kernel::yee<true>, shm_size );
+    kernel::yee<true> <<< grid, block, shm_size >>> (
+        E -> view(), B -> view(), current.J -> cview(), dt_dx, dt, local_bc
     );
 
     // Update guard cells with new values

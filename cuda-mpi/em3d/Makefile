@@ -73,6 +73,7 @@ CFLAGS   += $(INCLUDES)
 SOURCE = emf.cu
 
 SOURCE += laser.cu
+SOURCE += current.cu
 
 SOURCE += part3d/particles.cu
 

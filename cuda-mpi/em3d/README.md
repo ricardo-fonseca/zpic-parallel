@@ -21,7 +21,7 @@
   - [x] 3d: plane wave laser (`em3d::laser::plane_wave`)
 - [ ] Step 4: species (push, current deposition), current, charge
   - [x] 4a: charge conserving current deposition (`dep_current.cuh`)
-  - [ ] 4b: current class (guard cells, walls, filter)
+  - [x] 4b: current class (guard cells, walls, filter), `emf::advance( current )`
   - [ ] 4c: species (push, move / deposit, boundaries)
 - [ ] Step 5: moving window, focused Gaussian laser, cathode
   - [x] Gaussian laser (`em3d::laser::gaussian`)
@@ -96,6 +96,15 @@ periodic boundaries (the pulse wraps around), PEC / PMC walls along y and z
 overlaps the upper wall when added and reflects from it) and open x
 boundaries, filter levels 0 to 2, and must give bit-identical results for
 all partitions and tile sizes.
+
+`test_current()` deposits the current of random particles (many crossing the
+domain boundaries) on the tiled grid, with periodic, PEC, PMC,
+`pec_absorbing` and open boundaries, and checks after `current::advance()`:
+the discrete continuity equation on every node (real plus image charges, with
+the final positions reflected / removed / wrapped), the image currents in the
+guard cells beyond the walls, Gauss's law (div E = Δρ) after one
+`emf::advance( current )` from zero fields, and the filtered current against
+a host model of the filter passes with image refresh.
 
 `test_dep_current()` deposits the current of ~20000 random and special case
 trajectories (all cell crossing combinations, simultaneous crossings,
