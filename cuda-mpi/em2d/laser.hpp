@@ -25,6 +25,13 @@ struct envelope {
 /**
  * @brief Base class for laser pulses
  * 
+ * @note Laser pulses propagate along +x. The fields are obtained from the
+ *       transverse vector potential A( x - t, y ) of the pulse, as
+ *       E⊥ = ∂A/∂x and B = ∇ × A (discrete derivatives on the Yee grid), so
+ *       that div B = 0 and the transverse E fields have no DC component
+ *       along x (the longitudinal E component, if required, is 0 behind the
+ *       pulse). For long pulses the peak E field is a0 * omega0.
+ * 
  * @note The user-set parameters are never modified by this class. Derived
  *       values (envelope, polarization direction) are obtained from
  *       get_envelope() and get_polarization().
@@ -122,8 +129,11 @@ class pulse {
 
     /**
      * @brief Launch a laser pulse
-     * @note Sets the transverse components of the E and B laser fields. The
-     *       longitudinal components are set by lon_x(), called from add().
+     * @note Sets the transverse E components and all the B components of the
+     *       laser fields inside the tiles and on the first upper guard cell
+     *       along all directions (where upper PEC / PMC wall nodes lie), and
+     *       updates the guard cells between tiles / nodes. The longitudinal E
+     *       component is set by lon_x(), called from add().
      * 
      * @param E     Electric field
      * @param B     Magnetic field
@@ -134,8 +144,9 @@ class pulse {
 
     /**
      * @brief Sets longitudinal component
-     * @note Enforces div.E = div.B = 0 by setting E.x and B.x components.
-     *       Guard cells must be valid on entry, and are updated on exit.
+     * @note Enforces div.E = 0 by setting the E.x component (div B = 0 by
+     *       construction, see launch()). Guard cells must be valid on entry,
+     *       and are updated on exit.
      * 
      * @param E     E field
      * @param B     B field
@@ -147,7 +158,14 @@ class pulse {
     /**
      * @brief Adds a new laser pulse onto an EMF object
      *
-     * @note This calls lon_x() to compute longitudinal components before adding the fields
+     * @note This calls lon_x() to compute longitudinal components, and
+     *       applies the filter (if any) before adding the fields. All guard
+     *       cells are then updated with emf::update_gc(). The laser fields
+     *       are also computed on the upper PEC / PMC wall nodes (first upper
+     *       guard cell), so the free wall node values (tangential E, normal
+     *       B on upper PMC walls) include the laser.
+     * 
+     * @warning Collective operation, must be called by all parallel nodes.
      * 
      * @param emf   EMF object
      * @return      Returns 0 on success
@@ -189,6 +207,10 @@ class plane_wave : public pulse {
 /**
  * @brief Gaussian laser pulse
  * 
+ * @note 2D (slab) paraxial Gaussian beam, propagating along +x, focused at
+ *       x = focus, with the beam axis at y = axis: amplitude (W0/W(x))^(1/2)
+ *       and Gouy phase 0.5 * atan(x/z0), with x measured from the focal
+ *       plane.
  */
 class gaussian : public pulse {
 
