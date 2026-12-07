@@ -25,9 +25,16 @@ struct envelope {
 /**
  * @brief Base class for laser pulses
  *
- * @note Laser pulses propagate along +x. The user-set parameters are never
- *       modified by this class. Derived values (envelope, polarization
- *       direction) are obtained from get_envelope() and get_polarization().
+ * @note Laser pulses propagate along +x. The fields are obtained from the
+ *       transverse vector potential A( x - t, y, z ) of the pulse, as
+ *       E⊥ = ∂A/∂x and B = ∇ × A (discrete derivatives on the Yee grid), so
+ *       that div B = 0 and the transverse E fields have no DC component
+ *       along x (the longitudinal E component, if required, is 0 behind the
+ *       pulse). For long pulses the peak E field is a0 * omega0.
+ * 
+ * @note The user-set parameters are never modified by this class. Derived
+ *       values (envelope, polarization direction) are obtained from
+ *       get_envelope() and get_polarization().
  */
 class pulse {
 
@@ -123,11 +130,11 @@ class pulse {
 
     /**
      * @brief Launch a laser pulse
-     * @note Sets the transverse components of the E and B laser fields inside
-     *       the tiles and on the first upper guard cell along all directions
-     *       (where upper PEC / PMC wall nodes lie), and updates the guard
-     *       cells between tiles / nodes. The longitudinal components are set
-     *       by lon_x(), called from add().
+     * @note Sets the transverse E components and all the B components of the
+     *       laser fields inside the tiles and on the first upper guard cell
+     *       along all directions (where upper PEC / PMC wall nodes lie), and
+     *       updates the guard cells between tiles / nodes. The longitudinal E
+     *       component is set by lon_x(), called from add().
      *
      * @param E     Electric field
      * @param B     Magnetic field
@@ -138,8 +145,9 @@ class pulse {
 
     /**
      * @brief Sets longitudinal component
-     * @note Enforces div.E = div.B = 0 by setting E.x and B.x components.
-     *       Guard cells must be valid on entry, and are updated on exit.
+     * @note Enforces div.E = 0 by setting the E.x component (div B = 0 by
+     *       construction, see launch()). Guard cells must be valid on entry,
+     *       and are updated on exit.
      *
      * @param E     E field
      * @param B     B field
@@ -201,7 +209,8 @@ class plane_wave : public pulse {
  * @brief Gaussian laser pulse
  * 
  * @note Paraxial Gaussian beam (3D), propagating along +x, focused at
- *       x = focus, with the beam axis at (y,z) = axis.
+ *       x = focus, with the beam axis at (y,z) = axis: amplitude W0/W(x)
+ *       and Gouy phase atan(x/z0), with x measured from the focal plane.
  */
 class gaussian : public pulse {
 

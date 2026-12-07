@@ -95,13 +95,21 @@ boundaries, filter levels 0 to 2, and must give bit-identical results for
 all partitions and tile sizes.
 
 `test_gaussian()` adds a Gaussian laser and compares the fields with a host
-model of `laser::gaussian::add()` in double precision (transverse fields,
-longitudinal components from `lon_x()`, filter): all values inside the tiles
-and on the PEC / PMC wall nodes (including the free values on upper PMC
-walls). It also checks that the discrete div E and div B are 0 after the
-laser is added and after advancing the fields, with open, periodic and PEC /
-PMC boundaries (the beam close to the upper walls), and that the results are
-bit-identical for all partitions and tile sizes.
+model of `laser::gaussian::add()` in double precision (fields from the vector
+potential, longitudinal E from `lon_x()`, filter): all values inside the
+tiles and on the PEC / PMC wall nodes (including the free values on upper
+PMC walls). It also checks that the discrete div E and div B are 0 after the
+laser is added and after advancing the fields, and that all fields are 0
+behind the pulse (no static tail), with open, periodic and PEC / PMC
+boundaries (the beam close to the upper walls). Unlike the other tests, the
+results are not required to be bit-identical for all partitions and tile
+sizes, since the order of the sums in `lon_x()` (warp scan, `MPI_Exscan`)
+depends on these.
+
+The laser fields are obtained from the transverse vector potential A of the
+pulse, E⊥ = ∂A/∂x and B = ∇ × A (discrete derivatives on the Yee grid), so
+that div B = 0 by construction and the transverse E fields have no DC
+component along x: the longitudinal E (`lon_x()`) is 0 behind the pulse.
 
 `test_tiled_grid()` (3D version of em2ds `test_tiled_grid()`) sets every tile
 to its global index, exchanges guard cells, shifts the grid left by 10 cells
