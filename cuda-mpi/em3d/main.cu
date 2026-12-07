@@ -36,6 +36,7 @@
 #include "emf.hpp"
 #include "filter.hpp"
 #include "laser.hpp"
+#include "dep_current.cuh"
 
 /// @brief Number of failed checks on the local process
 static int nerr = 0;
@@ -2684,6 +2685,318 @@ int test_gaussian() {
     return test_result( __func__, nconfig );
 }
 
+/**
+ * @brief Host reference trajectory split (port of the OSIRIS vsplit3D
+ *        routine, x first, then y, then z), in double precision
+ *
+ * @param p     Initial position (x0) and final position (x0 + Δ, not
+ *              corrected for the cell crossing) of the particle, cell (0,0,0)
+ * @param seg   (out) Segments: x0[3], x1[3] (cell coordinates), cell[3]
+ */
+struct ref_segment { double x0[3], x1[3]; int c[3]; };
+
+std::vector<ref_segment> ref_split( double const xo[3], double const xn[3] ) {
+    // Virtual particle buffer (SOA, as in vsplit3D)
+    double x0[4], x1[4], y0[4], y1[4], z0[4], z1[4];
+    int ix[4], iy[4], iz[4];
+    int dix = ( xn[0] >= 0.5 ) - ( xn[0] < -0.5 );
+    int diy = ( xn[1] >= 0.5 ) - ( xn[1] < -0.5 );
+    int diz = ( xn[2] >= 0.5 ) - ( xn[2] < -0.5 );
+
+    x0[0] = xo[0]; y0[0] = xo[1]; z0[0] = xo[2];
+    x1[0] = xn[0]; y1[0] = xn[1]; z1[0] = xn[2];
+    ix[0] = iy[0] = iz[0] = 0;
+
+    int const k = 0;
+    int np = 1;
+    double xint, yint, zint, xint2, yint2, zint2, delta;
+    int const cross = abs( dix ) + 2 * abs( diy ) + 4 * abs( diz );
+
+    switch( cross ) {
+    case 0: break;
+    case 1:
+        xint = 0.5 * dix; delta = ( xint - x0[k] ) / ( x1[k] - x0[k] );
+        yint = y0[k] + ( y1[k] - y0[k] ) * delta; zint = z0[k] + ( z1[k] - z0[k] ) * delta;
+        x0[np] = -xint; x1[np] = x1[k] - dix; y0[np] = yint; y1[np] = y1[k]; z0[np] = zint; z1[np] = z1[k];
+        ix[np] = ix[k] + dix; iy[np] = iy[k]; iz[np] = iz[k]; np++;
+        x1[k] = xint; y1[k] = yint; z1[k] = zint;
+        break;
+    case 2:
+        yint = 0.5 * diy; delta = ( yint - y0[k] ) / ( y1[k] - y0[k] );
+        xint = x0[k] + ( x1[k] - x0[k] ) * delta; zint = z0[k] + ( z1[k] - z0[k] ) * delta;
+        x0[np] = xint; x1[np] = x1[k]; y0[np] = -yint; y1[np] = y1[k] - diy; z0[np] = zint; z1[np] = z1[k];
+        ix[np] = ix[k]; iy[np] = iy[k] + diy; iz[np] = iz[k]; np++;
+        x1[k] = xint; y1[k] = yint; z1[k] = zint;
+        break;
+    case 4:
+        zint = 0.5 * diz; delta = ( zint - z0[k] ) / ( z1[k] - z0[k] );
+        xint = x0[k] + ( x1[k] - x0[k] ) * delta; yint = y0[k] + ( y1[k] - y0[k] ) * delta;
+        x0[np] = xint; x1[np] = x1[k]; y0[np] = yint; y1[np] = y1[k]; z0[np] = -zint; z1[np] = z1[k] - diz;
+        ix[np] = ix[k]; iy[np] = iy[k]; iz[np] = iz[k] + diz; np++;
+        x1[k] = xint; y1[k] = yint; z1[k] = zint;
+        break;
+    case 3:
+    case 7:
+        xint = 0.5 * dix; delta = ( xint - x0[k] ) / ( x1[k] - x0[k] );
+        yint = y0[k] + ( y1[k] - y0[k] ) * delta; zint = z0[k] + ( z1[k] - z0[k] ) * delta;
+        if ( yint >= -0.5 && yint < 0.5 ) {
+            yint2 = 0.5 * diy; delta = ( yint2 - yint ) / ( y1[k] - yint );
+            xint2 = -xint + ( x1[k] - xint ) * delta; zint2 = zint + ( z1[k] - zint ) * delta;
+            x0[np] = -xint; x1[np] = xint2; y0[np] = yint; y1[np] = yint2; z0[np] = zint; z1[np] = zint2;
+            ix[np] = ix[k] + dix; iy[np] = iy[k]; iz[np] = iz[k]; np++;
+            x0[np] = xint2; x1[np] = x1[k] - dix; y0[np] = -yint2; y1[np] = y1[k] - diy; z0[np] = zint2; z1[np] = z1[k];
+            ix[np] = ix[k] + dix; iy[np] = iy[k] + diy; iz[np] = iz[k]; np++;
+            x1[k] = xint; y1[k] = yint; z1[k] = zint;
+        } else {
+            yint2 = 0.5 * diy; delta = ( yint2 - y0[k] ) / ( yint - y0[k] );
+            xint2 = x0[k] + ( xint - x0[k] ) * delta; zint2 = z0[k] + ( zint - z0[k] ) * delta;
+            x0[np] = xint2; x1[np] = xint; y0[np] = -yint2; y1[np] = yint - diy; z0[np] = zint2; z1[np] = zint;
+            ix[np] = ix[k]; iy[np] = iy[k] + diy; iz[np] = iz[k]; np++;
+            x0[np] = -xint; x1[np] = x1[k] - dix; y0[np] = yint - diy; y1[np] = y1[k] - diy; z0[np] = zint; z1[np] = z1[k];
+            ix[np] = ix[k] + dix; iy[np] = iy[k] + diy; iz[np] = iz[k]; np++;
+            x1[k] = xint2; y1[k] = yint2; z1[k] = zint2;
+        }
+        if ( cross == 7 ) {
+            // One of the 3 vp requires an additional z split
+            int const vpidx[3] = { k, np - 2, np - 1 };
+            zint = 0.5 * diz;
+            for( int i = 0; i < 3; i++ ) {
+                int idx = vpidx[i];
+                if ( z1[idx] < -0.5 || z1[idx] >= 0.5 ) {
+                    delta = ( zint - z0[idx] ) / ( z1[idx] - z0[idx] );
+                    xint = x0[idx] + ( x1[idx] - x0[idx] ) * delta;
+                    yint = y0[idx] + ( y1[idx] - y0[idx] ) * delta;
+                    x0[np] = xint; x1[np] = x1[idx]; y0[np] = yint; y1[np] = y1[idx]; z0[np] = -zint; z1[np] = z1[idx] - diz;
+                    ix[np] = ix[idx]; iy[np] = iy[idx]; iz[np] = iz[idx] + diz; np++;
+                    x1[idx] = xint; y1[idx] = yint; z1[idx] = zint;
+                    for( int j = i + 1; j < 3; j++ ) {
+                        idx = vpidx[j];
+                        z0[idx] -= diz; z1[idx] -= diz; iz[idx] += diz;
+                    }
+                    break;
+                }
+            }
+        }
+        break;
+    case 5:
+    case 6: {
+        // x-z (5) or y-z (6) cross, split along the first direction first
+        double * const a0 = ( cross == 5 ) ? x0 : y0;
+        double * const a1 = ( cross == 5 ) ? x1 : y1;
+        double * const b0 = ( cross == 5 ) ? y0 : x0;
+        double * const b1 = ( cross == 5 ) ? y1 : x1;
+        int * const ia = ( cross == 5 ) ? ix : iy;
+        int const dia  = ( cross == 5 ) ? dix : diy;
+        double aint, bint, aint2, bint2;
+        aint = 0.5 * dia; delta = ( aint - a0[k] ) / ( a1[k] - a0[k] );
+        bint = b0[k] + ( b1[k] - b0[k] ) * delta; zint = z0[k] + ( z1[k] - z0[k] ) * delta;
+        if ( zint >= -0.5 && zint < 0.5 ) {
+            zint2 = 0.5 * diz; delta = ( zint2 - zint ) / ( z1[k] - zint );
+            aint2 = -aint + ( a1[k] - aint ) * delta; bint2 = bint + ( b1[k] - bint ) * delta;
+            a0[np] = -aint; a1[np] = aint2; b0[np] = bint; b1[np] = bint2; z0[np] = zint; z1[np] = zint2;
+            ix[np] = ix[k]; iy[np] = iy[k]; iz[np] = iz[k]; ia[np] += dia; np++;
+            a0[np] = aint2; a1[np] = a1[k] - dia; b0[np] = bint2; b1[np] = b1[k]; z0[np] = -zint2; z1[np] = z1[k] - diz;
+            ix[np] = ix[k]; iy[np] = iy[k]; iz[np] = iz[k] + diz; ia[np] += dia; np++;
+            a1[k] = aint; b1[k] = bint; z1[k] = zint;
+        } else {
+            zint2 = 0.5 * diz; delta = ( zint2 - z0[k] ) / ( zint - z0[k] );
+            aint2 = a0[k] + ( aint - a0[k] ) * delta; bint2 = b0[k] + ( bint - b0[k] ) * delta;
+            a0[np] = aint2; a1[np] = aint; b0[np] = bint2; b1[np] = bint; z0[np] = -zint2; z1[np] = zint - diz;
+            ix[np] = ix[k]; iy[np] = iy[k]; iz[np] = iz[k] + diz; np++;
+            a0[np] = -aint; a1[np] = a1[k] - dia; b0[np] = bint; b1[np] = b1[k]; z0[np] = zint - diz; z1[np] = z1[k] - diz;
+            ix[np] = ix[k]; iy[np] = iy[k]; iz[np] = iz[k] + diz; ia[np] += dia; np++;
+            a1[k] = aint2; b1[k] = bint2; z1[k] = zint2;
+        }
+        } break;
+    }
+
+    std::vector<ref_segment> seg( np );
+    for( int i = 0; i < np; i++ ) {
+        seg[i] = ref_segment{ { x0[i], y0[i], z0[i] }, { x1[i], y1[i], z1[i] }, { ix[i], iy[i], iz[i] } };
+    }
+    return seg;
+}
+
+/// @brief Local grid used by test_dep_current(): 4 x 4 x 4 nodes, cell (0,0,0) at node (1,1,1)
+constexpr int dep_n = 4;
+__host__ __device__ inline int dep_idx( int i, int j, int k ) { return ( ( k + 1 ) * dep_n + ( j + 1 ) ) * dep_n + ( i + 1 ); }
+
+/**
+ * @brief Deposits the current of n particles, each on its own local 4x4x4
+ *        grid (see dep_idx())
+ */
+__global__
+void test_dep_kernel( int const n, float3 const * __restrict__ x0, float3 const * __restrict__ x1,
+    float3 const * __restrict__ qnx, float3 * __restrict__ J ) {
+    for( int p = gpu::block::thread_rank(); p < n; p += gpu::block::num_threads() ) {
+        float3 const xn = x1[p];
+        int3 const deltai = make_int3(
+            ( xn.x >= 0.5f ) - ( xn.x < -0.5f ),
+            ( xn.y >= 0.5f ) - ( xn.y < -0.5f ),
+            ( xn.z >= 0.5f ) - ( xn.z < -0.5f )
+        );
+        em3d::dep::dep_current( make_int3( 0, 0, 0 ), x0[p], xn, deltai, qnx[p],
+            & J[ p * dep_n * dep_n * dep_n + dep_idx( 0, 0, 0 ) ], dep_n, dep_n * dep_n );
+    }
+}
+
+/**
+ * @brief Tests the 3D charge conserving current deposition
+ *        (em3d::dep::dep_current())
+ *
+ * @details Deposits the current of random and special case trajectories
+ *          (all 8 cell crossing combinations, both directions, crossings at
+ *          the same time, trajectories starting / ending on cell faces, zero
+ *          displacements, |Δ| close to 1), each particle on its own local
+ *          grid, and checks:
+ *          - the discrete continuity equation, (ρ1 - ρ0) + Σ_i Δt/Δx_i
+ *            ( J_i(n) - J_i(n - e_i) ) = 0 on every node, with ρ the linear
+ *            (CIC) charge density of the initial and final positions
+ *          - the deposited current against a double precision host
+ *            reference: the OSIRIS vsplit3D trajectory split (x, then y,
+ *            then z) followed by the same segment deposit
+ */
+int test_dep_current() {
+    test_header( __func__ );
+
+    std::vector<float3> x0, x1, qnx;
+    std::vector<float> q;
+
+    // Cell size and time step (non uniform, to check the normalization)
+    double const dx[3] = { 0.5, 0.8, 1.2 };
+    double const dt    = 0.3;
+
+    auto add = [&]( float3 a, float3 d, float qp ) {
+        x0.push_back( a );
+        x1.push_back( make_float3( a.x + d.x, a.y + d.y, a.z + d.z ) );
+        q.push_back( qp );
+        qnx.push_back( make_float3( qp * dx[0] / dt, qp * dx[1] / dt, qp * dx[2] / dt ) );
+    };
+
+    // Special cases
+    add( make_float3( 0.1f, -0.2f, 0.3f ), make_float3( 0, 0, 0 ), 1 );                 // no motion
+    add( make_float3( 0.1f, 0.1f, 0.1f ), make_float3( 0.8f, 0.8f, 0.8f ), 1 );        // x, y, z cross at the same time
+    add( make_float3( -0.1f, -0.1f, -0.1f ), make_float3( -0.8f, -0.8f, -0.8f ), -1 ); // same, negative
+    add( make_float3( 0.3f, -0.3f, 0.45f ), make_float3( 0.4f, -0.4f, 0.1f ), 1 );     // x, y at the same time, then z
+    add( make_float3( -0.5f, 0.0f, 0.0f ), make_float3( -0.3f, 0.2f, 0.1f ), 1 );      // starts on face, leaves through it
+    add( make_float3( 0.25f, 0.25f, -0.25f ), make_float3( 0.25f, 0.25f, -0.25f ), 1 );// ends on (x, y, z) faces
+    add( make_float3( 0.0f, 0.0f, 0.0f ), make_float3( 0.999f, -0.999f, 0.999f ), 2 ); // large displacement
+    add( make_float3( 0.49f, -0.5f, 0.2f ), make_float3( 0.02f, -0.3f, 0.0f ), 1 );
+    // All crossing combinations, both directions
+    for( int c = 1; c < 8; c++ ) for( int s = -1; s <= 1; s += 2 ) {
+        float3 d = make_float3( ( c & 1 ) ? 0.7f * s : 0.1f * s, ( c & 2 ) ? 0.6f * s : -0.05f * s, ( c & 4 ) ? 0.8f * s : 0.15f * s );
+        add( make_float3( 0.2f * s, 0.3f * s, 0.1f * s ), d, s );
+    }
+
+    // Random trajectories
+    uint64_t state = 12345;
+    auto rnd = [&]() {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<float>( ( state >> 40 ) * ( 1.0 / 16777216.0 ) );
+    };
+    for( int i = 0; i < 20000; i++ ) {
+        float3 a = make_float3( rnd() - 0.5f, rnd() - 0.5f, rnd() - 0.5f );
+        // Mix of small and large displacements, some components 0
+        float3 d;
+        float * const dd = &d.x;
+        for( int c = 0; c < 3; c++ ) {
+            float const r = rnd();
+            dd[c] = ( r < 0.1f ) ? 0.0f : 0.998f * ( 2 * rnd() - 1 ) * ( ( r < 0.5f ) ? 1.0f : 0.3f );
+        }
+        add( a, d, 2 * rnd() - 1 );
+    }
+
+    int const np = x0.size();
+    int const nloc = dep_n * dep_n * dep_n;
+
+    float3 * d_x0  = gpu::device::malloc<float3>( np );
+    float3 * d_x1  = gpu::device::malloc<float3>( np );
+    float3 * d_qnx = gpu::device::malloc<float3>( np );
+    float3 * d_J   = gpu::device::malloc<float3>( np * nloc );
+    gpu::device::memcpy_todevice( d_x0, x0.data(), np );
+    gpu::device::memcpy_todevice( d_x1, x1.data(), np );
+    gpu::device::memcpy_todevice( d_qnx, qnx.data(), np );
+    gpu::device::zero( d_J, np * nloc );
+
+    test_dep_kernel <<< 1, 256 >>> ( np, d_x0, d_x1, d_qnx, d_J );
+
+    std::vector<float3> J( np * nloc );
+    gpu::device::memcpy_tohost( J.data(), d_J, J.size() );
+
+    gpu::device::free( d_J ); gpu::device::free( d_qnx ); gpu::device::free( d_x1 ); gpu::device::free( d_x0 );
+
+    double max_cont = 0, max_ref = 0;
+    int nseg[5] = {0};
+
+    for( int p = 0; p < np; p++ ) {
+        double const xo[3] = { x0[p].x, x0[p].y, x0[p].z };
+        double const xn[3] = { x1[p].x, x1[p].y, x1[p].z };
+        int di[3];
+        for( int c = 0; c < 3; c++ ) di[c] = ( xn[c] >= 0.5 ) - ( xn[c] < -0.5 );
+
+        // Linear (CIC) charge density of the initial and final positions
+        double rho0[ dep_n * dep_n * dep_n ] = {0}, rho1[ dep_n * dep_n * dep_n ] = {0};
+        for( int a = 0; a < 2; a++ ) for( int b = 0; b < 2; b++ ) for( int c = 0; c < 2; c++ ) {
+            auto w = []( double x, int s ) { return s ? 0.5 + x : 0.5 - x; };
+            // Final position in the final cell (same float operations as the particle push)
+            double const xf[3] = { (double)( x1[p].x - di[0] ), (double)( x1[p].y - di[1] ), (double)( x1[p].z - di[2] ) };
+            rho0[ dep_idx( a, b, c ) ] += q[p] * w( xo[0], a ) * w( xo[1], b ) * w( xo[2], c );
+            rho1[ dep_idx( di[0] + a, di[1] + b, di[2] + c ) ] += q[p] * w( xf[0], a ) * w( xf[1], b ) * w( xf[2], c );
+        }
+
+        // Continuity equation on all nodes
+        float3 const * Jp = & J[ p * nloc ];
+        auto Jc = [&]( int c, int i, int j, int k ) -> double {
+            if ( i < -1 || i >= dep_n - 1 || j < -1 || j >= dep_n - 1 || k < -1 || k >= dep_n - 1 ) return 0;
+            float3 const v = Jp[ dep_idx( i, j, k ) ];
+            return ( c == 0 ) ? v.x : ( ( c == 1 ) ? v.y : v.z );
+        };
+        for( int k = -1; k < dep_n - 1; k++ ) for( int j = -1; j < dep_n - 1; j++ ) for( int i = -1; i < dep_n - 1; i++ ) {
+            double const div = dt / dx[0] * ( Jc( 0, i, j, k ) - Jc( 0, i-1, j, k ) ) +
+                               dt / dx[1] * ( Jc( 1, i, j, k ) - Jc( 1, i, j-1, k ) ) +
+                               dt / dx[2] * ( Jc( 2, i, j, k ) - Jc( 2, i, j, k-1 ) );
+            double const res = rho1[ dep_idx( i, j, k ) ] - rho0[ dep_idx( i, j, k ) ] + div;
+            max_cont = std::max( max_cont, std::abs( res ) / std::max( 1e-3, (double) std::abs( q[p] ) ) );
+        }
+
+        // Host reference (OSIRIS split, double precision)
+        auto seg = ref_split( xo, xn );
+        nseg[ seg.size() ]++;
+        double Jr[ 3 * dep_n * dep_n * dep_n ] = {0};
+        for( auto & s : seg ) {
+            double d[3], m[3], w[3][2];
+            for( int c = 0; c < 3; c++ ) {
+                d[c] = s.x1[c] - s.x0[c]; m[c] = 0.5 * ( s.x0[c] + s.x1[c] );
+                w[c][0] = 0.5 - m[c]; w[c][1] = 0.5 + m[c];
+            }
+            for( int c = 0; c < 3; c++ ) {
+                int const a1 = ( c + 1 ) % 3, a2 = ( c + 2 ) % 3;
+                double const jc = q[p] * dx[c] / dt * d[c];
+                for( int u = 0; u < 2; u++ ) for( int v = 0; v < 2; v++ ) {
+                    double const sgn = ( u == v ) ? 1 : -1;
+                    int idx[3] = { s.c[0], s.c[1], s.c[2] };
+                    idx[a1] += u; idx[a2] += v;
+                    Jr[ 3 * dep_idx( idx[0], idx[1], idx[2] ) + c ] += jc * ( w[a1][u] * w[a2][v] + sgn * d[a1] * d[a2] / 12 );
+                }
+            }
+        }
+        double const jnorm = std::abs( q[p] ) * 4.0;
+        for( int i = 0; i < nloc; i++ ) {
+            float const * v = &Jp[i].x;
+            for( int c = 0; c < 3; c++ ) max_ref = std::max( max_ref, std::abs( v[c] - Jr[ 3 * i + c ] ) / std::max( 1e-3, jnorm ) );
+        }
+    }
+
+    if ( mpi::root() ) printf( "  %d trajectories (%d / %d / %d / %d with 1 / 2 / 3 / 4 segments)\n"
+                               "  max. continuity residual %.2e, max. difference vs. reference %.2e\n",
+                               np, nseg[1], nseg[2], nseg[3], nseg[4], max_cont, max_ref );
+
+    CHECK( max_cont < 1e-6, "continuity equation residual %g", max_cont );
+    CHECK( max_ref  < 1e-6, "difference vs. reference deposit %g", max_ref );
+
+    return test_result( __func__, np );
+}
+
 int main( int argc, char *argv[] ) {
 
     // Initialize the MPI environment
@@ -2704,6 +3017,7 @@ int main( int argc, char *argv[] ) {
     errors += test_filter();
     errors += test_laser();
     errors += test_gaussian();
+    errors += test_dep_current();
 
     if ( mpi::root() ) {
         std::cout << ansi::bold << ( errors ? ansi::red + "Some tests failed" : ansi::green + "All tests passed" )

@@ -579,8 +579,8 @@ void test_lwfa() {
     uint2 dims { 1024, 128 };
     float2 box { 20.48, 12.8 };
     
-    uint2 partition{ 1, 1 }; // single GPU
-    //uint2 partition { 2, 2 };
+    //uint2 partition{ 1, 1 }; // single GPU
+    uint2 partition { 2, 2 };
 
     uint2 nx { 16, 16 };
     uint2 ntiles { dims.x / nx.x, dims.y / nx.y };

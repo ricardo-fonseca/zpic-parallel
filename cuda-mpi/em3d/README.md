@@ -20,6 +20,9 @@
         any combination of x, y, z)
   - [x] 3d: plane wave laser (`em3d::laser::plane_wave`)
 - [ ] Step 4: species (push, current deposition), current, charge
+  - [x] 4a: charge conserving current deposition (`dep_current.cuh`)
+  - [ ] 4b: current class (guard cells, walls, filter)
+  - [ ] 4c: species (push, move / deposit, boundaries)
 - [ ] Step 5: moving window, focused Gaussian laser, cathode
   - [x] Gaussian laser (`em3d::laser::gaussian`)
 - [ ] Step 6: diagnostics
@@ -93,6 +96,14 @@ periodic boundaries (the pulse wraps around), PEC / PMC walls along y and z
 overlaps the upper wall when added and reflects from it) and open x
 boundaries, filter levels 0 to 2, and must give bit-identical results for
 all partitions and tile sizes.
+
+`test_dep_current()` deposits the current of ~20000 random and special case
+trajectories (all cell crossing combinations, simultaneous crossings,
+trajectories starting / ending on cell faces), each on its own local grid,
+and checks the discrete continuity equation on every node against the linear
+(CIC) charge density of the initial and final positions, and the deposited
+current against a double precision host reference using the OSIRIS
+`vsplit3D` trajectory split.
 
 `test_gaussian()` adds a Gaussian laser and compares the fields with a host
 model of `laser::gaussian::add()` in double precision (fields from the vector

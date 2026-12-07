@@ -18,152 +18,260 @@ namespace kernel {
 // arguments to __global__ functions.
 
 /**
- * @brief Plane wave kernel parameters
- */
-struct plane_wave_params {
-    /// @brief Longitudinal envelope
-    envelope env;
-    /// @brief Wavenumber (= omega0, normalized units)
-    float k;
-    /// @brief Field amplitude (omega0 * a0)
-    float amp;
-    /// @brief Cosine of the polarization angle
-    float cos_pol;
-    /// @brief Sine of the polarization angle
-    float sin_pol;
-};
-
-/**
- * @brief Gaussian beam kernel parameters
- */
-struct gaussian_params {
-    /// @brief Longitudinal envelope
-    envelope env;
-    /// @brief Laser frequency
-    float omega0;
-    /// @brief Beam waist
-    float W0;
-    /// @brief Focal plane position
-    float focus;
-    /// @brief Field amplitude (omega0 * a0)
-    float amp;
-    /// @brief Cosine of the polarization angle
-    float cos_pol;
-    /// @brief Sine of the polarization angle
-    float sin_pol;
-};
-
-/**
  * @brief Gets longitudinal laser envelope at a given position
  * 
  * @param env       Envelope parameters
  * @param z         Position
- * @return float    Laser envelope
+ * @return double   Laser envelope
  */
 __device__
-inline float lon_env( const laser::envelope & env, const float z ) {
+inline double lon_env( const laser::envelope & env, const double z ) {
 
     if ( z > env.start ) {
         // Ahead of laser
-        return 0.0f;
+        return 0.0;
     } else if ( z > env.start - env.rise ) {
         // Laser rise
-        const float csi = z - env.start;
-        const float e = sinf( static_cast<float>(M_PI_2) * csi / env.rise );
+        const double csi = z - env.start;
+        const double e = sin( M_PI_2 * csi / env.rise );
         return e*e;
-    } else if ( z > env.start - (env.rise + env.flat) ) {
+    } else if ( z > env.start - ( env.rise + env.flat ) ) {
         // Flat-top
-        return 1.0f;
-    } else if ( z > env.start - (env.rise + env.flat + env.fall) ) {
+        return 1.0;
+    } else if ( z > env.start - ( env.rise + env.flat + env.fall ) ) {
         // Laser fall
-        const float csi = z - (env.start - env.rise - env.flat - env.fall);
-        const float e = sinf( static_cast<float>(M_PI_2) * csi / env.fall );
+        const double csi = z - ( env.start - env.rise - env.flat - env.fall );
+        const double e = sin( M_PI_2 * csi / env.fall );
         return e*e;
     }
 
     // Before laser
-    return 0.0f;
+    return 0.0;
 }
 
 /**
- * @brief Divergence correction - Prefix scan local data to get longitudinal components
+ * @brief Plane wave vector potential profile
+ * 
+ * @note a(z) = a0 env(z) sin(k z), see laser_fields()
+ */
+struct plane_wave_A {
+    /// @brief Longitudinal envelope
+    envelope env;
+    /// @brief Wavenumber (= omega0, normalized units)
+    double k;
+    /// @brief Vector potential amplitude (a0)
+    double a0;
+
+    __device__ double operator()( const double z, const double ) const {
+        return a0 * lon_env( env, z ) * sin( k * z );
+    }
+};
+
+/**
+ * @brief Gaussian beam vector potential profile
+ * 
+ * @note Paraxial 3D Gaussian beam, amplitude W0/W(z) and Gouy phase
+ *       atan(z/z0), with z measured from the focal plane:
+ *       a(z,r) = a0 env(z) (W0/W) exp(-r²/W²) sin( k (z + r²/2R) - gouy ),
+ *       see laser_fields()
+ */
+struct gaussian_A {
+    /// @brief Longitudinal envelope
+    envelope env;
+    /// @brief Laser frequency
+    double omega0;
+    /// @brief Beam waist
+    double W0;
+    /// @brief Focal plane position
+    double focus;
+    /// @brief Vector potential amplitude (a0)
+    double a0;
+
+    __device__ double operator()( const double z, const double r ) const {
+        const double r2   = r * r;
+        const double zf   = z - focus;
+        const double z0   = omega0 * ( W0 * W0 ) / 2;
+        const double curv = 0.5 * r2 * zf / ( z0*z0 + zf*zf );
+        const double rWl2 = ( z0*z0 ) / ( z0*z0 + zf*zf );
+        const double gouy = atan2( zf, z0 );
+
+        return a0 * lon_env( env, z ) * sqrt( rWl2 ) * exp( - r2 * rWl2 / ( W0 * W0 ) ) *
+               sin( omega0 * ( zf + curv ) - gouy );
+    }
+};
+
+/**
+ * @brief Sets the mode m = 1 laser fields from the vector potential
+ * 
+ * @note The laser is polarized along (cos φ, sin φ), with transverse vector
+ *       potential A = a( z - t, r ) (cos φ, sin φ), i.e. for mode m = 1
+ *       (F = Re( F_1 exp(iθ) )):
+ * 
+ *          Ar_1 = a exp(-iφ), Aθ_1 = i a exp(-iφ), Az_1 = 0
+ * 
+ *       The fields are obtained as E⊥ = - ∂A/∂t = ∂A/∂z and B = ∇ × A
+ *       (with ∂/∂θ = i), using centered differences on the Yee grid
+ *       positions (cell j centred at r = j Δr; E.z is set later by lon_z(),
+ *       if required):
+ * 
+ *          Er (i, j)       = [ Ar(i+½) - Ar(i-½) ] / Δz
+ *          Eθ (i, j-½)     = [ Aθ(i+½) - Aθ(i-½) ] / Δz
+ *          Br (i+½, j-½)   = - [ Aθ(i+1) - Aθ(i) ] / Δz
+ *          Bθ (i+½, j)     = [ Ar(i+1) - Ar(i) ] / Δz
+ *          Bz (i, j)       = [ ( r Aθ )(j+½) - ( r Aθ )(j-½) - i Δr Ar(j) ] / ( r Δr )
+ * 
+ *       B is the discrete curl of A (same operator as the field solver), so
+ *       div B = 0 exactly, and the sums along z of the transverse E
+ *       components vanish (for A = 0 at both ends), so the longitudinal
+ *       component E.z obtained by lon_z() is 0 behind the pulse. A is
+ *       evaluated in double precision.
+ * 
+ * @note The values are set inside the tile and on the first upper guard
+ *       cell along z and r (upper PEC / PMC wall nodes); on internal tile /
+ *       node boundaries these are overwritten by the guard cell update. The
+ *       axial cell (global j = 0) is set to 0, and must be corrected
+ *       afterwards with axial_m1(). Launch with grid( local_ntiles.x,
+ *       local_ntiles.y ), requires at least 1 upper guard cell along z and
+ *       r.
+ * 
+ * @tparam V        Vector potential profile, V( z, r ) returns a
+ * @param A         Vector potential profile
+ * @param pol       Polarization { cos φ, sin φ }
+ * @param E_fld     E field grid
+ * @param B_fld     B field grid
+ * @param dx        Cell size
+ */
+template< class V >
+__global__
+void laser_fields(
+    V const A, float2 const pol,
+    grid::tiled_cyl3_view<complex_t> E_fld, grid::tiled_cyl3_view<complex_t> B_fld, 
+    float2 const dx )
+{
+    const uint2 tile_idx = { blockIdx.x, blockIdx.y };
+
+    auto * const __restrict__ E = E_fld.tile_data( tile_idx );
+    auto * const __restrict__ B = B_fld.tile_data( tile_idx );
+
+    const int i0 = ( E_fld.local_tile_start.x + tile_idx.x ) * E_fld.tile_dims.x;
+    const int j0 = ( E_fld.local_tile_start.y + tile_idx.y ) * E_fld.tile_dims.y;
+    const int jstride = E_fld.tile_ystride();
+
+    const double dz = dx.x, dr = dx.y;
+
+    ///@brief exp( -I pol )
+    const complex_double_t pol_r{ pol.x, -pol.y };
+    ///@brief I exp( -I pol )
+    const complex_double_t pol_th{ pol.y, +pol.x };
+
+    // Vector potential profile at global grid position (gi, gj) (cell units)
+    auto a = [&]( const double gi, const double gj ) {
+        return A( gi * dz, gj * dr );
+    };
+
+    // Interior + first upper guard cell
+    const int nz = E_fld.tile_dims.x + 1;
+    const int nr = E_fld.tile_dims.y + 1;
+
+    for( int idx = gpu::block::thread_rank(); idx < nz * nr; idx += gpu::block::num_threads() ) {
+        const int i = idx % nz;
+        const int j = idx / nz;
+
+        const int k = i + j * jstride;
+
+        const double gi = i0 + i;
+        const double gj = j0 + j;
+
+        if ( j0 + j == 0 ) {
+            // Axial cell, see axial_m1()
+            E[ k ] = cyl3<complex_t>{ complex_t{0,0}, complex_t{0,0}, complex_t{0,0} };
+            B[ k ] = cyl3<complex_t>{ complex_t{0,0}, complex_t{0,0}, complex_t{0,0} };
+            continue;
+        }
+
+        // a at r = j Δr (Ar) and r = (j-½) Δr (Aθ), integer z positions
+        const double ar_0  = a( gi,     gj );
+        const double ar_1  = a( gi + 1, gj );
+        const double ath_0 = a( gi,     gj - 0.5 );
+        const double ath_1 = a( gi + 1, gj - 0.5 );
+
+        const double Er  = ( a( gi + 0.5, gj       ) - a( gi - 0.5, gj       ) ) / dz;
+        const double Eth = ( a( gi + 0.5, gj - 0.5 ) - a( gi - 0.5, gj - 0.5 ) ) / dz;
+
+        const double Br  = - ( ath_1 - ath_0 ) / dz;
+        const double Bth =   ( ar_1  - ar_0  ) / dz;
+
+        // Bz = [ ∂(r Aθ)/∂r - i Ar ] / r, with Aθ = i a exp(-iφ) and
+        // i Ar = i a exp(-iφ), i.e. Bz = ( ∂(r a)/∂r - a ) / r * i exp(-iφ)
+        const double Bz  = ( ( gj + 0.5 ) * a( gi, gj + 0.5 ) - ( gj - 0.5 ) * ath_0 - ar_0 ) / ( gj * dr );
+
+        E[ k ].z  = complex_t{ 0, 0 };
+        E[ k ].r  = complex_t( Er  * pol_r );
+        E[ k ].th = complex_t( Eth * pol_th );
+
+        B[ k ].z  = complex_t( Bz  * pol_th );
+        B[ k ].r  = complex_t( Br  * pol_th );
+        B[ k ].th = complex_t( Bth * pol_r );
+    }
+}
+
+/**
+ * @brief Divergence correction - Prefix scan local data to get longitudinal
+ *        component E.z
  * 
  * Grid layout (cell j centred at r = j Δr):
- *  E: Ez, Eθ at (i+1/2, j-1/2), Er at (i, j)
- *  B: Br at (i+1/2, j-1/2), Bz at (i, j), Bθ at (i+1/2, j)
+ *  E: Ez at (i+1/2, j-1/2), Er at (i, j), Eθ at (i, j-1/2)
  * 
- * For each node the transverse divergence of mode m = 1 is integrated
- * right to left along z, so that div.E = div.B = 0.
+ * For each row the transverse divergence of mode m = 1 is integrated
+ * right to left along z, so that div.E = 0.
  * 
- * @note Must be called with grid( local_dims.y ) and block( gpu::warp_size ).
- *       Guard cells must be valid on entry. The axial cell (global j = 0) is
- *       not processed here, see lon_z_axis().
+ * @note One warp per row (j) of the local grid, with a right to left
+ *       inclusive warp scan along z. Rows include the first upper r guard
+ *       cell of every tile (upper wall nodes, see laser_fields()), i.e.
+ *       there are local_ntiles.y * ( tile_dims.y + 1 ) rows. The axial cell
+ *       (global j = 0) is not processed here, see lon_z_axis().
+ * 
+ * @note Must be called with grid( nrows ) and block( gpu::warp_size ).
+ *       Guard cells must be valid on entry.
  *
  * @param E_grid        E field grid
- * @param B_grid        B field grid
  * @param dx            Cell size
- * @param sendbuf       Message send buffer
+ * @param sendbuf       Message send buffer (final sums, one per row)
  */
 __global__
 void lon_z_scan (
     grid::tiled_cyl3_view<complex_t> E_grid, 
-    grid::tiled_cyl3_view<complex_t> B_grid,
     float2 const dx, complex_double_t * const __restrict__ sendbuf
 )
 {
-    // Must be launched with grid(local_dims.y)
-    const int local_dims_y = gridDim.x;
-
     // Row is block ID
-    const int local_j = blockIdx.x;
+    const int row = blockIdx.x;
+
+    // Get tile index and tile j coordinate
+    const int tile_idx_y = row / ( E_grid.tile_dims.y + 1 );
+    const int j          = row - tile_idx_y * ( E_grid.tile_dims.y + 1 );
 
     ///@brief global j coordinate
-    const int global_j = local_j + E_grid.local_tile_start.y * E_grid.tile_dims.y;
+    const int global_j = ( E_grid.local_tile_start.y + tile_idx_y ) * E_grid.tile_dims.y + j;
 
-
-    const int ystride = E_grid.tile_ystride();
+    const int jstride = E_grid.tile_ystride();
+    const int nz      = E_grid.tile_dims.x;
     const int laneId  = gpu::block::thread_rank();
 
-    __shared__ complex_double_t divEz;
-    __shared__ complex_double_t divBz;
-
-    if ( laneId == 0 ) {
-        divEz = 0;
-        divBz = 0;
-    }
-    gpu::block::sync();
+    // Running sum, kept in registers (same value on all lanes)
+    complex_double_t divEz = 0;
 
     if ( global_j > 0 ) { // non-axial values
 
-        const int jstride = E_grid.tile_ystride();
-
-        /// @brief longitudinal (z) cell size
-        const auto dz = dx.x;
-
-        /// @brief transverse (r) cell size
-        const auto dr = dx.y;
-
-        // Get tile_idx.y
-        const int tile_idx_y = local_j / E_grid.tile_dims.y;
-        // Get local tile j coordinate
-        const int j = local_j - tile_idx_y * E_grid.tile_dims.y;
-
-        const int nz      = E_grid.tile_dims.x;
-
         ///@brief r/Δr at center of cell
-        const float rc  = global_j;
+        const double rc  = global_j;
         ///@brief r/Δr at center of lower (j-1) cell
-        const float rcm = global_j - 1;
-        ///@brief r/Δr at upper edge of cell
-        const float rp = global_j + 0.5f;
+        const double rcm = global_j - 1;
         ///@brief r/Δr at lower edge of cell
-        const float rm = global_j - 0.5f;
+        const double rm  = global_j - 0.5;
 
-        ///@brief Δz/r at center of cell
-        const float dz_rc = dz / (rc * dr);
         ///@brief Δz/r at lower edge of cell
-        const float dz_rm = dz / (rm * dr);
-
+        const double dz_rm = dx.x / ( rm * dx.y );
 
         /// @brief imaginary unit
         constexpr complex_double_t I{0,1};
@@ -172,106 +280,80 @@ void lon_z_scan (
         const int start = ( ( nz - 1 ) / gpu::warp_size ) * gpu::warp_size;
 
         // Process tiles right to left
-        for( int tile_idx_x = E_grid.local_ntiles.x-1; tile_idx_x >=0; tile_idx_x-- ) {
+        for( int tile_idx_x = E_grid.local_ntiles.x - 1; tile_idx_x >= 0; tile_idx_x-- ) {
 
-            auto * const __restrict__ tile_E = E_grid.tile_data( tile_idx_x, tile_idx_y );
-            auto * const __restrict__ tile_B = B_grid.tile_data( tile_idx_x, tile_idx_y );
+            auto * const __restrict__ tile_E = E_grid.tile_data( tile_idx_x, tile_idx_y ) + j * jstride;
 
+            // All lanes leave this loop on the same iteration, so full mask
+            // warp operations are safe
             for( int i = start + laneId; i >= 0; i -= gpu::warp_size ) {
 
                 complex_double_t dEz = 0;
-                complex_double_t dBz = 0;
 
-                // If inside tile read x divergence
+                // If inside tile read transverse divergence
                 if ( i < nz ) {
                     dEz = dz_rm * (
-                            ( rc * tile_E[i+1 + j*jstride].r - rcm * tile_E[i+1 + (j-1)*jstride].r) + 
-                            I * tile_E[i+1 + j*jstride].th
-                        ) ;
-                    dBz = dz_rc * (
-                            ( rp * tile_B[i   + (j+1)*jstride].r - rm * tile_B[i + j*jstride].r ) + 
-                            I * tile_B[i + j*jstride].th
-                        ) ;
+                            ( rc * complex_double_t( tile_E[ i+1 ].r ) - rcm * complex_double_t( tile_E[ i+1 - jstride ].r ) ) + 
+                            I * complex_double_t( tile_E[ i+1 ].th )
+                        );
                 }
 
                 // Do a right to left inclusive scan
                 #pragma unroll
                 for( int k = 1; k < gpu::warp_size; k <<= 1 ) {
-                    double re1 = __shfl_down_sync( gpu::full_mask, real(dEz), k );
-                    double im1 = __shfl_down_sync( gpu::full_mask, imag(dEz), k );
-                    double re2 = __shfl_down_sync( gpu::full_mask, real(dBz), k );
-                    double im2 = __shfl_down_sync( gpu::full_mask, imag(dBz), k );
-                    if ( laneId < gpu::warp_size - k ) {
-                        dEz += complex_double_t{ re1, im1 };
-                        dBz += complex_double_t{ re2, im2 };
-                    }
+                    const double re = __shfl_down_sync( gpu::full_mask, dEz.real(), k );
+                    const double im = __shfl_down_sync( gpu::full_mask, dEz.imag(), k );
+                    if ( laneId < gpu::warp_size - k ) dEz += complex_double_t{ re, im };
                 }
 
-                gpu::block::sync();
+                // If inside tile store longitudinal component
+                if ( i < nz ) tile_E[ i ].z = complex_t( divEz + dEz );
 
-                // If inside tile store longitudinal components
-                if ( i < nz ) {
-                    tile_E[i + j * jstride].z = complex_t( divEz + dEz );
-                    tile_B[i + j * jstride].z = complex_t( divBz + dBz );
-                }
-
-                // Accumulate results for next loop
-                if ( laneId == 0 ) {
-                    divEz += dEz;
-                    divBz += dBz;
-                }
-                gpu::block::sync();
+                // Lane 0 holds the chunk total, broadcast it to all lanes
+                divEz += complex_double_t{ 
+                    __shfl_sync( gpu::full_mask, dEz.real(), 0 ),
+                    __shfl_sync( gpu::full_mask, dEz.imag(), 0 ) };
             }
         }
     }
     
     if ( laneId == 0 ) {
-        // Copy final divergence values to send buffer
-        sendbuf[                local_j ] = divEz;
-        sendbuf[ local_dims_y + local_j ] = divBz;
+        // Copy final divergence value to send buffer
+        sendbuf[ row ] = divEz;
     }
 }
 
 /**
  * @brief Divergence correction - Add contribution from other parallel nodes
  * 
- * @note Must be called with grid( local_dims.y )
+ * @note Must be called with grid( nrows ), see lon_z_scan()
  * 
  * @param E_grid        E field grid
- * @param B_grid        B field grid
- * @param recvbuf       Message receive buffer
+ * @param recvbuf       Message receive buffer (one value per row)
  */
 __global__
 void lon_z_sum (
     grid::tiled_cyl3_view<complex_t> E_grid, 
-    grid::tiled_cyl3_view<complex_t> B_grid,
     complex_double_t const * const __restrict__ recvbuf
 )
 {
-    // Must be launched with grid(local_dims.y)
-    const int local_dims_y = gridDim.x;
-
     // Row is block ID
-    const int local_iy = blockIdx.x;
+    const int row = blockIdx.x;
 
-    const complex_double_t divEz = recvbuf[                local_iy ];
-    const complex_double_t divBz = recvbuf[ local_dims_y + local_iy ];
+    const complex_double_t divEz = recvbuf[ row ];
 
-    // Get tile_idx.y
-    const int tile_idx_y = local_iy / E_grid.tile_dims.y;
-    // Get local tiles iy coordinate
-    const int iy = local_iy - tile_idx_y * E_grid.tile_dims.y;
+    // Get tile index and tile j coordinate
+    const int tile_idx_y = row / ( E_grid.tile_dims.y + 1 );
+    const int j          = row - tile_idx_y * ( E_grid.tile_dims.y + 1 );
 
-    const int ystride = E_grid.tile_ystride();
+    const int jstride = E_grid.tile_ystride();
 
-    for( int tile_idx_x = 0; tile_idx_x < E_grid.local_ntiles.x; tile_idx_x++ ) {
+    for( int tile_idx_x = 0; tile_idx_x < (int) E_grid.local_ntiles.x; tile_idx_x++ ) {
 
-        auto * const __restrict__ tile_E = E_grid.tile_data( tile_idx_x, tile_idx_y );
-        auto * const __restrict__ tile_B = B_grid.tile_data( tile_idx_x, tile_idx_y );
+        auto * const __restrict__ tile_E = E_grid.tile_data( tile_idx_x, tile_idx_y ) + j * jstride;
 
-        for( int ix = gpu::block::thread_rank(); ix < E_grid.tile_dims.x; ix += gpu::block::num_threads() ) {
-            tile_E[ ix + iy * ystride ].z += divEz;
-            tile_B[ ix + iy * ystride ].z += divBz;
+        for( int i = gpu::block::thread_rank(); i < (int) E_grid.tile_dims.x; i += gpu::block::num_threads() ) {
+            tile_E[ i ].z += divEz;
         }
     }    
 }
@@ -286,10 +368,11 @@ void lon_z_sum (
  *  B: Bz = 0, Br = Br(1), Bθ = i ( 9 Br(1) - Br(2) ) / 8
  * 
  * and zeroes the j = -1 guard row (unused for linear interpolation). The
- * longitudinal components are set later by lon_z() / lon_z_axis().
+ * longitudinal component Ez is set later by lon_z() / lon_z_axis(). The
+ * first upper z guard cell is also processed (upper z wall node).
  * 
  * @note Must be called with grid( local_ntiles.x ), on the node holding the
- *       axis, after the field kernel (plane_wave / gaussian) has completed.
+ *       axis, after the field kernel (laser_fields) has completed.
  *       Requires tile_dims.y >= 3.
  * 
  * @param E_grid        E field grid
@@ -308,7 +391,7 @@ void axial_m1 (
     ///@brief imaginary unit
     constexpr complex_t I{0,1};
 
-    for( int i = gpu::block::thread_rank(); i < static_cast<int>( E_grid.tile_dims.x ); i += gpu::block::num_threads() ) {
+    for( int i = gpu::block::thread_rank(); i <= static_cast<int>( E_grid.tile_dims.x ); i += gpu::block::num_threads() ) {
         E[ i + 0 * jstride ].z  = complex_t{0,0};
         E[ i + 0 * jstride ].r  = ( 4.f * E[ i + 1*jstride ].r - E[ i + 2*jstride ].r ) / 3.f;
         E[ i + 0 * jstride ].th = E[ i + 1*jstride ].th;
@@ -324,30 +407,27 @@ void axial_m1 (
 }
 
 /**
- * @brief Divergence correction - Longitudinal components on the axial cell
+ * @brief Divergence correction - Longitudinal component on the axial cell
  * 
- * Axial cell (row j = 0) values, matching the field solver axial cell
- * treatment for m = 1: Ez(0) = -Ez(1) (Ez = 0 on the axis), Bz(0) = 0.
+ * Axial cell (row j = 0) value, matching the field solver axial cell
+ * treatment for m = 1: Ez(0) = -Ez(1) (Ez = 0 on the axis). Bz(0) = 0 is
+ * already set by axial_m1().
  * 
  * @note Must be called with grid( local_ntiles.x ), on the node holding the
  *       axis, after lon_z_scan() / lon_z_sum()
  * 
  * @param E_grid        E field grid
- * @param B_grid        B field grid
  */
 __global__
 void lon_z_axis (
-    grid::tiled_cyl3_view<complex_t> E_grid,
-    grid::tiled_cyl3_view<complex_t> B_grid
+    grid::tiled_cyl3_view<complex_t> E_grid
 )
 {
     auto * const __restrict__ tile_E = E_grid.tile_data( blockIdx.x, 0 );
-    auto * const __restrict__ tile_B = B_grid.tile_data( blockIdx.x, 0 );
     const int jstride = E_grid.tile_ystride();
 
     for( int i = gpu::block::thread_rank(); i < static_cast<int>( E_grid.tile_dims.x ); i += gpu::block::num_threads() ) {
         tile_E[ i ].z = - tile_E[ i + jstride ].z;
-        tile_B[ i ].z = complex_t{ 0, 0 };
     }
 }
 
@@ -474,11 +554,13 @@ int laser::pulse::add( emf & emf ) const {
         lon_z( tmp_E, tmp_B, cell_size( tmp_E, emf.box ) );
 
         if ( filter > 0 ) {
-            // Filtering along z commutes with the discrete divergence, so
-            // the filtered field remains divergence free
+            // Filtering along z commutes with the discrete divergence (and
+            // preserves the axial cell relations), so the filtered field
+            // remains divergence free. The first upper guard cell is also
+            // filtered (upper wall nodes)
             filter::compensated fcomp( filter::axis::z, filter );
-            fcomp.apply( tmp_E );
-            fcomp.apply( tmp_B );
+            fcomp.apply( tmp_E, true );
+            fcomp.apply( tmp_B, true );
         }
         emf.E -> mode(1).add( tmp_E );
         emf.B -> mode(1).add( tmp_B );
@@ -491,76 +573,6 @@ int laser::pulse::add( emf & emf ) const {
 
     return ierr;
 }
-
-namespace laser {
-namespace kernel {
-
-/**
- * @brief Sets plane wave laser fields
- * 
- * @note Fields are set on the Yee grid: the transverse E components at z
- *       and the transverse B components at z + Δz/2. The plane wave does
- *       not depend on r. Only the interior cells are set; the axial cell
- *       values are then corrected by axial_m1().
- * 
- * @note Mode m = 1 of a field polarized along (cos φ, sin φ), with
- *       F = Re( F_1 exp(iθ) ):
- *          Er_1 = f exp(-iφ), Eθ_1 = i f exp(-iφ)
- *       and B = ẑ × E, i.e. Br_1 = -Eθ_1, Bθ_1 = Er_1
- * 
- * @param p                 Plane wave parameters
- * @param E_fld             E field grid
- * @param B_fld             B field grid
- * @param dx                Cell size
- */
-__global__
-void plane_wave(
-    plane_wave_params const p,
-    grid::tiled_cyl3_view<complex_t> E_fld, grid::tiled_cyl3_view<complex_t> B_fld, 
-    float2 const dx )
-{
-    const uint2  tile_idx = { blockIdx.x, blockIdx.y };
-
-    auto * const __restrict__ E = E_fld.tile_data( tile_idx );
-    auto * const __restrict__ B = B_fld.tile_data( tile_idx );
-
-    const int i0 = ( E_fld.local_tile_start.x + tile_idx.x ) * E_fld.tile_dims.x;
-    const int ystride = E_fld.tile_ystride();
-
-    const auto nx = E_fld.tile_dims;
-
-    ///@brief cell size in longitudinal direction
-    const auto dz = dx.x;
-
-    ///@brief exp( -I pol )
-    const complex_t pol_r{ p.cos_pol, -p.sin_pol };
-    ///@brief I exp( -I pol )
-    const complex_t pol_th{ p.sin_pol, +p.cos_pol };
-
-    int jstride = E_fld.tile_ystride();
-
-    for( unsigned idx = gpu::block::thread_rank(); idx < nx.y * nx.x; idx += gpu::block::num_threads() ) {
-        const int i = idx % nx.x;
-        const int j = idx / nx.x; 
-
-        const float z   = ( i0 + i ) * dz;
-        const float z_2 = ( i0 + i + 0.5f ) * dz;
-
-        const float fld   = p.amp * lon_env( p.env, z   ) * cosf( p.k * z   );
-        const float fld_2 = p.amp * lon_env( p.env, z_2 ) * cosf( p.k * z_2 );
-
-        E[ i + j * jstride ].z = 0;
-        E[ i + j * jstride ].r = +fld * pol_r;
-        E[ i + j * jstride ].th =+fld * pol_th;
-
-        B[ i + j * jstride ].z = 0;
-        B[ i + j * jstride ].r = -fld_2 * pol_th;
-        B[ i + j * jstride ].th = +fld_2 * pol_r;
-    }
-}
-
-} // namespace kernel
-} // namespace laser
 
 /**
  * @brief Launches a plane wave
@@ -576,18 +588,22 @@ int laser::plane_wave::launch( grid::tiled_cyl3<complex_t>& E, grid::tiled_cyl3<
 
     validate();
 
+    if ( E.gc.x.upper < 1 || E.gc.y.upper < 1 ) {
+        util::fatal( "laser::plane_wave::launch() requires at least 1 upper guard cell along z and r" );
+    }
+
     const float2 dx  = cell_size( E, box );
     const float2 pol = get_polarization();
 
-    const kernel::plane_wave_params p {
-        get_envelope(), omega0, omega0 * a0, pol.x, pol.y
+    const kernel::plane_wave_A A {
+        get_envelope(), omega0, a0
     };
 
     dim3 block( 64 );
     dim3 grid( E.get_local_ntiles().x, E.get_local_ntiles().y );
 
-    kernel::plane_wave <<< grid, block >>> (
-        p, E.view(), B.view(), dx
+    kernel::laser_fields <<< grid, block >>> (
+        A, pol, E.view(), B.view(), dx
     );
 
     // Correct axial cell values, see field solver
@@ -613,105 +629,11 @@ void laser::gaussian::validate() const {
     }
 }
 
-namespace laser {
-namespace kernel {
-
-/**
- * @brief Gaussian beam transverse profile and phase (3D, paraxial)
- * 
- * @note Amplitude W0/W(z) and Gouy phase atan(z/z0), as for a 3D beam
- *       (2D slab geometry would use (W0/W)^(1/2) and 0.5 atan(z/z0))
- * 
- * @param p     Gaussian beam parameters
- * @param z     Distance from focal plane
- * @param r     Distance from beam axis
- * @return      Field profile (normalized)
- */
-__device__
-inline float gauss_phase( const gaussian_params & p, const float z, const float r ) {
-    const float z0   = p.omega0 * ( p.W0 * p.W0 ) / 2;
-    const float rho2 = r*r;
-    const float curv = 0.5f * rho2 * z / ( z0*z0 + z*z );
-    const float rWl2 = ( z0*z0 ) / ( z0*z0 + z*z );
-    const float gouy_shift = atan2f( z, z0 );
-
-    return sqrtf( rWl2 ) * 
-        expf( - rho2 * rWl2 / ( p.W0 * p.W0 ) ) * 
-        cosf( p.omega0 * ( z + curv ) - gouy_shift );
-}
-
-/**
- * @brief Sets Gaussian beam laser fields (transverse components)
- * 
- * @note Fields are set on the Yee grid (cell j centred at r = j Δr):
- *       Er at (z, j Δr), Eθ at (z, (j-1/2) Δr),
- *       Br at (z + Δz/2, (j-1/2) Δr), Bθ at (z + Δz/2, j Δr).
- *       Only the interior cells are set; the axial cell values are then
- *       corrected by axial_m1().
- * 
- * @note Polarization and B = ẑ × E as in the plane wave kernel
- * 
- * @param p                 Gaussian beam parameters
- * @param E_fld             E field grid
- * @param B_fld             B field grid
- * @param local_tile_start  Tile start position on global tile grid
- * @param dx                Cell size
- */
-__global__
-void gaussian( 
-    gaussian_params const p, 
-    grid::tiled_cyl3_view<complex_t> E_fld,
-    grid::tiled_cyl3_view<complex_t> B_fld, 
-    float2 const dx )
-{
-    const uint2  tile_idx = { blockIdx.x, blockIdx.y };
-
-    auto * const __restrict__ E = E_fld.tile_data( tile_idx );
-    auto * const __restrict__ B = B_fld.tile_data( tile_idx );
-
-    const int i0 = ( E_fld.local_tile_start.x + tile_idx.x ) * E_fld.tile_dims.x;
-    const int j0 = ( E_fld.local_tile_start.y + tile_idx.y ) * E_fld.tile_dims.y;
-    const int jstride = E_fld.tile_ystride();
-
-    const auto nx = E_fld.tile_dims;
-
-    ///@brief exp( -I pol )
-    complex_t pol_r{ p.cos_pol, -p.sin_pol };
-    ///@brief I exp( -I pol )
-    complex_t pol_th{ p.sin_pol, +p.cos_pol };
-
-    for( unsigned idx = gpu::block::thread_rank(); idx < nx.y * nx.x; idx += gpu::block::num_threads() ) {
-        const int i = idx % nx.x;
-        const int j = idx / nx.x; 
-
-        const float z   = ( i0 + i ) * dx.x;
-        const float z_2 = ( i0 + i + 0.5f ) * dx.x;
-
-        ///@brief r at center of cell (Er, Bθ)
-        const float rc = ( j0 + j ) * dx.y;
-        ///@brief r at lower edge of cell (Eθ, Br)
-        const float rl = ( j0 + j - 0.5f ) * dx.y;
-
-        const float lenv   = p.amp * lon_env( p.env, z );
-        const float lenv_2 = p.amp * lon_env( p.env, z_2 );
-
-        E[ i + j * jstride ].z  = 0;
-        E[ i + j * jstride ].r  = +lenv * gauss_phase( p, z - p.focus, rc ) * pol_r;
-        E[ i + j * jstride ].th = +lenv * gauss_phase( p, z - p.focus, rl ) * pol_th;
-
-        B[ i + j * jstride ].z  = 0;
-        B[ i + j * jstride ].r  = -lenv_2 * gauss_phase( p, z_2 - p.focus, rl ) * pol_th;
-        B[ i + j * jstride ].th = +lenv_2 * gauss_phase( p, z_2 - p.focus, rc ) * pol_r;
-    }
-}
-
-} // namespace kernel
-} // namespace laser
-
 /**
  * @brief Launches a Gaussian pulse
  * 
- * The E and B tiled grids have only the transverse field components
+ * The E and B tiled grids have the complete laser field, except for E.z
+ * (see lon_z())
  * 
  * @param E     Electric field
  * @param B     Magnetic field
@@ -722,18 +644,22 @@ int laser::gaussian::launch( grid::tiled_cyl3<complex_t>& E, grid::tiled_cyl3<co
 
     validate();
 
+    if ( E.gc.x.upper < 1 || E.gc.y.upper < 1 ) {
+        util::fatal( "laser::gaussian::launch() requires at least 1 upper guard cell along z and r" );
+    }
+
     const float2 dx  = cell_size( E, box );
     const float2 pol = get_polarization();
 
-    const kernel::gaussian_params p {
-        get_envelope(), omega0, W0, focus, omega0 * a0, pol.x, pol.y
+    const kernel::gaussian_A A {
+        get_envelope(), omega0, W0, focus, a0
     };
 
     dim3 block( 64 );
     dim3 grid( E.get_local_ntiles().x, E.get_local_ntiles().y );
 
-    kernel::gaussian <<< grid, block >>> (
-        p, E.view(), B.view(), dx
+    kernel::laser_fields <<< grid, block >>> (
+        A, pol, E.view(), B.view(), dx
     );
 
     // Correct axial cell values, see field solver
@@ -747,37 +673,49 @@ int laser::gaussian::launch( grid::tiled_cyl3<complex_t>& E, grid::tiled_cyl3<co
     return 0;
 }
 
-
 /**
- * @brief Sets the longitudinal field components of E and B to ensure 0
- *        divergence
+ * @brief Sets the longitudinal component of E to ensure 0 divergence
+ * 
+ * @note B is not modified: B.z is obtained from the vector potential in
+ *       launch(), and div B = 0 by construction.
  * 
  * @note Guard cells must be valid on entry. Guard cells are updated on exit.
  * 
- * @warning The algorithm assumes 0 field at the right boundary of the box. If
- *          this is not true then the field values will be wrong.
+ * @note Ez is obtained by integrating div E = 0 along z, from right to
+ *       left. Since the transverse fields are z derivatives of the vector
+ *       potential, Ez is 0 behind the pulse (no static tail).
+ * 
+ * @warning The algorithm assumes 0 field at the right boundary of the box
+ *          (Ez = 0 at z = (nz + 1/2) Δz), i.e. the laser pulse must not
+ *          extend beyond the right boundary.
  * 
  * @param E     E field
- * @param B     B field
+ * @param B     B field (not used)
  * @param dx    Cell size
  * @return      Returns 0 on success
  */
-int laser::gaussian::lon_z( grid::tiled_cyl3<complex_t>& E, grid::tiled_cyl3<complex_t>& B, const float2 dx ) const {
+int laser::gaussian::lon_z( grid::tiled_cyl3<complex_t>& E, grid::tiled_cyl3<complex_t>&, const float2 dx ) const {
 
-    auto local_dims = E.get_local_dims();
-    auto * __restrict__ sendbuf = gpu::device::malloc<complex_double_t>( 2 * local_dims.y );
+    if ( E.gc.y.lower < 1 || E.gc.x.upper < 1 || E.gc.y.upper < 1 ) {
+        util::fatal( "laser::gaussian::lon_z() requires at least 1 lower r guard cell and 1 upper guard cell along z and r" );
+    }
 
-    dim3 grid( local_dims.y );
+    // Rows include the first upper r guard cell of every tile
+    const unsigned int nrows = E.get_local_ntiles().y * ( E.tile_dims.y + 1 );
+
+    auto * __restrict__ sendbuf = gpu::device::malloc<complex_double_t>( nrows );
+
+    dim3 grid( nrows );
     dim3 block( gpu::warp_size );
 
     laser::kernel::lon_z_scan <<< grid, block >>> ( 
-        E.view(), B.view(), dx, sendbuf
+        E.view(), dx, sendbuf
     );
 
     // If there is a parallel partition along x, add in contribution from nodes to the right
     auto & part = E.get_part();
     if ( part.dims.x > 1 ) {
-        auto * __restrict__ recvbuf = gpu::device::malloc<complex_double_t>( 2 * local_dims.y );
+        auto * __restrict__ recvbuf = gpu::device::malloc<complex_double_t>( nrows );
         
         // Create a communicator with nodes having the same y coordinate
         int color = part.get_coords().y;
@@ -791,14 +729,14 @@ int laser::gaussian::lon_z( grid::tiled_cyl3<complex_t>& E, grid::tiled_cyl3<com
 
         // Add contribution from all nodes to the right
         // Note: device buffers, requires CUDA-aware MPI
-        MPI_Exscan( sendbuf, recvbuf, 2 * local_dims.y, mpi::data_type<complex_double_t>(), MPI_SUM, newcomm );
+        MPI_Exscan( sendbuf, recvbuf, nrows, mpi::data_type<complex_double_t>(), MPI_SUM, newcomm );
 
         // Add result to local grid
         // Rightmost node should not do this because the exscan result is undetermined
         // i.e. not necessarily 0
         if ( key > 0 ) {
             laser::kernel::lon_z_sum <<< grid, block >>> ( 
-                E.view(), B.view(), recvbuf );
+                E.view(), recvbuf );
         }
 
         MPI_Comm_free( &newcomm );
@@ -808,15 +746,14 @@ int laser::gaussian::lon_z( grid::tiled_cyl3<complex_t>& E, grid::tiled_cyl3<com
     // Free temporary memory
     gpu::device::free( sendbuf );
 
-    // Longitudinal components on the axial cell
+    // Longitudinal component on the axial cell
     if ( E.get_local_tile_start().y == 0 ) {
         laser::kernel::lon_z_axis <<< dim3( E.get_local_ntiles().x ), dim3( 64 ) >>> (
-            E.view(), B.view() );
+            E.view() );
     }
 
     // Correct longitudinal values on guard cells
     E.copy_to_gc();
-    B.copy_to_gc();
 
     return 0;
 }
