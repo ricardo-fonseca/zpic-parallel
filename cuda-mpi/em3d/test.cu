@@ -39,6 +39,8 @@
 #include "laser.hpp"
 #include "current.hpp"
 #include "species.hpp"
+#include "cathode.hpp"
+#include "em3d.hpp"
 
 /// @brief Number of failed checks on the local process
 static int nerr = 0;
@@ -4770,6 +4772,395 @@ int test_mov_window_inj() {
     return test_result( __func__, nconfig );
 }
 
+/**
+ * @brief Checks that the particle buffer regions of the local tiles,
+ *        [ tile_offset, tile_offset + tile_np ), do not overlap
+ */
+bool tiles_disjoint( part3d::particles & p ) {
+    auto v = p.view();
+    uint3 const nt = p.get_local_ntiles();
+    int const nlt  = nt.x * nt.y * nt.z;
+    std::vector<int> np( nlt ), off( nlt );
+    gpu::device::memcpy_tohost( np.data(), v.tile_np, nlt );
+    gpu::device::memcpy_tohost( off.data(), v.tile_offset, nlt );
+    std::vector< std::pair<int,int> > r;
+    for( int t = 0; t < nlt; t++ ) if ( np[t] > 0 ) r.push_back( { off[t], off[t] + np[t] } );
+    std::sort( r.begin(), r.end() );
+    for( size_t i = 1; i < r.size(); i++ ) if ( r[i].first < r[i-1].second ) return false;
+    return true;
+}
+
+/**
+ * @brief Tests cathode injection (particle counts and positions)
+ * 
+ * @details Two cathodes, advanced with `advance( current )` (no fields):
+ *          - lower wall, ufl = 2, starting inside a time step, with a y / z
+ *            temperature (particles move across tiles / ranks along y and z,
+ *            but never back to the wall)
+ *          - upper wall, ufl = 1, cold, preloaded (start < 0) and stopping
+ *            inside a time step
+ *          After every iteration the global number of particles of each
+ *          cathode must match the host value (initial particles plus
+ *          N(t) stream particles times the number of particle rows), the
+ *          tile buffer regions must not overlap, all particles must be
+ *          inside the box and in the correct tile, and the
+ *          injected particles of the cold cathode must be at the stream
+ *          positions (distance from the wall D(t) - (k + 0.5)/ppc.x, k < N)
+ *          and on the y / z lattice.
+ */
+int test_cathode_inj() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint3  const tile_dims = make_uint3( 4, 4, 4 );
+    uint3  const gdims     = make_uint3( 64, 8, 8 );
+    uint3  const ntiles    = gdims / tile_dims;
+    uint3  const ppc       = make_uint3( 4, 2, 2 );
+    double const dxv[3]    = { 0.2, 0.4, 0.45 };
+    float3 const dx        = make_float3( dxv[0], dxv[1], dxv[2] );
+    float3 const box       = make_float3( dxv[0] * gdims.x, dxv[1] * gdims.y, dxv[2] * gdims.z );
+    double const dt        = 0.9 * em3d::emf::courant( dx );
+    int const n[3] = { (int) gdims.x, (int) gdims.y, (int) gdims.z };
+
+    // Stop before any beam front reaches 80% of the box
+    int const niter = 10.0 / dt;
+
+    // Number of particle rows (global)
+    uint64_t const rows = (uint64_t) gdims.y * gdims.z * ppc.y * ppc.z;
+
+    auto velocity = []( float ufl ) { return ufl / std::sqrt( 1.0 + (double) ufl * ufl ); };
+
+    // Number of stream particles that crossed the wall by time t
+    auto n_crossed = [&]( em3d::cathode const & c, double const t ) -> uint64_t {
+        double const t_on = std::max( c.start, 0.0 );
+        double const D    = velocity( c.ufl ) * ( std::min( t, c.end ) - t_on ) / dxv[0];
+        return ( D > 0 ) ? static_cast<uint64_t>( std::floor( D * ppc.x + 0.5 ) ) : 0;
+    };
+
+    double max_kerr = 0;
+    for_all_partitions( [&]( uint3 const dims ) {
+        if ( ntiles.x < dims.x || ntiles.y < dims.y || ntiles.z < dims.z ) return;
+
+        mpi::cart3d parallel( dims, make_int3( 0, 1, 1 ) );
+
+        em3d::cathode lower( "cathode-lower", -1.0f, ppc, edge::lower, 2.0f );
+        lower.start = 1.234;
+        lower.uth   = make_float3( 0, 0.05, 0.05 );
+
+        em3d::cathode upper( "cathode-upper", -1.0f, ppc, edge::upper, 1.0f );
+        upper.start = -3.0;
+        upper.end   = 7.3;
+
+        lower.initialize( box, ntiles, tile_dims, dt, 0, parallel );
+        upper.initialize( box, ntiles, tile_dims, dt, 1, parallel );
+
+        em3d::current cur( ntiles, tile_dims, box, dt, parallel );
+
+        uint64_t const np0[2] = { lower.global_np( true ), upper.global_np( true ) };
+
+        size_t bad_np = 0, bad_cell = 0, bad_tile = 0, bad_lat = 0;
+        double kerr = 0;
+        for( int it = 0; it < niter; it++ ) {
+            cur.zero();
+            lower.advance( cur );
+            upper.advance( cur );
+            cur.advance();
+
+            double const t = ( it + 1 ) * dt;
+
+            // Number of particles
+            bad_np += ( lower.global_np( true ) != np0[0] + n_crossed( lower, t ) * rows );
+            bad_np += ( upper.global_np( true ) != np0[1] + n_crossed( upper, t ) * rows );
+
+            for( int s = 0; s < 2; s++ ) {
+                em3d::cathode & c = s ? upper : lower;
+                bad_tile += ! tiles_disjoint( c.get_particles() );
+                uint3 const gn = c.get_particles().get_global_ntiles();
+                double const vel  = velocity( c.ufl );
+                double const t_on = std::max( c.start, 0.0 );
+                double const D    = vel * ( t - t_on ) / dxv[0];
+                uint64_t const N  = n_crossed( c, t );
+                for( auto const & h : host_particles( c.get_particles() ) ) {
+                    int const g[3]  = { h.gtile % (int) gn.x, ( h.gtile / (int) gn.x ) % (int) gn.y, h.gtile / (int)( gn.x * gn.y ) };
+                    int const td[3] = { (int) tile_dims.x, (int) tile_dims.y, (int) tile_dims.z };
+                    float const xv[3] = { h.x.x, h.x.y, h.x.z };
+                    for( int a = 0; a < 3; a++ ) {
+                        int const q = h.cell[a] - g[a] * td[a];
+                        bad_tile += ( q < 0 || q >= td[a] );
+                        bad_cell += ( h.cell[a] < 0 || h.cell[a] >= n[a] || xv[a] < -0.5f || xv[a] >= 0.5f );
+                    }
+
+                    // Stream positions of the injected particles (cold cathode)
+                    if ( s == 1 ) {
+                        double const d = n[0] - h.X(0);
+                        if ( d < vel * ( t - t_on ) / dxv[0] - 0.5 / ppc.x + 1e-3 ) {
+                            double const k = ( D - d ) * ppc.x - 0.5;
+                            double const e = std::abs( k - std::round( k ) );
+                            kerr = std::max( kerr, e );
+                            bad_lat += ( e > 1e-3 || std::round( k ) < 0 || std::round( k ) >= (double) N );
+                            for( int a = 1; a < 3; a++ ) {
+                                unsigned const np = ( a == 1 ) ? ppc.y : ppc.z;
+                                double const p = ( xv[a] + 0.5 ) * np - 0.5;
+                                bad_lat += ( std::abs( p - std::round( p ) ) > 1e-5 );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        size_t cnt[4] = { bad_np, bad_cell, bad_tile, bad_lat };
+        MPI_Allreduce( MPI_IN_PLACE, cnt, 4, MPI_UNSIGNED_LONG, MPI_SUM, parallel.get_comm() );
+        MPI_Allreduce( MPI_IN_PLACE, &kerr, 1, MPI_DOUBLE, MPI_MAX, parallel.get_comm() );
+        CHECK( cnt[0] + cnt[1] + cnt[2] + cnt[3] == 0,
+            "%zu wrong counts, %zu outside box, %zu wrong tile, %zu off stream / lattice (pdims %u,%u,%u)",
+            cnt[0], cnt[1], cnt[2], cnt[3], dims.x, dims.y, dims.z );
+
+        // Sanity check: both cathodes injected particles, upper stopped
+        CHECK( n_crossed( lower, niter * dt ) > 0 && n_crossed( upper, niter * dt ) == n_crossed( upper, upper.end ),
+            "invalid test setup" );
+        max_kerr = std::max( max_kerr, kerr );
+        nconfig++;
+    });
+    if ( mpi::rank() == 0 ) printf( "  %d iterations, max. stream position error %.1e (particle spacing)\n", niter, max_kerr );
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Cathode beam uniform along y and z, compared with the exact E_x
+ * 
+ * @details A cold, low density beam is injected from `wall`. With no y / z
+ *          dependence there are no transverse fields, so E_x only evolves
+ *          through Ampere's law, dE_x/dt = -J_x, giving (d = distance from
+ *          the injection wall):
+ * 
+ *              E_x(d,t) = ± n0 max( 0, vel t - d )   (+ lower wall, - upper)
+ * 
+ *          i.e. a linear ramp from the wall to the beam front. This must hold
+ *          all the way to the wall for both open (none) and conducting
+ *          (pec_absorbing) cathode walls, as long as the current of the
+ *          injected particles is deposited.
+ * 
+ * @return  Maximum E_x error normalized to the E_x value at the wall (same
+ *          value on all ranks)
+ */
+double test_cathode_emf_config( uint3 const pdims, edge::pos const wall,
+    em3d::current::bc::type const wall_bc, bool const inj_current ) {
+
+    uint3  const tile_dims = make_uint3( 8, 4, 4 );
+    uint3  const gdims     = make_uint3( 128, 8, 8 );
+    uint3  const ntiles    = gdims / tile_dims;
+    float3 const dx        = make_float3( 0.1, 0.4, 0.4 );
+    float3 const box       = make_float3( dx.x * gdims.x, dx.y * gdims.y, dx.z * gdims.z );
+    double const dt        = 0.99 * em3d::emf::courant( dx );
+
+    em3d::simulation sim( ntiles, tile_dims, box, dt, pdims, make_int3( 0, 1, 1 ) );
+
+    // Boundary conditions at the injection wall
+    {
+        auto ebc = sim.emf.get_bc();
+        auto jbc = sim.current.get_bc();
+        auto & ew = ( wall == edge::lower ) ? ebc.x.lower : ebc.x.upper;
+        auto & jw = ( wall == edge::lower ) ? jbc.x.lower : jbc.x.upper;
+        ew = ( wall_bc == em3d::current::bc::none ) ? em3d::emf::bc::none : em3d::emf::bc::pec;
+        jw = wall_bc;
+        sim.emf.set_bc( ebc );
+        sim.current.set_bc( jbc );
+    }
+
+    // Cold, low density beam: deceleration by its own space charge is ~1%
+    // of ufl over the run, so the constant velocity solution holds
+    float const ufl = 2.0f;
+    em3d::cathode beam( "beam", -1.0f, make_uint3( 8, 1, 1 ), wall, ufl );
+    beam.n0 = 1.e-4;
+    beam.inj_current = inj_current;
+    sim.add_species( beam );
+    sim.validate_bc();
+
+    // Stop before the beam front reaches the opposite wall
+    double const tmax = 0.8 * box.x;
+    while( sim.get_t() < tmax ) sim.advance();
+
+    double const t     = sim.get_t();
+    double const vel   = ufl / std::sqrt( 1.0 + (double) ufl * ufl );
+    double const front = vel * t;
+    double const e0    = beam.n0 * front;
+    double const sign  = ( wall == edge::lower ) ? 1.0 : -1.0;
+
+    global3 E = gather_global( * sim.emf.E, sim.parallel.get_comm() );
+    double err = 0;
+    for( int k = 0; k < (int) gdims.z; k++ ) for( int j = 0; j < (int) gdims.y; j++ )
+    for( int i = 0; i < (int) gdims.x; i++ ) {
+        // E_x is defined at (i+1/2) dx
+        double const x = ( i + 0.5 ) * dx.x;
+        double const d = ( wall == edge::lower ) ? x : box.x - x;
+        if ( std::abs( d - front ) < 2 * dx.x ) continue;
+        double const exact = sign * beam.n0 * std::max( 0.0, front - d );
+        err = std::max( err, std::abs( E.at( 0, i, j, k ) - exact ) / e0 );
+        // No transverse fields
+        err = std::max( err, std::abs( E.at( 1, i, j, k ) ) / e0 );
+        err = std::max( err, std::abs( E.at( 2, i, j, k ) ) / e0 );
+    }
+    return err;
+}
+
+/**
+ * @brief Tests cathode injection from both walls with open (none) and
+ *        conducting (pec_absorbing) boundaries, see test_cathode_emf_config()
+ * 
+ * @details All 4 configurations must reproduce the exact E_x within 1%. As a
+ *          control, a run without the injection current must fail the same
+ *          check (error concentrated near the wall). Runs on (up to) 2
+ *          partitions.
+ */
+int test_cathode_emf() {
+    test_header( __func__ );
+    int nconfig = 0;
+    double const tol = 1e-2;
+
+    std::vector<uint3> parts;
+    for_all_partitions( [&]( uint3 const dims ) {
+        if ( dims.x <= 16 && dims.y <= 2 && dims.z <= 2 && parts.size() < 2 ) parts.push_back( dims );
+    });
+
+    for( auto const & dims : parts ) {
+        for( auto wall : edge::all ) {
+            for( auto bc : { em3d::current::bc::none, em3d::current::bc::pec_absorbing } ) {
+                double const err = test_cathode_emf_config( dims, wall, bc, true );
+                if ( mpi::rank() == 0 ) printf( "  pdims %u,%u,%u, wall %-5s, %-13s: max. rel. E error %.2e\n",
+                    dims.x, dims.y, dims.z, edge::name( wall ).c_str(), em3d::current::bc::name( bc ).c_str(), err );
+                CHECK( err < tol, "wall %s, bc %s: E_x error %g (pdims %u,%u,%u)", edge::name( wall ).c_str(),
+                    em3d::current::bc::name( bc ).c_str(), err, dims.x, dims.y, dims.z );
+                nconfig++;
+            }
+        }
+    }
+
+    // Control: without the injection current E_x is wrong near the wall
+    double const err = test_cathode_emf_config( parts[0], edge::lower, em3d::current::bc::none, false );
+    if ( mpi::rank() == 0 ) printf( "  control (no injection current): max. rel. E error %.2e\n", err );
+    CHECK( err > tol, "control run (no injection current) did not fail, error %g", err );
+    nconfig++;
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Gauss's law with thermal cathodes
+ * 
+ * @details Thermal cathodes injecting from both x walls (lower: open, upper:
+ *          conducting, pec_absorbing), with y / z lattice positions and a
+ *          temperature along all directions, periodic y and z. After every
+ *          iteration div E must equal the charge density of the particles on
+ *          all nodes except the 2 wall nodes. This checks the current of the
+ *          injected particles node by node (including the y / z weights);
+ *          as a control, the check must fail without it.
+ * 
+ * @param inj_current   Deposit the current of injected particles
+ * @return              Max. Gauss's law residual (normalized)
+ */
+double test_cathode_gauss_config( uint3 const pdims, bool const inj_current ) {
+
+    uint3  const tile_dims = make_uint3( 4, 4, 4 );
+    uint3  const gdims     = make_uint3( 32, 8, 8 );
+    uint3  const ntiles    = gdims / tile_dims;
+    double const dxv[3]    = { 0.2, 0.4, 0.45 };
+    float3 const dx        = make_float3( dxv[0], dxv[1], dxv[2] );
+    float3 const box       = make_float3( dxv[0] * gdims.x, dxv[1] * gdims.y, dxv[2] * gdims.z );
+    double const dt        = 0.9 * em3d::emf::courant( dx );
+    int const n[3] = { (int) gdims.x, (int) gdims.y, (int) gdims.z };
+
+    em3d::simulation sim( ntiles, tile_dims, box, dt, pdims, make_int3( 0, 1, 1 ) );
+    {
+        auto ebc = sim.emf.get_bc();
+        auto jbc = sim.current.get_bc();
+        ebc.x.upper = em3d::emf::bc::pec;
+        jbc.x.upper = em3d::current::bc::pec_absorbing;
+        sim.emf.set_bc( ebc );
+        sim.current.set_bc( jbc );
+    }
+
+    em3d::cathode lower( "lower", -1.0f, make_uint3( 2, 2, 2 ), edge::lower, 1.0f );
+    lower.uth = make_float3( 0.1, 0.1, 0.1 );
+    lower.inj_current = inj_current;
+    sim.add_species( lower );
+
+    em3d::cathode upper( "upper", 2.0f, make_uint3( 4, 2, 1 ), edge::upper, 0.5f );
+    upper.uth   = make_float3( 0.05, 0.1, 0.08 );
+    upper.start = 0.33;
+    upper.inj_current = inj_current;
+    sim.add_species( upper );
+
+    sim.validate_bc();
+
+    double gauss = 0;
+    for( int it = 0; it < 24; it++ ) {
+        sim.advance();
+        if ( it % 4 != 3 ) continue;
+
+        // Host charge density
+        global3 rho( gdims );
+        for( auto * sp : { &lower, &upper } ) {
+            double const q = sp -> get_q();
+            for( auto const & h : host_particles( sp -> get_particles() ) ) {
+                double w[3]; int c0[3];
+                for( int a = 0; a < 3; a++ ) { c0[a] = h.cell[a]; w[a] = h.X(a) - c0[a]; }
+                for( int k = 0; k < 2; k++ ) for( int j = 0; j < 2; j++ ) for( int i = 0; i < 2; i++ ) {
+                    int m[3] = { c0[0] + i, ( c0[1] + j ) % n[1], ( c0[2] + k ) % n[2] };
+                    rho.at( 0, m ) += q * ( i ? w[0] : 1 - w[0] ) * ( j ? w[1] : 1 - w[1] ) * ( k ? w[2] : 1 - w[2] );
+                }
+            }
+        }
+        MPI_Allreduce( MPI_IN_PLACE, rho.v.data(), rho.v.size(), MPI_DOUBLE, MPI_SUM, sim.parallel.get_comm() );
+
+        global3 E = gather_global( * sim.emf.E, sim.parallel.get_comm() );
+        double res = 0, dmax = 1e-30;
+        for( int k = 0; k < n[2]; k++ ) for( int j = 0; j < n[1]; j++ ) for( int i = 1; i < n[0]; i++ ) {
+            int const m[3] = { i, j, k };
+            double div = 0;
+            for( int a = 0; a < 3; a++ ) {
+                int mm[3] = { i, j, k }; mm[a] -= 1;
+                if ( a > 0 ) mm[a] = ( mm[a] + n[a] ) % n[a];
+                div += ( E.at( a, m ) - E.at( a, mm ) ) / dxv[a];
+            }
+            dmax = std::max( dmax, std::abs( div ) );
+            res  = std::max( res, std::abs( div - rho.at( 0, m ) ) );
+        }
+        gauss = std::max( gauss, res / dmax );
+    }
+    return gauss;
+}
+
+/**
+ * @brief Tests Gauss's law with thermal cathodes, see
+ *        test_cathode_gauss_config()
+ */
+int test_cathode_gauss() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint3 ctrl{ 0, 0, 0 };
+    double max_gauss = 0;
+    for_all_partitions( [&]( uint3 const dims ) {
+        if ( dims.x > 8 || dims.y > 2 || dims.z > 2 ) return;
+        double const g = test_cathode_gauss_config( dims, true );
+        CHECK( g < 1e-4, "Gauss's law residual %g (pdims %u,%u,%u)", g, dims.x, dims.y, dims.z );
+        max_gauss = std::max( max_gauss, g );
+        if ( ctrl.x == 0 ) ctrl = dims;
+        nconfig++;
+    });
+
+    // Control: without the injection current Gauss's law fails near the walls
+    double const g = test_cathode_gauss_config( ctrl, false );
+    CHECK( g > 1e-2, "control run (no injection current) did not fail, residual %g", g );
+    nconfig++;
+
+    if ( mpi::rank() == 0 ) printf( "  max. Gauss's law residual %.1e (control: %.1e)\n", max_gauss, g );
+
+    return test_result( __func__, nconfig );
+}
+
 int main( int argc, char *argv[] ) {
 
     // Initialize the MPI environment
@@ -4800,6 +5191,9 @@ int main( int argc, char *argv[] ) {
     errors += test_plasma_osc();
     errors += test_mov_window_emf();
     errors += test_mov_window_inj();
+    errors += test_cathode_inj();
+    errors += test_cathode_emf();
+    errors += test_cathode_gauss();
 
     if ( mpi::root() ) {
         std::cout << ansi::bold << ( errors ? ansi::red + "Some tests failed" : ansi::green + "All tests passed" )

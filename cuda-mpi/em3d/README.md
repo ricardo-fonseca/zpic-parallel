@@ -24,10 +24,10 @@
   - [x] 4b: current class (guard cells, walls, filter), `emf::advance( current )`
   - [x] 4c: species (push, move / deposit, boundaries), density profiles and
     momentum distributions
-- [ ] Step 5: moving window, focused Gaussian laser, cathode
+- [x] Step 5: moving window, focused Gaussian laser, cathode
   - [x] Gaussian laser (`em3d::laser::gaussian`)
   - [x] Moving window (`set_moving_window()`, `advance_mov_window()`)
-  - [ ] Cathode
+  - [x] Cathode (`em3d::cathode`)
 - [ ] Step 6: diagnostics
 
 ## Running simulations / benchmarks
@@ -105,6 +105,23 @@ each object:
 
 The x axis of the field and current diagnostics is offset by the window
 motion.
+
+### Cathode
+
+`em3d::cathode` (`cathode.hpp` / `cathode.cu`) is a port of the em2d cathode:
+a species continuously injected from the lower or upper x wall, with fluid
+generalized velocity `ufl` into the box and an optional temperature `uth`,
+for `start` <= t < `end` (`start` < 0 preloads the region the flow would have
+filled by t = 0). The cathode is a uniform stream of particles (`ppc.x` per
+cell) moving behind the wall; the number of particles that have crossed the
+wall is computed on the host from the iteration number, and each stream
+particle is replicated on the `ppc.y` x `ppc.z` lattice of every cell next to
+the wall. The current of the segment each new particle travels inside the
+box (from the wall to its injection position, along x) is deposited
+(`inj_current`, default true), so that the continuity equation also holds for
+injected particles. The injection wall must use an open species boundary,
+with emf / current `none` (open) or `pec` / `pec_absorbing` (conducting
+cathode). Cathodes cannot be used with a moving window.
 
 ## Building and running the tests
 
@@ -231,6 +248,28 @@ amplitude trailing field, and the resulting error propagates into the
 window at (1 - dt/dx) cells per iteration). Outside the margins the fields
 are bit-identical on the emulator; the tolerance (1e-5) allows for the round
 off differences between the two boxes.
+
+`test_cathode_inj()` runs two cathodes with no fields: from the lower wall,
+starting inside a time step, with a y / z temperature (particles move across
+tiles and ranks), and from the upper wall, cold, preloaded (start < 0) and
+stopping inside a time step. After every iteration the number of particles
+of each cathode must match the host value, the tile buffer regions must not
+overlap, all particles must be inside the box and in the correct tile, and
+the injected particles of the cold cathode must be at the stream positions
+and on the y / z lattice.
+
+`test_cathode_emf()` injects a cold, low density beam uniform along y and z
+from either wall, with open (`none`) and conducting (`pec_absorbing`) walls,
+and compares E_x with the exact solution (a linear ramp from the wall to the
+beam front, E_x = ± n0 max(0, vel t - d)) all the way to the wall, and checks
+that there are no transverse fields. As a control, the same run without the
+injection current must fail the check.
+
+`test_cathode_gauss()` runs thermal cathodes from both walls (lower open,
+upper conducting) and checks Gauss's law on all nodes except the 2 wall
+nodes, after every few iterations; this checks the current of the injected
+particles node by node. As a control, the check must fail without the
+injection current.
 
 `test_mov_window_inj()` moves a window through a step and a slab density
 profile (along x, edges inside cells) with cold particles and zero fields,

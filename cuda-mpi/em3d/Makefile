@@ -77,6 +77,7 @@ SOURCE += current.cu
 SOURCE += density.cu
 SOURCE += udist.cu
 SOURCE += species.cu
+SOURCE += cathode.cu
 
 SOURCE += part3d/particles.cu
 
