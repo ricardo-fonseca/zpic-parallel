@@ -99,3 +99,53 @@ public:
            << " }";
     }
 };
+
+#ifdef __CUDACC__
+#define __BOUNDS_HD __host__ __device__
+#else
+#define __BOUNDS_HD
+#endif
+
+/**
+ * @brief Bounds along a direction (compile time selection), same interface
+ *        as comp<axis>() for the vector types (vec_types.cuh)
+ *
+ * @tparam axis     Direction (0 - x, 1 - y)
+ */
+template< int axis, typename T > __BOUNDS_HD inline constexpr
+bounds<T> & comp( bounds_2d<T> & b ) {
+    static_assert( axis >= 0 && axis < 2, "invalid axis" );
+    if constexpr ( axis == 0 ) return b.x;
+    if constexpr ( axis == 1 ) return b.y;
+}
+
+template< int axis, typename T > __BOUNDS_HD inline constexpr
+const bounds<T> & comp( const bounds_2d<T> & b ) {
+    static_assert( axis >= 0 && axis < 2, "invalid axis" );
+    if constexpr ( axis == 0 ) return b.x;
+    if constexpr ( axis == 1 ) return b.y;
+}
+
+/**
+ * @brief Bounds along a direction (compile time selection), same interface
+ *        as comp<axis>() for the vector types (vec_types.cuh)
+ *
+ * @tparam axis     Direction (0 - x, 1 - y, 2 - z)
+ */
+template< int axis, typename T > __BOUNDS_HD inline constexpr
+bounds<T> & comp( bounds_3d<T> & b ) {
+    static_assert( axis >= 0 && axis < 3, "invalid axis" );
+    if constexpr ( axis == 0 ) return b.x;
+    if constexpr ( axis == 1 ) return b.y;
+    if constexpr ( axis == 2 ) return b.z;
+}
+
+template< int axis, typename T > __BOUNDS_HD inline constexpr
+const bounds<T> & comp( const bounds_3d<T> & b ) {
+    static_assert( axis >= 0 && axis < 3, "invalid axis" );
+    if constexpr ( axis == 0 ) return b.x;
+    if constexpr ( axis == 1 ) return b.y;
+    if constexpr ( axis == 2 ) return b.z;
+}
+
+#undef __BOUNDS_HD

@@ -10,6 +10,18 @@
 #include <cuda_runtime.h>
 
 /**
+ * @brief Scalar components of a value type
+ *
+ * @note Used to access data component by component, e.g. so that
+ *       consecutive threads access consecutive scalars (coalesced access).
+ *       Specializations for the vector types are generated below (vec2,
+ *       vec3 and vec4 types); other types are a single component (n = 1).
+ *
+ * @tparam T    Value type
+ */
+template< class T > struct scalar_comp { using type = T; static constexpr unsigned int n = 1; };
+
+/**
  * @brief Generates the utility functions for the vec2 types
  * 
  * @note
@@ -29,6 +41,8 @@
  * + operator<<
  * + dot ( v2, v2 ) - dot product
  * + vec2<T> - template for returning vector type from scalar type
+ * + comp<axis>( v ) - component along a direction (x, y), axis = 0 .. 1
+ * + scalar_comp<V> - scalar type and number of components (2)
  * 
  * @param V     Name of vector type
  * @param S     Corresponding scalar type
@@ -94,6 +108,22 @@ V operator*( V v2, const S& s ) { v2.x *= s; v2.y *= s; return v2; } \
 __host__ __device__ inline constexpr \
 V operator*( const S& s, V v2 ) { v2.x *= s; v2.y *= s; return v2; } \
 \
+template< int axis > __host__ __device__ inline constexpr \
+S & comp( V & v ) { \
+    static_assert( axis >= 0 && axis < 2, "invalid axis" ); \
+    if constexpr ( axis == 0 ) return v.x; \
+    if constexpr ( axis == 1 ) return v.y; \
+} \
+\
+template< int axis > __host__ __device__ inline constexpr \
+const S & comp( const V & v ) { \
+    static_assert( axis >= 0 && axis < 2, "invalid axis" ); \
+    if constexpr ( axis == 0 ) return v.x; \
+    if constexpr ( axis == 1 ) return v.y; \
+} \
+\
+template <> struct scalar_comp<V> { using type = S; static constexpr unsigned int n = 2; }; \
+\
 template <> struct vec2_class<S> { using type = V; };
 
 __GEN_VEC2_UTIL( int2, int )
@@ -123,8 +153,10 @@ __GEN_VEC2_UTIL( double2, double )
  * + operator!=
  * + operator<<
  * + dot ( v3, v3 ) - dot product 
- * + cross ( v3, v3 ) - dot product 
- * + vec2<T> - template for returning vector type from scalar type
+ * + cross ( v3, v3 ) - cross product 
+ * + vec3<T> - template for returning vector type from scalar type
+ * + comp<axis>( v ) - component along a direction (x, y, z), axis = 0 .. 2
+ * + scalar_comp<V> - scalar type and number of components (3)
  */
 
 
@@ -187,6 +219,24 @@ V operator*( V v3, const S& s ) { v3.x *= s; v3.y *= s; v3.z *= s; return v3; } 
 __host__ __device__ inline constexpr \
 V operator*( const S& s, V v3 ) { v3.x *= s; v3.y *= s; v3.z *= s; return v3; } \
 \
+template< int axis > __host__ __device__ inline constexpr \
+S & comp( V & v ) { \
+    static_assert( axis >= 0 && axis < 3, "invalid axis" ); \
+    if constexpr ( axis == 0 ) return v.x; \
+    if constexpr ( axis == 1 ) return v.y; \
+    if constexpr ( axis == 2 ) return v.z; \
+} \
+\
+template< int axis > __host__ __device__ inline constexpr \
+const S & comp( const V & v ) { \
+    static_assert( axis >= 0 && axis < 3, "invalid axis" ); \
+    if constexpr ( axis == 0 ) return v.x; \
+    if constexpr ( axis == 1 ) return v.y; \
+    if constexpr ( axis == 2 ) return v.z; \
+} \
+\
+template <> struct scalar_comp<V> { using type = S; static constexpr unsigned int n = 3; }; \
+\
 template <> struct vec3_class<S> { using type = V; };
 
 __GEN_VEC3_UTIL( int3, int )
@@ -220,6 +270,8 @@ __GEN_VEC3_UTIL( double3, double )
  * + to_string()
  * + dot ( v4, v4 ) - dot product 
  * + vec4<T> - template for returning vector type from scalar type
+ * + comp<axis>( v ) - component along a direction (x, y, z, w), axis = 0 .. 3
+ * + scalar_comp<V> - scalar type and number of components (4)
  * 
  * @note With CUDA 13 or later vec4<double> is double4_16a (double4 is
  *       deprecated), with earlier versions it is double4
@@ -282,6 +334,26 @@ V operator*( V v4, const S& s ) { v4.x *= s; v4.y *= s; v4.z *= s; v4.w *= s; re
 __host__ __device__ inline constexpr \
 V operator*( const S& s, V v4 ) { v4.x *= s; v4.y *= s; v4.z *= s; v4.w *= s; return v4; } \
 \
+template< int axis > __host__ __device__ inline constexpr \
+S & comp( V & v ) { \
+    static_assert( axis >= 0 && axis < 4, "invalid axis" ); \
+    if constexpr ( axis == 0 ) return v.x; \
+    if constexpr ( axis == 1 ) return v.y; \
+    if constexpr ( axis == 2 ) return v.z; \
+    if constexpr ( axis == 3 ) return v.w; \
+} \
+\
+template< int axis > __host__ __device__ inline constexpr \
+const S & comp( const V & v ) { \
+    static_assert( axis >= 0 && axis < 4, "invalid axis" ); \
+    if constexpr ( axis == 0 ) return v.x; \
+    if constexpr ( axis == 1 ) return v.y; \
+    if constexpr ( axis == 2 ) return v.z; \
+    if constexpr ( axis == 3 ) return v.w; \
+} \
+\
+template <> struct scalar_comp<V> { using type = S; static constexpr unsigned int n = 4; }; \
+\
 template <> struct vec4_class<S> { using type = V; };
 
 __GEN_VEC4_UTIL( int4, int )
@@ -298,39 +370,3 @@ __GEN_VEC4_UTIL( double4, double )
 #endif
 
 #undef __GEN_VEC4_UTIL
-
-
-/**
- * @brief Component of a value with x, y and z members (e.g. int3, uint3,
- *        float3, double3, dim3 or bounds_3d) along a direction
- *
- * @tparam axis     Direction (0 - x, 1 - y, 2 - z)
- * @param v         Value
- * @return          Reference to v.x, v.y or v.z
- */
-template< int axis, class V >
-__host__ __device__ inline constexpr auto & comp( V & v ) {
-    static_assert( axis >= 0 && axis < 3, "invalid axis" );
-    if constexpr ( axis == 0 ) return v.x;
-    if constexpr ( axis == 1 ) return v.y;
-    if constexpr ( axis == 2 ) return v.z;
-}
-
-/**
- * @brief Scalar components of a value type
- *
- * @note Used to access data component by component, e.g. so that
- *       consecutive threads access consecutive scalars (coalesced access).
- *       Types not listed here are a single component (n = 1).
- *
- * @tparam T    Value type
- */
-template< class T > struct scalar_comp { using type = T; static constexpr unsigned int n = 1; };
-template<> struct scalar_comp< int2 >    { using type = int;          static constexpr unsigned int n = 2; };
-template<> struct scalar_comp< uint2 >   { using type = unsigned int; static constexpr unsigned int n = 2; };
-template<> struct scalar_comp< float2 >  { using type = float;        static constexpr unsigned int n = 2; };
-template<> struct scalar_comp< double2 > { using type = double;       static constexpr unsigned int n = 2; };
-template<> struct scalar_comp< int3 >    { using type = int;          static constexpr unsigned int n = 3; };
-template<> struct scalar_comp< uint3 >   { using type = unsigned int; static constexpr unsigned int n = 3; };
-template<> struct scalar_comp< float3 >  { using type = float;        static constexpr unsigned int n = 3; };
-template<> struct scalar_comp< double3 > { using type = double;       static constexpr unsigned int n = 3; };
