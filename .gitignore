@@ -56,6 +56,7 @@ CURRENT/
 /cuda/*/zpic
 /mpi/*/zpic
 /cuda-mpi/*/zpic
+/cuda-mpi/*/zpic_test
 /legacy/*/zpic
 
 python/build

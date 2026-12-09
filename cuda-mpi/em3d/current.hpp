@@ -19,7 +19,7 @@ namespace em3d {
  *
  *          Jx (i+1/2, j, k), Jy (i, j+1/2, k), Jz (i, j, k+1/2)
  *
- *          The current is deposited by the species (see dep_current.cuh)
+ *          The current is deposited by the species (see em3d::dep in species.cu)
  *          on each tile, including guard cells. advance() adds up the
  *          current deposited on guard cells, applies the physical boundary
  *          conditions and filters the result.

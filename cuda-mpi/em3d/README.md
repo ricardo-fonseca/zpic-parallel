@@ -20,7 +20,7 @@
         any combination of x, y, z)
   - [x] 3d: plane wave laser (`em3d::laser::plane_wave`)
 - [x] Step 4: species (push, current deposition), current, charge
-  - [x] 4a: charge conserving current deposition (`dep_current.cuh`)
+  - [x] 4a: charge conserving current deposition (`em3d::dep` in `species.cu`)
   - [x] 4b: current class (guard cells, walls, filter), `emf::advance( current )`
   - [x] 4c: species (push, move / deposit, boundaries), density profiles and
     momentum distributions
@@ -28,15 +28,56 @@
   - [x] Gaussian laser (`em3d::laser::gaussian`)
 - [ ] Step 6: diagnostics
 
-## Building and running the tests
+## Running simulations / benchmarks
+
+`main.cu` is the simulation driver (`make` builds `zpic`), with the em3d
+`simulation` class in `em3d.hpp`. The test is selected on the command line:
 
 ```bash
 make
-./mpgrun 8 ./zpic         # 8 processes sharing one GPU
+./zpic -h                                   # options
+./zpic -t weibel                            # 1 GPU, 128^3 cells
+mpirun -np 8 ./zpic -t weibel -p 2,2,2      # 8 GPUs, 2x2x2 partition
+./zpic -t weibel -g 8,8,8 -n 100            # 64^3 cells, 100 iterations
+./benchmark -t weibel                       # 1 warm up + average of 10 runs
+LAUNCH="mpirun -np 8" ./benchmark -p 2,2,2  # same, with MPI
+```
+
+`-p` sets the parallel partition (must match the number of processes), `-g`
+the global number of tiles and `-n` the number of iterations. `-c` prints
+the average number of trajectory segments per particle push (1 + number of
+cell crossings).
+
+Current deposition (`em3d::dep::dep_current()` in `species.cu`): the
+trajectory is split at the cell crossing times, in increasing order, and
+each segment is deposited as soon as it is found. Several alternatives were
+benchmarked on the Weibel test (24^3 tiles, 1 A100, `move_deposit` time per
+call): the time ordered split with the segment loop fully unrolled (4.85 ms)
+was faster than a direct port of the OSIRIS `vsplit3D` switch based split
+(4.93 ms) and than the same time ordered split without unrolling (6.02 ms);
+splitting into a segment buffer first, or testing for no crossings first,
+did not help.
+
+- `weibel`: 3D version of the em2d Weibel instability test, counter-streaming
+  electron / positron beams (u_fl = ±0.6 along z, u_th = 0.1, `thermal_corr`),
+  Euler-Rodrigues pusher, periodic boundaries. 8^3 tiles, cells of 0.1 on
+  each side, 2^3 particles per cell per species (16^3 tiles: 128^3 cells,
+  2^24 particles per species). Uses dt = 0.05, since the 2D value (0.07) is
+  above the 3D Courant limit (0.1 / sqrt(3) ~ 0.0577). Prints the energies
+  at the start and end of the run and the performance (particle pushes per
+  second).
+
+## Building and running the tests
+
+The unit tests are in `test.cu` (`make test` builds `zpic_test`):
+
+```bash
+make test
+./mpgrun 8 ./zpic_test    # 8 processes sharing one GPU
 python3 check_save.py     # checks the files written by test_save()
 ```
 
-The tests in `main.cu` run on every 3D partition of the number of processes
+The tests in `test.cu` run on every 3D partition of the number of processes
 (e.g. with 8 processes: 8x1x1, 2x2x2, 1x4x2, ...), for all combinations of
 periodic boundaries and several tile / guard cell layouts.
 
@@ -136,6 +177,10 @@ nodes near open boundaries are skipped), the device charge deposit
 (`deposit_charge()`) against a host deposit, that all particles are inside the
 box, and the number of particles.
 
+`test_seg_count()` checks the trajectory segment counter (`-c`) with a
+lattice of particles moving so that exactly half cross a cell face along x
+and half along y.
+
 `test_reflect()` free streams particles (no fields) in a box with reflecting
 walls on all faces, with and without current deposition, and compares the
 position and velocity of every particle after each iteration with the host
@@ -152,7 +197,7 @@ trajectories starting / ending on cell faces), each on its own local grid,
 and checks the discrete continuity equation on every node against the linear
 (CIC) charge density of the initial and final positions, and the deposited
 current against a double precision host reference using the OSIRIS
-`vsplit3D` trajectory split.
+`vsplit3D` trajectory split (through `em3d::dep::test_deposit()`).
 
 `test_gaussian()` adds a Gaussian laser and compares the fields with a host
 model of `laser::gaussian::add()` in double precision (fields from the vector

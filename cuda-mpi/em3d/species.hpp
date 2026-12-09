@@ -118,6 +118,9 @@ private:
     /// @brief Total number of particles moved
     unsigned long long * d_nmove;
 
+    /// @brief Total number of trajectory segments deposited (if count_seg is set)
+    unsigned long long * d_nseg;
+
     /**
      * @brief Periodic flags (x,y,z) corresponding to the current global_bc
      *
@@ -205,6 +208,9 @@ public:
     /// @brief Type of particle pusher to use
     species::pusher push_type;
 
+    /// @brief Count the number of trajectory segments deposited (see get_nseg())
+    bool count_seg;
+
     /**
      * @brief Construct a new Species object
      *
@@ -233,6 +239,7 @@ public:
         global_bc = species::bc_type (species::bc::open);
         local_bc  = global_bc;
         push_type = species::pusher::boris;
+        count_seg  = false;
 
         // Nullify pointers to data structures
         particles = nullptr;
@@ -250,6 +257,7 @@ public:
 
         d_energy = nullptr;
         d_nmove = nullptr;
+        d_nseg = nullptr;
     }
 
     species( const species & ) = delete;
@@ -278,6 +286,7 @@ public:
         gpu::device::free( np_inj );
         gpu::device::free( d_energy );
         gpu::device::free( d_nmove );
+        gpu::device::free( d_nseg );
 
         delete( tmp );
         delete( sort );
@@ -516,6 +525,19 @@ public:
         unsigned long long nmove;
         gpu::device::memcpy_tohost( &nmove, d_nmove, 1 );
         return nmove;
+    }
+
+    /**
+     * @brief Returns total number of trajectory segments deposited on local node
+     * 
+     * @note Only counted while count_seg is set
+     * 
+     * @return uint64_t
+     */
+    unsigned long long get_nseg() const {
+        unsigned long long nseg;
+        gpu::device::memcpy_tohost( &nseg, d_nseg, 1 );
+        return nseg;
     }
 
     /// @brief Gets the number of iterations

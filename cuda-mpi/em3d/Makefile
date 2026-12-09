@@ -80,9 +80,13 @@ SOURCE += species.cu
 
 SOURCE += part3d/particles.cu
 
-SOURCE += main.cu
-
+# Simulation driver (tests / benchmarks such as the Weibel instability)
+MAIN = main.cu
 TARGET = zpic
+
+# Unit tests (make test)
+TEST_MAIN = test.cu
+TEST_TARGET = zpic_test
 
 # --------------------------------------------------------------------------- #
 
@@ -101,12 +105,15 @@ OBJS := $(patsubst %,$(OBJDIR)/%.o,$(basename $(SOURCE))) \
         $(patsubst %,$(OBJDIR)/common/%.o,$(basename $(EM3D_COMMON_SRC))) \
         $(patsubst %,$(OBJDIR)/zdf/%.o,$(basename $(ZDF_SRC) $(ZDF_PAR_SRC)))
 
+MAIN_OBJ := $(OBJDIR)/$(basename $(MAIN)).o
+TEST_OBJ := $(OBJDIR)/$(basename $(TEST_MAIN)).o
+
 # Set automatic dependency generation
 # The dependency file mirrors the object path, e.g.
 #   .objs/common/part/sort2d.o -> .deps/common/part/sort2d.d
 DEPFILE  = $(patsubst $(OBJDIR)/%.o,$(DEPDIR)/%.d,$@)
 DEPFLAGS = -MT $@ -MMD -MP -MF $(DEPFILE)
-DEPS := $(patsubst $(OBJDIR)/%.o,$(DEPDIR)/%.d,$(OBJS))
+DEPS := $(patsubst $(OBJDIR)/%.o,$(DEPDIR)/%.d,$(OBJS) $(MAIN_OBJ) $(TEST_OBJ))
 
 CMSG    := $(shell tput bold && tput setaf 3 && echo "[c]" && tput sgr0)
 CPPMSG  := $(shell tput bold && tput setaf 4 && echo "[c++]" && tput sgr0)
@@ -115,6 +122,9 @@ LINKMSG := $(shell tput bold && tput setaf 2 && echo "[link]" && tput sgr0)
 
 .PHONY: all
 all: $(TARGET)
+
+.PHONY: test
+test: $(TEST_TARGET)
 
 .PHONY: info
 info:
@@ -126,9 +136,13 @@ info:
 	@ echo "common: $(COMMON_DIR)"
 	@ echo "zdf:    $(ZDF_DIR)"
 
-$(TARGET) : $(OBJS)
+$(TARGET) : $(OBJS) $(MAIN_OBJ)
 	@echo "$(LINKMSG) $(@F)"
-	@$(CXX) $(CXXFLAGS) -o $@ $(OBJS) $(LDFLAGS)
+	@$(CXX) $(CXXFLAGS) -o $@ $(OBJS) $(MAIN_OBJ) $(LDFLAGS)
+
+$(TEST_TARGET) : $(OBJS) $(TEST_OBJ)
+	@echo "$(LINKMSG) $(@F)"
+	@$(CXX) $(CXXFLAGS) -o $@ $(OBJS) $(TEST_OBJ) $(LDFLAGS)
 
 # --------------------------------------------------------------------------- #
 # Compilation rules
@@ -170,8 +184,8 @@ clean :
 	@rm -rf $(OBJDIR)
 	@echo "[clean] Removing dependencies directory"
 	@rm -rf $(DEPDIR)
-	@echo "[clean] Removing build target"
-	@rm -f $(TARGET)
+	@echo "[clean] Removing build targets"
+	@rm -f $(TARGET) $(TEST_TARGET)
 
 $(DEPS):
 
