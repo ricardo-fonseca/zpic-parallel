@@ -201,12 +201,6 @@ class simulation {
      */
     void validate_bc() const {
 
-        // Access boundary values by direction / edge
-        auto at = []( auto const & b, coord::cart3d const dir, edge::pos const pos ) {
-            auto const & bd = ( dir == coord::cart3d::x ) ? b.x : ( ( dir == coord::cart3d::y ) ? b.y : b.z );
-            return ( pos == edge::lower ) ? bd.lower : bd.upper;
-        };
-
         auto const emf_bc = emf.get_bc();
         auto const current_bc = current.get_bc();
 
@@ -215,7 +209,7 @@ class simulation {
                 std::string const loc = coord::name( dir ) + " " + edge::name( pos );
 
                 // Get current bc
-                auto const j = at( current_bc, dir, pos );
+                auto const j = current_bc[ dir ][ pos ];
 
                 // Get required emf bc
                 em3d::emf::bc::type emf_req;
@@ -231,7 +225,7 @@ class simulation {
                     continue;   // periodic
                 }
 
-                auto const e = at( emf_bc, dir, pos );
+                auto const e = emf_bc[ dir ][ pos ];
                 if ( e != emf_req ) {
                     util::fatal( "emf (" + em3d::emf::bc::name( e ) + ") and current (" +
                         em3d::current::bc::name( j ) + ") boundary types do not match on the " +
@@ -252,7 +246,7 @@ class simulation {
                 }
 
                 for( auto const * sp : species ) {
-                    auto const s = at( sp -> get_bc(), dir, pos );
+                    auto const s = sp -> get_bc()[ dir ][ pos ];
                     if ( s != sp_req ) {
                         util::fatal( "species " + sp -> name + ": the " + loc + " edge is " +
                             em3d::species::bc::name( s ) + ", but the current boundary (" +

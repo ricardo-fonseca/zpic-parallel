@@ -8,7 +8,6 @@ namespace kernel {
 
 namespace current_wall {
 
-using grid::kernel::tiled3d::comp;
 
 /**
  * @brief Lower wall (pec / pmc) boundary condition for one line of cells
@@ -172,7 +171,6 @@ void current_bc(
     grid::tiled3d_vec3_view<float> J_grid,
     current::bc_type local_bc, bool const fold ) {
 
-    using grid::kernel::tiled3d::comp;
 
     constexpr int a1 = ( axis + 1 ) % 3;
     constexpr int a2 = ( axis + 2 ) % 3;
@@ -195,7 +193,7 @@ void current_bc(
     const int s2 = stride[ a2 ];
 
     // Wall position (lower: node 0, upper: node tile_dims, first upper guard cell)
-    const int iwall = (int) grid::kernel::tiled3d::gc_lower<axis>( J_grid.gc ) +
+    const int iwall = (int) comp<axis>( J_grid.gc ).lower +
                       ( ( bnd == 0 ) ? 0 : (int) comp<axis>( J_grid.tile_dims ) );
 
     float3 * const __restrict__ J0 = & J_grid.tile_buffer( tile_idx )[ iwall * s ];

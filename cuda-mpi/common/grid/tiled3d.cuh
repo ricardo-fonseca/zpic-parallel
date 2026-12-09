@@ -193,39 +193,6 @@ namespace kernel {
 namespace tiled3d {
 
 /**
- * @brief Component of a uint3 / int3 value along a direction
- *
- * @tparam axis     Direction (0 - x, 1 - y, 2 - z)
- */
-template< int axis, class V >
-__host__ __device__ inline constexpr auto & comp( V & v ) {
-    static_assert( axis >= 0 && axis < 3, "invalid axis" );
-    if constexpr ( axis == 0 ) return v.x;
-    if constexpr ( axis == 1 ) return v.y;
-    if constexpr ( axis == 2 ) return v.z;
-}
-
-/**
- * @brief Lower guard cells along a direction
- */
-template< int axis >
-__host__ __device__ inline constexpr unsigned int gc_lower( bounds_3d<unsigned int> const & gc ) {
-    if constexpr ( axis == 0 ) return gc.x.lower;
-    if constexpr ( axis == 1 ) return gc.y.lower;
-    return gc.z.lower;
-}
-
-/**
- * @brief Upper guard cells along a direction
- */
-template< int axis >
-__host__ __device__ inline constexpr unsigned int gc_upper( bounds_3d<unsigned int> const & gc ) {
-    if constexpr ( axis == 0 ) return gc.x.upper;
-    if constexpr ( axis == 1 ) return gc.y.upper;
-    return gc.z.upper;
-}
-
-/**
  * @brief Loops over a box of a tile buffer, x varying fastest
  *
  * @note Calls f( offset, idx ) for every cell in the box, where `offset` is
@@ -250,6 +217,42 @@ __device__ inline void box_for( uint3 const origin, uint3 const size,
         unsigned int const j = ( idx / size.x ) % size.y;
         unsigned int const k = idx / nxy;
         f( ( origin.z + k ) * zstride + ( origin.y + j ) * ystride + origin.x + i, idx );
+    }
+}
+
+/**
+ * @brief Loops over the scalar components of the values in a box of a tile
+ *        buffer, components varying fastest, then x
+ *
+ * @note Calls f( offset, idx ) for every scalar component in the box, where
+ *       `offset` is the position of the scalar in the tile buffer (viewed as
+ *       an array of scalar_comp<T>::type) and `idx` the linear index of the
+ *       scalar in the box (used for packing messages; the packed layout is
+ *       the same as packing whole values with box_for()). Must be called by
+ *       all threads in the block.
+ *
+ * @tparam nc       Number of scalar components per value
+ * @param origin    Box origin, in tile buffer coordinates (guard cells
+ *                  included, i.e. (0,0,0) is the first guard cell)
+ * @param size      Box size (values)
+ * @param ystride   Tile buffer y stride (values)
+ * @param zstride   Tile buffer z stride (values)
+ * @param f         Function to call
+ */
+template< unsigned int nc, class F >
+__device__ inline void box_for_comp( uint3 const origin, uint3 const size,
+    unsigned int const ystride, unsigned int const zstride, F f ) {
+    unsigned int const row  = size.x * nc;
+    unsigned int const nxy  = row * size.y;
+    unsigned int const n    = nxy * size.z;
+    unsigned int const base = ( origin.z * zstride + origin.y * ystride + origin.x ) * nc;
+    unsigned int const ys   = ystride * nc;
+    unsigned int const zs   = zstride * nc;
+    for( unsigned int idx = gpu::block::thread_rank(); idx < n; idx += gpu::block::num_threads() ) {
+        unsigned int const i = idx % row;
+        unsigned int const j = ( idx / row ) % size.y;
+        unsigned int const k = idx / nxy;
+        f( base + k * zs + j * ys + i, idx );
     }
 }
 
@@ -437,23 +440,29 @@ template< int axis, typename T >
 __global__
 void local_copy_to_gc( tiled3d_view<T> tiles, const int periodic )
 {
+    // Data is accessed component by component (coalesced access)
+    using S = typename scalar_comp<T>::type;
+    constexpr unsigned int nc = scalar_comp<T>::n;
+
     const uint3 tile_idx = make_uint3( blockIdx.x, blockIdx.y, blockIdx.z );
-    T * __restrict__ local = tiles.tile_buffer( tile_idx );
+    S * __restrict__ local = reinterpret_cast< S * >( tiles.tile_buffer( tile_idx ) );
 
     const auto ystride  = tiles.tile_ystride();
     const auto zstride  = tiles.tile_zstride();
-    const auto lower    = gc_lower<axis>( tiles.gc );
-    const auto upper    = gc_upper<axis>( tiles.gc );
+    const auto lower    = comp<axis>( tiles.gc ).lower;
+    const auto upper    = comp<axis>( tiles.gc ).upper;
     const auto dims     = comp<axis>( tiles.tile_dims );
     const auto ext_dims = tiles.tile_ext_dims;
+
+    // Distance (scalars) between a cell and the cell `dims` positions above along `axis`
+    int const shift = nc * dims * ( axis == 0 ? 1 : ( axis == 1 ? ystride : zstride ) );
 
     {   // Copy from lower neighbour: its last `lower` cells -> our lower guard cells
         int const nt = neighbor_tile<axis>( tile_idx, -1, tiles.local_ntiles, periodic );
         if ( nt >= 0 && lower > 0 ) {
             uint3 neighbor_idx = tile_idx; comp<axis>( neighbor_idx ) = nt;
-            T const * __restrict__ neighbor = tiles.tile_buffer( neighbor_idx );
-            int const shift = dims * ( axis == 0 ? 1 : ( axis == 1 ? ystride : zstride ) );
-            box_for( layer_origin<axis>( 0 ), layer_size<axis>( ext_dims, lower ), ystride, zstride,
+            S const * __restrict__ neighbor = reinterpret_cast< S const * >( tiles.tile_buffer( neighbor_idx ) );
+            box_for_comp<nc>( layer_origin<axis>( 0 ), layer_size<axis>( ext_dims, lower ), ystride, zstride,
                 [&]( unsigned int const off, unsigned int ) {
                     local[ off ] = neighbor[ off + shift ];
                 }
@@ -465,9 +474,8 @@ void local_copy_to_gc( tiled3d_view<T> tiles, const int periodic )
         int const nt = neighbor_tile<axis>( tile_idx, +1, tiles.local_ntiles, periodic );
         if ( nt >= 0 && upper > 0 ) {
             uint3 neighbor_idx = tile_idx; comp<axis>( neighbor_idx ) = nt;
-            T const * __restrict__ neighbor = tiles.tile_buffer( neighbor_idx );
-            int const shift = dims * ( axis == 0 ? 1 : ( axis == 1 ? ystride : zstride ) );
-            box_for( layer_origin<axis>( lower + dims ), layer_size<axis>( ext_dims, upper ), ystride, zstride,
+            S const * __restrict__ neighbor = reinterpret_cast< S const * >( tiles.tile_buffer( neighbor_idx ) );
+            box_for_comp<nc>( layer_origin<axis>( lower + dims ), layer_size<axis>( ext_dims, upper ), ystride, zstride,
                 [&]( unsigned int const off, unsigned int ) {
                     local[ off ] = neighbor[ off - shift ];
                 }
@@ -492,23 +500,29 @@ template< int axis, typename T >
 __global__
 void local_add_from_gc( tiled3d_view<T> tiles, const int periodic )
 {
+    // Data is accessed component by component (coalesced access)
+    using S = typename scalar_comp<T>::type;
+    constexpr unsigned int nc = scalar_comp<T>::n;
+
     const uint3 tile_idx = make_uint3( blockIdx.x, blockIdx.y, blockIdx.z );
-    T * __restrict__ local = tiles.tile_buffer( tile_idx );
+    S * __restrict__ local = reinterpret_cast< S * >( tiles.tile_buffer( tile_idx ) );
 
     const auto ystride  = tiles.tile_ystride();
     const auto zstride  = tiles.tile_zstride();
-    const auto lower    = gc_lower<axis>( tiles.gc );
-    const auto upper    = gc_upper<axis>( tiles.gc );
+    const auto lower    = comp<axis>( tiles.gc ).lower;
+    const auto upper    = comp<axis>( tiles.gc ).upper;
     const auto dims     = comp<axis>( tiles.tile_dims );
     const auto ext_dims = tiles.tile_ext_dims;
+
+    // Distance (scalars) between a cell and the cell `dims` positions above along `axis`
+    int const shift = nc * dims * ( axis == 0 ? 1 : ( axis == 1 ? ystride : zstride ) );
 
     {   // Add from lower neighbour: its upper guard cells -> our first `upper` cells
         int const nt = neighbor_tile<axis>( tile_idx, -1, tiles.local_ntiles, periodic );
         if ( nt >= 0 && upper > 0 ) {
             uint3 neighbor_idx = tile_idx; comp<axis>( neighbor_idx ) = nt;
-            T const * __restrict__ neighbor = tiles.tile_buffer( neighbor_idx );
-            int const shift = dims * ( axis == 0 ? 1 : ( axis == 1 ? ystride : zstride ) );
-            box_for( layer_origin<axis>( lower ), layer_size<axis>( ext_dims, upper ), ystride, zstride,
+            S const * __restrict__ neighbor = reinterpret_cast< S const * >( tiles.tile_buffer( neighbor_idx ) );
+            box_for_comp<nc>( layer_origin<axis>( lower ), layer_size<axis>( ext_dims, upper ), ystride, zstride,
                 [&]( unsigned int const off, unsigned int ) {
                     local[ off ] += neighbor[ off + shift ];
                 }
@@ -524,9 +538,8 @@ void local_add_from_gc( tiled3d_view<T> tiles, const int periodic )
         int const nt = neighbor_tile<axis>( tile_idx, +1, tiles.local_ntiles, periodic );
         if ( nt >= 0 && lower > 0 ) {
             uint3 neighbor_idx = tile_idx; comp<axis>( neighbor_idx ) = nt;
-            T const * __restrict__ neighbor = tiles.tile_buffer( neighbor_idx );
-            int const shift = dims * ( axis == 0 ? 1 : ( axis == 1 ? ystride : zstride ) );
-            box_for( layer_origin<axis>( dims ), layer_size<axis>( ext_dims, lower ), ystride, zstride,
+            S const * __restrict__ neighbor = reinterpret_cast< S const * >( tiles.tile_buffer( neighbor_idx ) );
+            box_for_comp<nc>( layer_origin<axis>( dims ), layer_size<axis>( ext_dims, lower ), ystride, zstride,
                 [&]( unsigned int const off, unsigned int ) {
                     local[ off ] += neighbor[ off - shift ];
                 }
@@ -573,8 +586,8 @@ void msg_pack( T * const __restrict__ lower, T * const __restrict__ upper, tiled
 
     const auto ystride  = tiles.tile_ystride();
     const auto zstride  = tiles.tile_zstride();
-    const auto gcl      = gc_lower<axis>( tiles.gc );
-    const auto gcu      = gc_upper<axis>( tiles.gc );
+    const auto gcl      = comp<axis>( tiles.gc ).lower;
+    const auto gcu      = comp<axis>( tiles.gc ).upper;
     const auto dims     = comp<axis>( tiles.tile_dims );
     const auto ext_dims = tiles.tile_ext_dims;
 
@@ -585,7 +598,12 @@ void msg_pack( T * const __restrict__ lower, T * const __restrict__ upper, tiled
     if constexpr ( axis == 2 ) tile_idx = make_uint3( blockIdx.x, blockIdx.y, 0 );
     comp<axis>( tile_idx ) = is_upper ? comp<axis>( tiles.local_ntiles ) - 1 : 0;
 
-    T * __restrict__ local = tiles.tile_buffer( tile_idx );
+    // Data is accessed component by component (coalesced access); the
+    // message layout is the same as packing whole values
+    using S = typename scalar_comp<T>::type;
+    constexpr unsigned int nc = scalar_comp<T>::n;
+
+    S * __restrict__ local = reinterpret_cast< S * >( tiles.tile_buffer( tile_idx ) );
 
     // First layer and number of layers
     unsigned int layer = 0, nlayers = 0;
@@ -602,9 +620,9 @@ void msg_pack( T * const __restrict__ lower, T * const __restrict__ upper, tiled
 
     const uint3 size = layer_size<axis>( ext_dims, nlayers );
     const size_t face_idx = blockIdx.y * gridDim.x + blockIdx.x;
-    T * __restrict__ msg = & msg_base[ face_idx * size.x * size.y * size.z ];
+    S * __restrict__ msg = reinterpret_cast< S * >( & msg_base[ face_idx * size.x * size.y * size.z ] );
 
-    box_for( layer_origin<axis>( layer ), size, ystride, zstride,
+    box_for_comp<nc>( layer_origin<axis>( layer ), size, ystride, zstride,
         [&]( unsigned int const off, unsigned int const idx ) {
             if constexpr ( op == msg_op::copy_send || op == msg_op::add_send ) msg[ idx ] = local[ off ];
             if constexpr ( op == msg_op::copy_recv ) local[ off ] = msg[ idx ];
@@ -952,11 +970,11 @@ class tiled3d {
         int unode = part.get_neighbor( +sx, +sy, +sz );
 
         // Disable messages if only 1 node along this direction
-        unsigned int const pdims = ( axis == 0 ) ? part.dims.x : ( ( axis == 1 ) ? part.dims.y : part.dims.z );
+        unsigned int const pdims = comp<axis>( part.dims );
         if ( pdims == 1 ) lnode = unode = -1;
 
-        unsigned int const gcl = kernel::tiled3d::gc_lower<axis>( gc );
-        unsigned int const gcu = kernel::tiled3d::gc_upper<axis>( gc );
+        unsigned int const gcl = comp<axis>( gc ).lower;
+        unsigned int const gcu = comp<axis>( gc ).upper;
 
         // Active messages
         const bool send_lower = lnode >= 0 && gcu > 0;
@@ -991,8 +1009,7 @@ class tiled3d {
         // Process local tiles
         {
             dim3 const grid( local_ntiles.x, local_ntiles.y, local_ntiles.z );
-            int const periodic = ( axis == 0 ) ? local_periodic.x :
-                                 ( ( axis == 1 ) ? local_periodic.y : local_periodic.z );
+            int const periodic = comp<axis>( local_periodic );
             kernel::tiled3d::local_copy_to_gc< axis > <<< grid, block >>> ( view(), periodic );
         }
 
@@ -1030,11 +1047,11 @@ class tiled3d {
         int unode = part.get_neighbor( +sx, +sy, +sz );
 
         // Disable messages if only 1 node along this direction
-        unsigned int const pdims = ( axis == 0 ) ? part.dims.x : ( ( axis == 1 ) ? part.dims.y : part.dims.z );
+        unsigned int const pdims = comp<axis>( part.dims );
         if ( pdims == 1 ) lnode = unode = -1;
 
-        unsigned int const gcl = kernel::tiled3d::gc_lower<axis>( gc );
-        unsigned int const gcu = kernel::tiled3d::gc_upper<axis>( gc );
+        unsigned int const gcl = comp<axis>( gc ).lower;
+        unsigned int const gcu = comp<axis>( gc ).upper;
 
         // Active messages
         const bool send_lower = lnode >= 0 && gcl > 0;
@@ -1069,8 +1086,7 @@ class tiled3d {
         // Process local tiles
         {
             dim3 const grid( local_ntiles.x, local_ntiles.y, local_ntiles.z );
-            int const periodic = ( axis == 0 ) ? local_periodic.x :
-                                 ( ( axis == 1 ) ? local_periodic.y : local_periodic.z );
+            int const periodic = comp<axis>( local_periodic );
             kernel::tiled3d::local_add_from_gc< axis > <<< grid, block >>> ( view(), periodic );
         }
 
@@ -1640,8 +1656,8 @@ class tiled3d {
     void kernel3_dir( S const a, S const b, S const c, bool const upper_ext ) {
 
         char const name = "xyz"[ axis ];
-        unsigned int const gcl = kernel::tiled3d::gc_lower<axis>( gc );
-        unsigned int const gcu = kernel::tiled3d::gc_upper<axis>( gc );
+        unsigned int const gcl = comp<axis>( gc ).lower;
+        unsigned int const gcu = comp<axis>( gc ).upper;
 
         if ( gcl == 0 || gcu == 0 ) {
             util::fatal( std::string( "kernel3_" ) + name + "() requires at least 1 guard cell at both "

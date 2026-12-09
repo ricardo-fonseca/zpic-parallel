@@ -406,7 +406,6 @@ void emf_bc(
     grid::tiled3d_vec3_view<float> B_grid,
     emf::bc_type local_bc ) {
 
-    using grid::kernel::tiled3d::comp;
 
     constexpr int a1 = ( axis + 1 ) % 3;
     constexpr int a2 = ( axis + 2 ) % 3;
@@ -429,7 +428,7 @@ void emf_bc(
     const int s2 = stride[ a2 ];
 
     // Wall position (lower: node 0, upper: node tile_dims, first upper guard cell)
-    const int iwall = (int) grid::kernel::tiled3d::gc_lower<axis>( E_grid.gc ) + 
+    const int iwall = (int) comp<axis>( E_grid.gc ).lower + 
                       ( ( bnd == 0 ) ? 0 : (int) comp<axis>( E_grid.tile_dims ) );
 
     float3 * const __restrict__ E0 = & E_grid.tile_buffer( tile_idx )[ iwall * s ];

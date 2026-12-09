@@ -963,16 +963,6 @@ void push (
 }
 
 /**
- * @brief Boundary condition along a direction
- */
-template< int axis >
-__device__ inline bounds< species::bc::type > axis_bc( species::bc_type const & bc ) {
-    if constexpr ( axis == 0 ) return bc.x;
-    if constexpr ( axis == 1 ) return bc.y;
-    return bc.z;
-}
-
-/**
  * @brief Physical (reflecting) boundary conditions along one direction
  * 
  * @note Launch with grid( 2, n1, n2 ): blockIdx.x selects the boundary
@@ -993,7 +983,6 @@ void species_bc(
     part3d::particles_view const part,
     species::bc_type const local_bc ) 
 {
-    using grid::kernel::tiled3d::comp;
     constexpr int a1 = ( axis + 1 ) % 3;
     constexpr int a2 = ( axis + 2 ) % 3;
 
@@ -1015,7 +1004,7 @@ void species_bc(
     float3 * __restrict__ x  = &part.x[ part_offset ];
     float3 * __restrict__ u  = &part.u[ part_offset ];
 
-    auto const bc = axis_bc<axis>( local_bc );
+    auto const bc = comp<axis>( local_bc );
 
     if ( bnd == 0 ) {
         // Lower boundary

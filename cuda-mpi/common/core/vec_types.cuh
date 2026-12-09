@@ -298,3 +298,39 @@ __GEN_VEC4_UTIL( double4, double )
 #endif
 
 #undef __GEN_VEC4_UTIL
+
+
+/**
+ * @brief Component of a value with x, y and z members (e.g. int3, uint3,
+ *        float3, double3, dim3 or bounds_3d) along a direction
+ *
+ * @tparam axis     Direction (0 - x, 1 - y, 2 - z)
+ * @param v         Value
+ * @return          Reference to v.x, v.y or v.z
+ */
+template< int axis, class V >
+__host__ __device__ inline constexpr auto & comp( V & v ) {
+    static_assert( axis >= 0 && axis < 3, "invalid axis" );
+    if constexpr ( axis == 0 ) return v.x;
+    if constexpr ( axis == 1 ) return v.y;
+    if constexpr ( axis == 2 ) return v.z;
+}
+
+/**
+ * @brief Scalar components of a value type
+ *
+ * @note Used to access data component by component, e.g. so that
+ *       consecutive threads access consecutive scalars (coalesced access).
+ *       Types not listed here are a single component (n = 1).
+ *
+ * @tparam T    Value type
+ */
+template< class T > struct scalar_comp { using type = T; static constexpr unsigned int n = 1; };
+template<> struct scalar_comp< int2 >    { using type = int;          static constexpr unsigned int n = 2; };
+template<> struct scalar_comp< uint2 >   { using type = unsigned int; static constexpr unsigned int n = 2; };
+template<> struct scalar_comp< float2 >  { using type = float;        static constexpr unsigned int n = 2; };
+template<> struct scalar_comp< double2 > { using type = double;       static constexpr unsigned int n = 2; };
+template<> struct scalar_comp< int3 >    { using type = int;          static constexpr unsigned int n = 3; };
+template<> struct scalar_comp< uint3 >   { using type = unsigned int; static constexpr unsigned int n = 3; };
+template<> struct scalar_comp< float3 >  { using type = float;        static constexpr unsigned int n = 3; };
+template<> struct scalar_comp< double3 > { using type = double;       static constexpr unsigned int n = 3; };

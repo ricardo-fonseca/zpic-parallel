@@ -185,7 +185,8 @@ int64_t buffer_value( int64_t const t, int64_t const p ) {
  *          each cell ends up with the sum of all buffer cells (in all tiles,
  *          on all nodes) that map to it
  *       3. tiled3d_vec3 scatter( x, y, z, scale ), gather( fc ),
- *          gather( x, y, z ) and copy_to_gc()
+ *          gather( x, y, z ), copy_to_gc() and add_from_gc() (all 3
+ *          components)
  *       Also checks kernel3_x / y / z() and the separable kernel3_xy / xz /
  *       yz / xyz() (when there are guard cells on all sides) and x_shift_left() (up to gc.x.upper cells), comparing every
  *       cell of every tile buffer with the expected values.
@@ -407,9 +408,56 @@ void test_tiled3d_config( grid_config const & c ) {
         uint3 const T = make_uint3( ts.x + tx, ts.y + ty, ts.z + tz );
         for( unsigned k = 0; k < E.z; k++ ) for( unsigned j = 0; j < E.y; j++ ) for( unsigned i = 0; i < E.x; i++ ) {
             int3 gx;
-            float const exp_y = map( T, i, j, k, gx ) ? -2.0f * cell_value( gx, G ) : 0;
-            CHECK( buf[ ( k * E.y + j ) * E.x + i ].y == exp_y, "tiled3d_vec3 copy_to_gc" );
+            bool const in = map( T, i, j, k, gx );
+            float const cv = in ? cell_value( gx, G ) : 0;
+            float3 const val = buf[ ( k * E.y + j ) * E.x + i ];
+            CHECK( val.x == 2.0f * cv && val.y == -2.0f * cv && val.z == cv, "tiled3d_vec3 copy_to_gc" );
         }
+    }
+
+    // add_from_gc of the vec3 grid (distinct values on every component of
+    // every buffer cell; all sums are exact in single precision)
+    {
+        auto comp_value = []( int64_t const bv, int const fc ) -> int64_t {
+            return ( fc == 0 ) ? bv : ( ( fc == 1 ) ? -bv : ( bv * 3 ) % 1001 + 1 );
+        };
+        std::vector<int64_t> vexp( 3 * (size_t) G.x * G.y * G.z, 0 );
+        uint3 const GT = c.ntiles;
+        for( unsigned tz = 0; tz < GT.z; tz++ ) for( unsigned ty = 0; ty < GT.y; ty++ ) for( unsigned tx = 0; tx < GT.x; tx++ ) {
+            int64_t const tid = ( tz * GT.y + ty ) * GT.x + tx;
+            for( unsigned k = 0; k < E.z; k++ ) for( unsigned j = 0; j < E.y; j++ ) for( unsigned i = 0; i < E.x; i++ ) {
+                int3 gx;
+                if ( map( make_uint3( tx, ty, tz ), i, j, k, gx ) ) {
+                    int64_t const bv = buffer_value( tid, ( k * E.y + j ) * E.x + i );
+                    size_t const gidx = ( gx.z * G.y + gx.y ) * (size_t) G.x + gx.x;
+                    for( int fc = 0; fc < 3; fc++ ) vexp[ 3 * gidx + fc ] += comp_value( bv, fc );
+                }
+            }
+        }
+
+        for( unsigned tz = 0; tz < lt.z; tz++ ) for( unsigned ty = 0; ty < lt.y; ty++ ) for( unsigned tx = 0; tx < lt.x; tx++ ) {
+            float3 * buf = & h_vbuffer[ local_tid( tx, ty, tz ) * v.tile_vol ];
+            int64_t const tid = ( ( ts.z + tz ) * GT.y + ts.y + ty ) * GT.x + ts.x + tx;
+            for( unsigned p = 0; p < E.x * E.y * E.z; p++ ) {
+                int64_t const bv = buffer_value( tid, p );
+                buf[p] = make_float3( comp_value( bv, 0 ), comp_value( bv, 1 ), comp_value( bv, 2 ) );
+            }
+        }
+        gpu::host::memcpy_todevice( v.buffer(), h_vbuffer.data(), h_vbuffer.size() );
+
+        v.add_from_gc();
+
+        v.gather( d_x, d_y, d_z );
+        gpu::device::memcpy_tohost( o_x.data(), d_x, ncells );
+        gpu::device::memcpy_tohost( o_y.data(), d_y, ncells );
+        gpu::device::memcpy_tohost( o_z.data(), d_z, ncells );
+        size_t bad = 0;
+        for( unsigned k = 0; k < L.z; k++ ) for( unsigned j = 0; j < L.y; j++ ) for( unsigned i = 0; i < L.x; i++ ) {
+            size_t const gidx = ( ( l0.z + k ) * G.y + l0.y + j ) * (size_t) G.x + l0.x + i;
+            size_t const lidx = (k * L.y + j) * L.x + i;
+            bad += ( o_x[lidx] != vexp[ 3 * gidx ] ) || ( o_y[lidx] != vexp[ 3 * gidx + 1 ] ) || ( o_z[lidx] != vexp[ 3 * gidx + 2 ] );
+        }
+        CHECK( bad == 0, "tiled3d_vec3 add_from_gc: %zu cells differ", bad );
     }
 
     gpu::device::free( d_z );
