@@ -9,6 +9,10 @@
  *
  *              mpirun -np 8 ./zpic -t weibel -p 2,2,2
  *
+ *          Example: 3D laser wakefield (moving window) on 1 GPU
+ *
+ *              ./zpic -t lwfa
+ *
  *          See `./zpic -h` for all options.
  */
 
@@ -24,6 +28,7 @@
 #include "util/timer.hpp"
 
 #include "em3d.hpp"
+#include "laser.hpp"
 
 /**
  * @brief Simulation parameters from the command line
@@ -32,13 +37,40 @@
 struct run_options {
     /// @brief Parallel partition
     uint3 partition = make_uint3( 1, 1, 1 );
-    /// @brief Global number of tiles
-    uint3 ntiles = make_uint3( 16, 16, 16 );
-    /// @brief Number of iterations
-    int imax = 500;
+    /// @brief Global number of tiles (0,0,0 - test default)
+    uint3 ntiles = make_uint3( 0, 0, 0 );
+    /// @brief Number of iterations (0 - test default)
+    int imax = 0;
+    /// @brief Diagnostic output interval (-1 - test default, 0 - none)
+    int ndump = -1;
     /// @brief Count trajectory segments
     bool count_seg = false;
+
+    /// @brief Global number of tiles, using `def` if not set
+    uint3 get_ntiles( uint3 const def ) const { return ( ntiles.x > 0 ) ? ntiles : def; }
+    /// @brief Number of iterations, using `def` if not set
+    int get_imax( int const def ) const { return ( imax > 0 ) ? imax : def; }
+    /// @brief Diagnostic output interval, using `def` if not set
+    int get_ndump( int const def ) const { return ( ndump >= 0 ) ? ndump : def; }
 };
+
+/**
+ * @brief Prints the run time and performance (root only)
+ */
+void report( em3d::simulation & sim, run_options const & opt, timer::clock & timer ) {
+    auto const nmove = sim.get_nmove();
+    auto const nseg  = ( opt.count_seg ) ? sim.get_nseg() : 0;
+    if ( sim.parallel.root() ) {
+        if ( opt.count_seg ) {
+            std::cout << "Segments / particle push: " << static_cast<double>( nseg ) / nmove << '\n';
+        }
+        std::cout << "Simulation complete at i = " << sim.get_iter() << '\n';
+        auto const time = timer.elapsed( timer::units::s );
+        std::cout << "Elapsed time: " << time << " s\n";
+        // The benchmark script reads the value after "Performance:"
+        std::cout << "Performance: " << nmove / time / 1.e9 << " GPart/s\n";
+    }
+}
 
 /**
  * @brief 3D Weibel instability (benchmark)
@@ -48,7 +80,8 @@ struct run_options {
  *          Euler-Rodrigues pusher, periodic boundaries. Cells are 0.1 on
  *          each side; the tile size is 8^3 and there are 2^3 particles per
  *          cell per species. With the default 16^3 tiles the grid is 128^3
- *          cells (2^24 particles per species).
+ *          cells (2^24 particles per species), and the default number of
+ *          iterations is 500.
  *
  * @note dt = 0.05: the 2D test uses dt = 0.07, which is above the 3D Courant
  *       limit for these cells (0.1 / sqrt(3) ~ 0.0577)
@@ -58,8 +91,9 @@ struct run_options {
 void test_weibel( run_options const & opt ) {
 
     // Create simulation box
-    uint3 const ntiles    = opt.ntiles;
+    uint3 const ntiles    = opt.get_ntiles( make_uint3( 16, 16, 16 ) );
     uint3 const tile_dims = make_uint3( 8, 8, 8 );
+    int   const imax      = opt.get_imax( 500 );
     uint3 const gnx       = ntiles * tile_dims;
 
     float3 const box = make_float3( gnx.x * 0.1f, gnx.y * 0.1f, gnx.z * 0.1f );
@@ -106,7 +140,7 @@ void test_weibel( run_options const & opt ) {
         std::cout << "Particles / cell : " << ppc << " (per species)\n";
         std::cout << "Total particles  : " << np << '\n';
         std::cout << "dt               : " << dt << '\n';
-        std::cout << "Iterations       : " << opt.imax << '\n';
+        std::cout << "Iterations       : " << imax << '\n';
     }
 
     sim.energy_info();
@@ -115,7 +149,7 @@ void test_weibel( run_options const & opt ) {
     timer::clock timer;
     timer.start();
 
-    while ( sim.get_iter() < static_cast<unsigned int>( opt.imax ) ) {
+    while ( sim.get_iter() < static_cast<unsigned int>( imax ) ) {
         sim.advance();
     }
 
@@ -123,18 +157,122 @@ void test_weibel( run_options const & opt ) {
 
     sim.energy_info();
 
-    auto const nmove = sim.get_nmove();
-    auto const nseg  = ( opt.count_seg ) ? sim.get_nseg() : 0;
+    report( sim, opt, timer );
+}
+
+/**
+ * @brief 3D laser wakefield acceleration (moving window)
+ *
+ * @details 3D version of the em2d LWFA test: a Gaussian laser pulse
+ *          (a0 = 2, omega0 = 10, W0 = 4, fwhm = 2, z polarization) focused
+ *          at the right edge of the box enters a cold electron plasma
+ *          (n = 1, step profile starting at the right edge of the initial
+ *          window), using a moving window. Open boundaries along x (moving
+ *          window), periodic along y and z.
+ *
+ *          The tile size is 16 x 8 x 8, the cells are 0.04 x 0.2 x 0.2 and
+ *          there are 2^3 particles per cell. With the default 32 x 16 x 16
+ *          tiles the box is 20.48 x 25.6 x 25.6 (512 x 128 x 128 cells,
+ *          2^26 particles once the plasma fills the window). The default
+ *          run is until t = 3 box.x (box.x / 0.25 time steps fill the window
+ *          with plasma).
+ *
+ * @note The em2d test uses a 30.72 x 25.6 box with 0.02 x 0.1 cells; the
+ *       3D values were chosen to fit a single GPU.
+ *
+ * @note Diagnostics (Ex, Ez and Jx) are saved every 200 iterations by
+ *       default (-d option, 0 disables them). The charge density
+ *       diagnostic will be added in step 6.
+ *
+ * @param opt   Run options
+ */
+void test_lwfa( run_options const & opt ) {
+
+    // Create simulation box
+    uint3  const ntiles    = opt.get_ntiles( make_uint3( 32, 16, 16 ) );
+    uint3  const tile_dims = make_uint3( 16, 8, 8 );
+    uint3  const gnx       = ntiles * tile_dims;
+    float3 const dx        = make_float3( 0.04f, 0.2f, 0.2f );
+    float3 const box       = make_float3( gnx.x * dx.x, gnx.y * dx.y, gnx.z * dx.z );
+    double const dt        = 0.99 * em3d::emf::courant( dx );
+
+    int const imax  = opt.get_imax( 3 * box.x / dt );
+    int const ndump = opt.get_ndump( 200 );
+
+    // Open boundaries along x (moving window), periodic along y and z
+    em3d::simulation sim( ntiles, tile_dims, box, dt, opt.partition, make_int3( 0, 1, 1 ) );
+
+    // Background plasma
+    uint3 const ppc = make_uint3( 2, 2, 2 );
+    em3d::species electrons( "electrons", -1.0f, ppc );
+    electrons.set_density( em3d::density::step( coord::cart3d::x, 1.0, box.x - 0.25 ) );
+    electrons.count_seg = opt.count_seg;
+    sim.add_species( electrons );
+
+    // Laser pulse
+    em3d::laser::gaussian laser;
+    laser.start   = box.x - 0.25;
+    laser.fwhm    = 2.0;
+    laser.a0      = 2.0;
+    laser.omega0  = 10.0;
+    laser.W0      = 4.0;
+    laser.focus   = box.x;
+    laser.axis    = make_float2( box.y / 2, box.z / 2 );
+    laser.sin_pol = 1;
+    laser.cos_pol = 0;
+    laser.add( sim.emf );
+
+    // Moving window
+    sim.set_moving_window();
+    sim.validate_bc();
+
     if ( sim.parallel.root() ) {
-        if ( opt.count_seg ) {
-            std::cout << "Segments / particle push: " << static_cast<double>( nseg ) / nmove << '\n';
-        }
-        std::cout << "Simulation complete at i = " << sim.get_iter() << '\n';
-        auto const time = timer.elapsed( timer::units::s );
-        std::cout << "Elapsed time: " << time << " s\n";
-        // The benchmark script reads the value after "Performance:"
-        std::cout << "Performance: " << nmove / time / 1.e9 << " GPart/s\n";
+        std::cout << ansi::bold << "Running 3D LWFA test" << ansi::reset << '\n';
+        std::cout << "MPI partition    : " << opt.partition << '\n';
+        std::cout << "Global tiles     : " << ntiles << '\n';
+        std::cout << "Tile size        : " << tile_dims << '\n';
+        std::cout << "Global grid      : " << gnx << '\n';
+        std::cout << "Box              : " << box << '\n';
+        std::cout << "Particles / cell : " << ppc << '\n';
+        std::cout << "dt               : " << dt << '\n';
+        std::cout << "Iterations       : " << imax << '\n';
+        std::cout << "Diagnostics      : ";
+        if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
+        else std::cout << "none\n";
+        std::cout << "Laser            : " << laser << '\n';
     }
+
+    auto diag = [ & sim ]( ) {
+        sim.emf.save( em3d::emf::quantity::e, fcomp::x );
+        sim.emf.save( em3d::emf::quantity::e, fcomp::z );
+        sim.current.save( fcomp::x );
+    };
+
+    sim.energy_info();
+
+    // Run simulation
+    timer::clock timer;
+    timer.start();
+
+    while ( sim.get_iter() < static_cast<unsigned int>( imax ) ) {
+        if ( ndump > 0 && sim.get_iter() % ndump == 0 ) diag();
+        sim.advance_mov_window();
+    }
+
+    timer.stop();
+
+    if ( ndump > 0 ) diag();
+
+    sim.energy_info();
+
+    // global_np() is a collective operation
+    uint64_t const np = electrons.global_np();
+    if ( sim.parallel.root() ) {
+        std::cout << "Window motion    : " << sim.emf.get_moving_window().motion() << '\n';
+        std::cout << "Particles        : " << np << '\n';
+    }
+
+    report( sim, opt, timer );
 }
 
 /**
@@ -144,7 +282,7 @@ void test_weibel( run_options const & opt ) {
  */
 void cli_help( char * argv0 ) {
     std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-p px,py,pz] [-g nx,ny,nz] [-n iter]\n";
-    std::cerr << "       [-c]\n";
+    std::cerr << "       [-d ndump] [-c]\n";
     std::cerr << '\n';
     std::cerr << "Options:\n";
     std::cerr << "  -h              Display this message and exit\n";
@@ -152,12 +290,16 @@ void cli_help( char * argv0 ) {
     std::cerr << "  -t <name>       Name of the test to run. Defaults to 'weibel'\n";
     std::cerr << "  -p <px,py,pz>   Parallel partition, must match the number of MPI\n";
     std::cerr << "                  processes. Defaults to '1,1,1'\n";
-    std::cerr << "  -g <nx,ny,nz>   Global number of tiles. Defaults to '16,16,16'\n";
-    std::cerr << "  -n <iter>       Number of iterations. Defaults to 500\n";
+    std::cerr << "  -g <nx,ny,nz>   Global number of tiles. Defaults to '16,16,16' (weibel),\n";
+    std::cerr << "                  '32,16,16' (lwfa)\n";
+    std::cerr << "  -n <iter>       Number of iterations. Defaults to 500 (weibel), until\n";
+    std::cerr << "                  t = 3 box.x (lwfa)\n";
+    std::cerr << "  -d <ndump>      Diagnostic output interval (lwfa), 0 disables\n";
+    std::cerr << "                  diagnostics. Defaults to 200\n";
     std::cerr << "  -c              Count trajectory segments (prints the average number\n";
     std::cerr << "                  of segments per particle push)\n";
     std::cerr << '\n';
-    std::cerr << "Available tests: weibel\n";
+    std::cerr << "Available tests: weibel, lwfa\n";
 }
 
 /**
@@ -187,7 +329,7 @@ int main( int argc, char *argv[] ) {
     std::string test = "weibel";
     int silent = 0;
     int c;
-    while ( ( c = getopt( argc, argv, "hst:p:g:n:c" ) ) != -1 ) {
+    while ( ( c = getopt( argc, argv, "hst:p:g:n:d:c" ) ) != -1 ) {
         bool ok = true;
         switch ( c ) {
         case 't':
@@ -202,6 +344,10 @@ int main( int argc, char *argv[] ) {
         case 'n':
             opt.imax = std::atoi( optarg );
             ok = opt.imax > 0;
+            break;
+        case 'd':
+            opt.ndump = std::atoi( optarg );
+            ok = opt.ndump >= 0;
             break;
         case 'c':
             opt.count_seg = true;
@@ -241,6 +387,8 @@ int main( int argc, char *argv[] ) {
 
     if ( test == "weibel" ) {
         test_weibel( opt );
+    } else if ( test == "lwfa" ) {
+        test_lwfa( opt );
     } else {
         if ( mpi::root() )
             std::cerr << "Unknown test '" << test << "', aborting...\n";

@@ -304,6 +304,28 @@ void yee(
 } // namespace kernel
 
 /**
+ * @brief Moving window
+ * 
+ * When using a moving simulation window checks if a window move is due at
+ * the current iteration and if so shifts left the data by one cell.
+ * 
+ * @note The new rightmost interior layer takes the values of the first
+ *       upper guard layer (at the open x boundary these were evolved by the
+ *       Yee kernel from stale guard values); only the last guard layer is
+ *       zeroed.
+ */
+void emf::move_window() {
+
+    if ( mov_window.needs_move( iter * dt ) ) {
+
+        E->x_shift_left(1);
+        B->x_shift_left(1);
+
+        mov_window.advance();
+    }
+}
+
+/**
  * @brief Advance EM fields 1 time step (no current)
  *
  */
@@ -331,6 +353,9 @@ void emf::advance() {
 
     // Advance internal iteration number
     iter += 1;
+
+    // Move simulation window if needed
+    if ( mov_window.active() ) move_window();
 }
 
 /**
@@ -362,6 +387,9 @@ void emf::advance( current & current ) {
 
     // Advance internal iteration number
     iter += 1;
+
+    // Move simulation window if needed
+    if ( mov_window.active() ) move_window();
 }
 
 namespace kernel {
@@ -598,8 +626,8 @@ void emf::save( const emf::quantity quant, const fcomp::cart fc ) const {
     zdf::grid_axis axis[3];
     axis[0] = zdf::grid_axis {
         .name = (char *) "x",
-        .min = 0.0,
-        .max = box.x,
+        .min = mov_window.motion(),
+        .max = box.x + mov_window.motion(),
         .label = (char *) "x",
         .units = (char *) "c/\\omega_n"
     };

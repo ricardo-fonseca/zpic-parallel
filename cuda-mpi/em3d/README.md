@@ -26,6 +26,8 @@
     momentum distributions
 - [ ] Step 5: moving window, focused Gaussian laser, cathode
   - [x] Gaussian laser (`em3d::laser::gaussian`)
+  - [x] Moving window (`set_moving_window()`, `advance_mov_window()`)
+  - [ ] Cathode
 - [ ] Step 6: diagnostics
 
 ## Running simulations / benchmarks
@@ -39,14 +41,17 @@ make
 ./zpic -t weibel                            # 1 GPU, 128^3 cells
 mpirun -np 8 ./zpic -t weibel -p 2,2,2      # 8 GPUs, 2x2x2 partition
 ./zpic -t weibel -g 8,8,8 -n 100            # 64^3 cells, 100 iterations
+./zpic -t lwfa                              # LWFA, moving window
+./zpic -t lwfa -g 16,8,8 -n 400 -d 0        # smaller box, no diagnostics
 ./benchmark -t weibel                       # 1 warm up + average of 10 runs
 LAUNCH="mpirun -np 8" ./benchmark -p 2,2,2  # same, with MPI
 ```
 
 `-p` sets the parallel partition (must match the number of processes), `-g`
-the global number of tiles and `-n` the number of iterations. `-c` prints
-the average number of trajectory segments per particle push (1 + number of
-cell crossings).
+the global number of tiles and `-n` the number of iterations (the defaults
+depend on the test). `-d` sets the diagnostic output interval (`lwfa`, 0
+disables diagnostics). `-c` prints the average number of trajectory segments
+per particle push (1 + number of cell crossings).
 
 Current deposition (`em3d::dep::dep_current()` in `species.cu`): the
 trajectory is split at the cell crossing times, in increasing order, and
@@ -66,6 +71,40 @@ did not help.
   above the 3D Courant limit (0.1 / sqrt(3) ~ 0.0577). Prints the energies
   at the start and end of the run and the performance (particle pushes per
   second).
+- `lwfa`: 3D version of the em2d laser wakefield test, using a moving window.
+  Gaussian laser (a0 = 2, omega0 = 10, W0 = 4, fwhm = 2, z polarization)
+  focused at the right edge of the box, entering a cold electron plasma
+  (n = 1, step profile starting at the right edge of the initial window).
+  Open x boundaries (moving window), periodic y and z. 16 x 8 x 8 tiles,
+  0.04 x 0.2 x 0.2 cells, 2^3 particles per cell; with the default 32 x 16
+  x 16 tiles the box is 20.48 x 25.6 x 25.6 (512 x 128 x 128 cells, 2^26
+  particles when the plasma fills the window). Runs until t = 3 box.x by
+  default, saving Ex, Ez and Jx every 200 iterations (the charge density
+  diagnostic comes with step 6). The 2D test uses a 30.72 x 25.6 box with
+  0.02 x 0.1 cells; the 3D values were chosen to fit a single GPU.
+
+### Moving window
+
+The moving window follows em2d. `simulation::set_moving_window()` (after
+adding all species, before the first iteration) sets the x boundaries to
+`emf::bc::none`, `current::bc::none` and `species::bc::open`, and the
+simulation is advanced with `advance_mov_window()`. The window moves 1 cell
+when t > dx (n_move + 1), checked independently (with the same result) by
+each object:
+
+- `species::advance_mov_window()` checks at (iter+1) dt, before its
+  iteration counter is incremented. On a move the particles are shifted 1
+  cell left after the push (the current is deposited with the unshifted
+  indices), and the upper x edge ranks inject the new rightmost cell layer
+  (`np_inject()`, `tile_sort()` with room for the new particles, `inject()`).
+  Density profiles are injected using the window position (`global_ref`).
+- `emf::advance()` checks at iter dt, after incrementing the iteration
+  counter, and shifts E and B 1 cell left (`x_shift_left(1)`).
+- `current::advance()` only updates the window position (the current is
+  zeroed every iteration).
+
+The x axis of the field and current diagnostics is offset by the window
+motion.
 
 ## Building and running the tests
 
@@ -175,7 +214,31 @@ fields), for periodic, PEC / PMC (reflecting particles) and open boundaries,
 and checks: Gauss's law (div E = ρ, with image charges on the wall nodes;
 nodes near open boundaries are skipped), the device charge deposit
 (`deposit_charge()`) against a host deposit, that all particles are inside the
-box, and the number of particles.
+box, and the number of particles. It also runs the same check with a moving
+window (open x boundaries; small temperature and a negative x drift, so that
+the particles injected in the rightmost cell, neutral electron / ion pairs,
+cannot leave through the upper x edge before the next move): Gauss's law must
+hold everywhere except the open edge margins, which checks that the field
+shift, the particle shift and the current deposit are in sync, and all
+objects must have moved the window the same (host computed) number of times.
+
+`test_mov_window_emf()` launches a Gaussian laser in a moving window box and
+in a static box extending past the final window position (open x
+boundaries, y PEC, z periodic), and compares all field values at several
+times: the window field at cell i must match the static field at cell
+i + n_move, except for a margin near the x edges (the lower edge drops a low
+amplitude trailing field, and the resulting error propagates into the
+window at (1 - dt/dx) cells per iteration). Outside the margins the fields
+are bit-identical on the emulator; the tolerance (1e-5) allows for the round
+off differences between the two boxes.
+
+`test_mov_window_inj()` moves a window through a step and a slab density
+profile (along x, edges inside cells) with cold particles and zero fields,
+and checks after every iteration: all particles on their lattice positions,
+inside the profile (lab frame), in the correct tile, no duplicates, and the
+total number of particles (lattice positions inside the profile and the
+window); particles leaving through the lower x edge are removed, new
+particles are injected in the rightmost cell layer.
 
 `test_seg_count()` checks the trajectory segment counter (`-c`) with a
 lattice of particles moving so that exactly half cross a cell face along x

@@ -12,15 +12,15 @@
 
 #include "density.hpp"
 #include "udist.hpp"
+#include "moving_window.hpp"
 
 namespace em3d {
 
 /**
  * @brief Charged particles class
  *
- * @note Port of the em2d species class. The moving window (step 5) and the
- *       diagnostics (save(), save_charge(), phasespaces, step 6) are not
- *       implemented yet.
+ * @note Port of the em2d species class. The diagnostics (save(),
+ *       save_charge(), phasespaces, step 6) are not implemented yet.
  */
 class species {
 
@@ -98,6 +98,9 @@ protected:
     /// @brief Number of particles being injected
     int * np_inj;
 
+    /// @brief Moving window information
+    moving_window mov_window;
+
     /**
      * @brief Process (physical) boundary conditions
      *
@@ -172,6 +175,12 @@ private:
                 util::fatal( std::string("Only periodic ") + axis[i] + " boundaries are supported with periodic " +
                              axis[i] + " parallel partitions." );
             }
+        }
+
+        // The moving window requires open x boundaries
+        if ( mov_window.active() &&
+             ( test_bc.x.lower != species::bc::open || test_bc.x.upper != species::bc::open ) ) {
+            util::fatal( "With a moving window both x boundaries must be species::bc::open." );
         }
     }
 
@@ -356,6 +365,38 @@ public:
     species::bc_type get_bc( ) const noexcept { return global_bc; }
 
     /**
+     * @brief Turns on the moving window algorithm
+     *
+     * Sets both x boundaries to species::bc::open. Must be called after
+     * initialize() and before the first iteration; calls util::fatal()
+     * otherwise or if the x boundaries are periodic.
+     */
+    void set_moving_window() {
+        if ( iter != 0 ) {
+            util::fatal( "set_moving_window() must be called after initialize() and before the first iteration" );
+        }
+
+        // Use the global values, local values are bc::comm on internal ranks
+        if ( global_bc.x.lower == species::bc::periodic ) {
+            util::fatal( "Unable to set_moving_window() with periodic x boundaries" );
+        }
+
+        mov_window.init( dx.x );
+
+        // Correct boundary conditions
+        auto new_bc = global_bc;
+        new_bc.x.lower = new_bc.x.upper = species::bc::open;
+        set_bc( new_bc );
+    }
+
+    /**
+     * @brief Get the moving window object
+     *
+     * @return moving_window const&
+     */
+    moving_window const & get_moving_window() const noexcept { return mov_window; }
+
+    /**
      * @brief Inject particles in the specified range of the simulation
      *
      * @param range     Range in which to inject particles
@@ -363,7 +404,7 @@ public:
     virtual void inject( bounds_3d<unsigned int> range ){
 
         /// @brief position of lower corner of global grid in simulation units
-        float3 const global_ref = make_float3( 0, 0, 0 );
+        float3 const global_ref = make_float3( mov_window.motion(), 0, 0 );
 
         density -> inject( *particles, ppc, dx, global_ref, range );
     }
@@ -389,7 +430,7 @@ public:
     virtual void np_inject( bounds_3d<unsigned int> range, int * np ) {
 
         /// @brief position of lower corner of global grid in simulation units
-        float3 const global_ref = make_float3( 0, 0, 0 );
+        float3 const global_ref = make_float3( mov_window.motion(), 0, 0 );
 
         density -> np_inject( *particles, ppc, dx, global_ref, range, np );
     }
@@ -488,6 +529,77 @@ public:
 
         // Sort particles according to tile
         particles -> tile_sort( *tmp, *sort );
+
+        // Increase internal iteration number
+        iter++;
+    }
+
+    /**
+    * @brief Advance particles 1 iteration using a moving window
+    *
+    * This routine will:
+    * 1. Advance momenta
+    * 2. Advance positions and deposit current, shifting particles 1 cell
+    *    left if a window move is due
+    * 3. Process boundary conditions
+    * 4. If the window moved, inject new particles in the rightmost x cell
+    *    layer (upper x edge ranks only)
+    * 5. Sort particles according to tiles
+    *
+    * @note The window move is checked at time (iter+1)*dt, i.e. the same
+    *       time used by emf::advance() and current::advance() after their
+    *       iteration counter is incremented
+    *
+    * @param emf       EM fields
+    * @param current   Electric current density
+    */
+    virtual void advance_mov_window( emf const &emf, current &current ){
+
+        // Advance momenta
+        push( * emf.E, * emf.B );
+
+        if ( mov_window.needs_move( (iter+1) * dt ) ) {
+            // Advance positions, deposit current and shift particles
+            move( * current.J, make_int3(-1,0,0) );
+
+            // Process boundary conditions
+            process_bc();
+
+            // Advance moving window. This must be done before injecting, so
+            // that the new particles are injected at the shifted position
+            mov_window.advance();
+
+            // Upper x edge node needs to inject new particles
+            if ( particles -> parallel.on_edge( coord::cart3d::x, edge::upper ) ) {
+                // Find range where new particles need to be injected
+                auto local_dims = particles -> get_local_dims();
+                bounds_3d<unsigned int> range;
+                range.x = { local_dims.x - 1, local_dims.x - 1 };
+                range.y = { 0, local_dims.y - 1 };
+                range.z = { 0, local_dims.z - 1 };
+
+                // Count new particles to be injected
+                np_inject( range, np_inj );
+
+                // Sort particles over tiles, leaving room for new particles to be injected
+                particles -> tile_sort( *tmp, *sort, np_inj );
+
+                // Inject new particles
+                inject( range );
+            } else {
+                particles -> tile_sort( *tmp, *sort );
+            }
+
+        } else {
+            // Advance positions and deposit current
+            move( * current.J );
+
+            // Process physical boundary conditions
+            process_bc();
+
+            // Sort particles according to tile
+            particles -> tile_sort( *tmp, *sort );
+        }
 
         // Increase internal iteration number
         iter++;

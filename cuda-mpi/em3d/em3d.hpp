@@ -34,7 +34,7 @@ inline void sys_info() {
 /**
  * @brief EM3D simulation
  *
- * @note Port of the em2d simulation class. No moving window yet (step 5).
+ * @note Port of the em2d simulation class.
  */
 class simulation {
 
@@ -269,6 +269,44 @@ class simulation {
         // Advance all species
         for ( auto & sp : species ) {
             sp -> advance( emf, current );
+        }
+
+        // Update current edge values and guard cells
+        current.advance();
+
+        // Advance EM fields
+        emf.advance( current );
+
+        iter++;
+    }
+
+    /**
+     * @brief Turns on the moving window algorithm for all simulation objects
+     *
+     * Sets the x boundaries to emf::bc::none, current::bc::none and
+     * species::bc::open. Must be called after all species have been added and
+     * before the first iteration. Use advance_mov_window() to advance the
+     * simulation.
+     */
+    void set_moving_window() {
+        emf.set_moving_window();
+        current.set_moving_window();
+        for ( auto & sp : species )
+            sp -> set_moving_window();
+    }
+
+    /**
+     * @brief Advance simulation 1 iteration using a moving window
+     *
+     */
+    void advance_mov_window() {
+
+        // Zero global current
+        current.zero();
+
+        // Advance all species
+        for ( auto & sp : species ) {
+            sp -> advance_mov_window( emf, current );
         }
 
         // Update current edge values and guard cells

@@ -7,6 +7,7 @@
 #include "parallel/partition.hpp"
 
 #include "current.hpp"
+#include "moving_window.hpp"
 
 #include <cmath>
 #include <memory>
@@ -96,6 +97,9 @@ class emf {
     /// @brief Iteration number
     int iter = 0;
 
+    /// @brief Moving window information
+    moving_window mov_window;
+
     /// @brief Device buffer for field energy calculations (6 values)
     double * d_energy = nullptr;
 
@@ -104,6 +108,12 @@ class emf {
      *
      */
     void process_bc( );
+
+    /**
+     * @brief Shifts the fields 1 cell left if a window move is due
+     * 
+     */
+    void move_window( );
 
     /// @brief Check if a boundary type is a conducting wall (pec or pmc)
     static bool is_conducting( emf::bc::type t ) noexcept {
@@ -152,6 +162,12 @@ class emf {
                 util::fatal( std::string( "Periodic " ) + axis[i] + 
                     " boundaries require a periodic " + axis[i] + " parallel partition." );
             }
+        }
+
+        // The moving window requires open x boundaries
+        if ( mov_window.active() &&
+             ( test_bc.x.lower != emf::bc::none || test_bc.x.upper != emf::bc::none ) ) {
+            util::fatal( "With a moving window both x boundaries must be emf::bc::none." );
         }
     }
 
@@ -302,6 +318,38 @@ class emf {
         if ( ! part.on_edge( coord::cart3d::z, edge::lower ) ) local_bc.z.lower = emf::bc::none;
         if ( ! part.on_edge( coord::cart3d::z, edge::upper ) ) local_bc.z.upper = emf::bc::none;
     }
+
+    /**
+     * @brief Turns on the moving window algorithm
+     * 
+     * Sets both x boundaries to emf::bc::none. Can only be called before the
+     * simulation has started (iter = 0); calls util::fatal() otherwise or if
+     * the x boundaries are periodic.
+     */
+    void set_moving_window() { 
+        if ( iter != 0 ) {
+            util::fatal( "set_moving_window() called with iter != 0" );
+        }
+
+        // Use the global values, local values may have been reset on internal ranks
+        if ( global_bc.x.lower == emf::bc::periodic ) {
+            util::fatal( "Unable to set_moving_window() with periodic x boundaries" );
+        }
+
+        mov_window.init( dx.x );
+
+        // Correct boundary conditions
+        auto new_bc = global_bc;
+        new_bc.x.lower = new_bc.x.upper = emf::bc::none;
+        set_bc( new_bc );
+    }
+
+    /**
+     * @brief Get the moving window object
+     * 
+     * @return moving_window const& 
+     */
+    moving_window const & get_moving_window() const noexcept { return mov_window; }
 
     /**
      * @brief Updates all guard cells after the field values have been

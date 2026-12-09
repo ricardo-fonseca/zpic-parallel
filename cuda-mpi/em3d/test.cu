@@ -4026,7 +4026,19 @@ struct species_config {
     char const * name;
     // per axis: 0 - periodic, 1 - pec walls, 2 - pmc walls, 3 - open; [axis][lower/upper]
     int bnd[3][2];
+    // Use a moving window (requires open x boundaries)
+    bool mov_window = false;
 };
+
+/**
+ * @brief Number of window moves after `niter` iterations, see
+ *        moving_window::needs_move()
+ */
+unsigned int host_n_move( int const niter, double const dt, double const dx ) {
+    unsigned int n = 0;
+    for( int it = 1; it <= niter; it++ ) if ( it * dt > dx * ( n + 1 ) ) n++;
+    return n;
+}
 
 /**
  * @brief Runs a 2 species thermal plasma with the given boundaries and checks
@@ -4039,6 +4051,16 @@ struct species_config {
  *          (with image charges on the wall nodes); nodes near open
  *          boundaries are skipped. The device charge deposit is compared
  *          with a host deposit.
+ * 
+ *          With a moving window (`c.mov_window`) the electrons have a small
+ *          temperature and a negative x drift, so that particles injected
+ *          in the rightmost cell never leave through the upper x edge
+ *          before the next window move (the injected electron / ion pairs
+ *          are neutral, so Gauss's law then also holds on the injected
+ *          layer). The Gauss's law residual must remain small on all nodes
+ *          except the open edge margins, which checks that the field, the
+ *          particle shift and the current deposit (on unshifted indices)
+ *          are kept in sync.
  */
 void test_species_config( uint3 const pdims, uint3 const tile_dims, uint3 const gdims,
     species_config const & c, double & max_gauss, double & max_rho )
@@ -4084,7 +4106,11 @@ void test_species_config( uint3 const pdims, uint3 const tile_dims, uint3 const 
     cur.set_bc( cb );
 
     em3d::species elec( "electrons", -1.0, make_uint3( 1, 2, 1 ) );
-    elec.set_udist( em3d::udist::thermal( make_float3( 0.3, 0.25, 0.35 ), make_float3( 0.1, -0.05, 0.08 ) ) );
+    if ( c.mov_window ) {
+        elec.set_udist( em3d::udist::thermal( make_float3( 0.05, 0.05, 0.05 ), make_float3( -0.1, 0.05, 0.05 ) ) );
+    } else {
+        elec.set_udist( em3d::udist::thermal( make_float3( 0.3, 0.25, 0.35 ), make_float3( 0.1, -0.05, 0.08 ) ) );
+    }
     elec.set_bc( sb );
     elec.initialize( box, ntiles, tile_dims, dt, 0, parallel );
 
@@ -4092,6 +4118,13 @@ void test_species_config( uint3 const pdims, uint3 const tile_dims, uint3 const 
     ions.set_udist( em3d::udist::thermal( make_float3( 0.1, 0.1, 0.1 ) ) );
     ions.set_bc( sb );
     ions.initialize( box, ntiles, tile_dims, dt, 1, parallel );
+
+    if ( c.mov_window ) {
+        emf.set_moving_window();
+        cur.set_moving_window();
+        elec.set_moving_window();
+        ions.set_moving_window();
+    }
 
     // Charge grid
     bounds_3d<unsigned int> const gc( bounds<unsigned int>( 0, 1 ), bounds<unsigned int>( 0, 1 ), bounds<unsigned int>( 0, 1 ) );
@@ -4116,11 +4149,16 @@ void test_species_config( uint3 const pdims, uint3 const tile_dims, uint3 const 
         return f;
     };
 
-    int const niter = 8;
+    int const niter = c.mov_window ? 24 : 8;
     for( int it = 0; it < niter; it++ ) {
         cur.zero();
-        elec.advance( emf, cur );
-        ions.advance( emf, cur );
+        if ( c.mov_window ) {
+            elec.advance_mov_window( emf, cur );
+            ions.advance_mov_window( emf, cur );
+        } else {
+            elec.advance( emf, cur );
+            ions.advance( emf, cur );
+        }
         cur.advance();
         emf.advance( cur );
 
@@ -4135,7 +4173,7 @@ void test_species_config( uint3 const pdims, uint3 const tile_dims, uint3 const 
             CHECK( bad == 0, "%s: %s, %zu invalid particle positions (it %d)", c.name, sp -> name.c_str(), bad, it );
         }
 
-        if ( it != 2 && it != niter - 1 ) continue;
+        if ( it != 2 && it != niter - 1 && ! ( c.mov_window && it % 6 == 5 ) ) continue;
 
         // Host charge density (all nodes 0..n)
         global3 rho( gdims );
@@ -4209,7 +4247,16 @@ void test_species_config( uint3 const pdims, uint3 const tile_dims, uint3 const 
 
     // Number of particles
     uint64_t const np1 = elec.global_np( true ) + ions.global_np( true );
-    if ( has_open ) {
+    if ( c.mov_window ) {
+        // All objects moved the window the same number of times
+        unsigned int const nm = host_n_move( niter, dt, dxv[0] );
+        CHECK( nm > 0, "%s: no window moves", c.name );
+        unsigned int const got[4] = { emf.get_moving_window().n_move(), cur.get_moving_window().n_move(),
+            elec.get_moving_window().n_move(), ions.get_moving_window().n_move() };
+        CHECK( got[0] == nm && got[1] == nm && got[2] == nm && got[3] == nm,
+            "%s: window moves emf %u, current %u, electrons %u, ions %u, expected %u",
+            c.name, got[0], got[1], got[2], got[3], nm );
+    } else if ( has_open ) {
         CHECK( np1 <= np0, "%s: number of particles increased", c.name );
     } else {
         CHECK( np1 == np0, "%s: number of particles changed (%llu -> %llu)", c.name, (unsigned long long) np0, (unsigned long long) np1 );
@@ -4233,6 +4280,7 @@ int test_species() {
         { "x pmc/pec, y pec/pmc, z pec/pmc",  { { 2, 1 }, { 1, 2 }, { 1, 2 } } },
         { "x open, y per, z pec",             { { 3, 3 }, { 0, 0 }, { 1, 1 } } },
         { "x per, y pmc/open, z open/pec",    { { 0, 0 }, { 2, 3 }, { 3, 1 } } },
+        { "x mov. window, y per, z pec",      { { 3, 3 }, { 0, 0 }, { 1, 1 } }, true },
     };
 
     for( auto const & c : configs ) {
@@ -4500,6 +4548,228 @@ int test_plasma_osc() {
     return test_result( __func__, nconfig );
 }
 
+/**
+ * @brief Tests the EM field moving window
+ * 
+ * @details A gaussian laser pulse is launched in a moving window box and in a
+ *          static box extending past the final position of the window. Both
+ *          use open (none) x boundaries, and the pulse never reaches the x
+ *          edges. At several times, the window field at cell i must match
+ *          the static box field at cell i + n_move (all components, interior
+ *          cells, except for a margin near the window x edges, see below).
+ *          Away from the margins the fields are bit-identical (on the
+ *          emulator), the tolerance allows for small differences from the
+ *          static box upper x edge. The number of window moves is checked
+ *          against the host value.
+ */
+int test_mov_window_emf() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    using bc = em3d::emf::bc;
+    uint3  const tile_dims = make_uint3( 4, 4, 4 );
+    uint3  const gdims     = make_uint3( 32, 12, 12 );
+    int    const nmove_max = 24;
+    uint3  const sdims     = make_uint3( gdims.x + nmove_max, gdims.y, gdims.z );
+    float3 const dx        = make_float3( 0.25, 0.5, 0.5 );
+    double const dt        = 0.9 * em3d::emf::courant( dx );
+    // Number of iterations, n_move <= nmove_max
+    int    const niter     = nmove_max * dx.x / dt;
+    // The window lower x edge drops a low amplitude (~1e-2) trailing field,
+    // the error from this propagates into the window at (1 - dt/dx) cells
+    // per iteration with decreasing amplitude
+    int    const margin_lo = 6;
+    int    const margin_hi = 2;
+
+    em3d::emf::bc_type eb;
+    eb.x.lower = bc::none;     eb.x.upper = bc::none;
+    eb.y.lower = bc::pec;      eb.y.upper = bc::pec;
+    eb.z.lower = bc::periodic; eb.z.upper = bc::periodic;
+
+    em3d::laser::gaussian laser;
+    laser.start  = 6.0;
+    laser.fwhm   = 1.5;
+    laser.a0     = 1.0;
+    laser.omega0 = 4.0;
+    laser.W0     = 1.0;
+    laser.focus  = 7.0;
+    laser.axis   = make_float2( 3.0, 3.0 );
+    laser.polarization = 0.3;
+
+    double max_err = 0;
+    for_all_partitions( [&]( uint3 const dims ) {
+        if ( gdims.x / tile_dims.x < dims.x || gdims.y / tile_dims.y < dims.y || gdims.z / tile_dims.z < dims.z ) return;
+
+        mpi::cart3d parallel( dims, make_int3( 0, 0, 1 ) );
+
+        // Moving window
+        uint3  const wtiles = gdims / tile_dims;
+        float3 const wbox   = make_float3( dx.x * gdims.x, dx.y * gdims.y, dx.z * gdims.z );
+        em3d::emf win( wtiles, tile_dims, wbox, dt, parallel );
+        win.set_bc( eb );
+        win.set_moving_window();
+        laser.add( win );
+
+        // Static box
+        uint3  const stiles = sdims / tile_dims;
+        float3 const sbox   = make_float3( dx.x * sdims.x, dx.y * sdims.y, dx.z * sdims.z );
+        em3d::emf sta( stiles, tile_dims, sbox, dt, parallel );
+        sta.set_bc( eb );
+        laser.add( sta );
+
+        double err = 0;
+        int ncheck = 0;
+        for( int it = 1; it <= niter; it++ ) {
+            win.advance();
+            sta.advance();
+            if ( it != niter / 3 && it != ( 2 * niter ) / 3 && it != niter ) continue;
+
+            int const nm = win.get_moving_window().n_move();
+            for( int q = 0; q < 2; q++ ) {
+                global3 W = gather_global( q ? * win.B : * win.E, parallel.get_comm() );
+                global3 S = gather_global( q ? * sta.B : * sta.E, parallel.get_comm() );
+                double fmax = 1e-30, e = 0;
+                for( int k = 0; k < (int) gdims.z; k++ ) for( int j = 0; j < (int) gdims.y; j++ )
+                for( int i = margin_lo; i < (int) gdims.x - margin_hi; i++ ) {
+                    for( int a = 0; a < 3; a++ ) {
+                        fmax = std::max( fmax, std::abs( S.at( a, i + nm, j, k ) ) );
+                        e = std::max( e, std::abs( W.at( a, i, j, k ) - S.at( a, i + nm, j, k ) ) );
+                    }
+                }
+                err = std::max( err, e / fmax );
+            }
+            ncheck++;
+        }
+
+        unsigned int const nm = host_n_move( niter, dt, dx.x );
+        CHECK( win.get_moving_window().n_move() == nm, "%u window moves, expected %u (pdims %u,%u,%u)",
+            win.get_moving_window().n_move(), nm, dims.x, dims.y, dims.z );
+        CHECK( nm > nmove_max / 2, "too few window moves (%u)", nm );
+        CHECK( ncheck == 3, "%d checks, expected 3", ncheck );
+        CHECK( err < 1e-5, "window / static box rel. difference %g (pdims %u,%u,%u)", err, dims.x, dims.y, dims.z );
+        max_err = std::max( max_err, err );
+        nconfig++;
+    });
+    if ( mpi::rank() == 0 ) printf( "  %d iterations, max. rel. difference %.2e\n", niter, max_err );
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Tests particle injection and removal with a moving window
+ * 
+ * @details Cold (u = 0) particles, zero fields, density step / slab along x
+ *          with edges inside the cells (so that only some of the particles
+ *          in that cell are injected). The window moves through the
+ *          profile: particles leaving through the lower x edge are removed,
+ *          new particles are injected in the rightmost cell layer. After
+ *          every iteration all particles must be on their lattice positions,
+ *          inside the profile (in lab frame coordinates), and stored in the
+ *          correct tile; there must be no duplicates and the total number of
+ *          particles must match the number of lattice positions inside the
+ *          profile and the window.
+ */
+int test_mov_window_inj() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint3  const tile_dims = make_uint3( 4, 4, 4 );
+    uint3  const gdims     = make_uint3( 16, 8, 8 );
+    uint3  const ntiles    = gdims / tile_dims;
+    uint3  const ppc       = make_uint3( 4, 2, 1 );
+    double const dxv[3]    = { 0.5, 0.4, 0.45 };
+    float3 const box       = make_float3( dxv[0] * gdims.x, dxv[1] * gdims.y, dxv[2] * gdims.z );
+    double const dt        = 0.24;
+    int    const niter     = 75;
+
+    struct pconf { char const * name; double a, b; std::unique_ptr<em3d::density::profile> p; };
+    std::vector<pconf> profiles;
+    // Profile edges are 0.025 cells from the nearest lattice position
+    profiles.push_back( pconf{ "step x 10.3", 10.3, 1e30,
+        std::make_unique<em3d::density::step>( coord::cart3d::x, 1.0, 10.3 ) } );
+    profiles.push_back( pconf{ "slab x [3.3,12.7)", 3.3, 12.7,
+        std::make_unique<em3d::density::slab>( coord::cart3d::x, 1.0, 3.3, 12.7 ) } );
+
+    // Lattice positions (cell units, relative to the cell center)
+    auto lattice = []( unsigned n, float x, int & idx ) {
+        for( unsigned i = 0; i < n; i++ ) {
+            if ( std::abs( x - ( ( i + 0.5 ) / n - 0.5 ) ) < 1e-6 ) { idx = i; return true; }
+        }
+        return false;
+    };
+
+    for( auto const & prof : profiles ) {
+        int n = 0;
+        for_all_partitions( [&]( uint3 const dims ) {
+            if ( ntiles.x < dims.x || ntiles.y < dims.y || ntiles.z < dims.z ) return;
+
+            mpi::cart3d parallel( dims, make_int3( 0, 1, 0 ) );
+            em3d::emf emf( ntiles, tile_dims, box, dt, parallel );
+            em3d::current cur( ntiles, tile_dims, box, dt, parallel );
+
+            em3d::species s( "electrons", -1.0, ppc );
+            s.set_density( * prof.p );
+            s.initialize( box, ntiles, tile_dims, dt, 0, parallel );
+            s.set_moving_window();
+
+            uint3 const gn = s.get_particles().get_global_ntiles();
+            size_t bad_pos = 0, bad_prof = 0, bad_tile = 0, dup = 0, bad_np = 0;
+            for( int it = 0; it <= niter; it++ ) {
+                if ( it > 0 ) {
+                    cur.zero();
+                    s.advance_mov_window( emf, cur );
+                }
+                int const nm = s.get_moving_window().n_move();
+
+                // Check local particles
+                std::vector<uint64_t> keys;
+                for( auto const & h : host_particles( s.get_particles() ) ) {
+                    int const g[3] = { h.gtile % (int) gn.x, ( h.gtile / (int) gn.x ) % (int) gn.y, h.gtile / (int)( gn.x * gn.y ) };
+                    int const td[3] = { (int) tile_dims.x, (int) tile_dims.y, (int) tile_dims.z };
+                    for( int a = 0; a < 3; a++ ) {
+                        int const q = h.cell[a] - g[a] * td[a];
+                        bad_tile += ( q < 0 || q >= td[a] );
+                    }
+                    int ix, iy, iz;
+                    if ( ! lattice( ppc.x, h.x.x, ix ) || ! lattice( ppc.y, h.x.y, iy ) || ! lattice( ppc.z, h.x.z, iz ) ) {
+                        bad_pos++; continue;
+                    }
+                    // Lab frame position (cell units)
+                    double const X = nm + h.X(0);
+                    bad_prof += ( X < prof.a / dxv[0] || X >= prof.b / dxv[0] || h.cell[0] < 0 || h.cell[0] >= (int) gdims.x );
+                    uint64_t const lab = nm + h.cell[0];
+                    keys.push_back( ( ( ( ( lab * gdims.y + h.cell[1] ) * gdims.z + h.cell[2] ) * ppc.x + ix ) * ppc.y + iy ) * ppc.z + iz );
+                }
+                std::sort( keys.begin(), keys.end() );
+                dup += keys.size() - ( std::unique( keys.begin(), keys.end() ) - keys.begin() );
+
+                // Expected number of particles
+                uint64_t np = 0;
+                for( int c = nm; c < nm + (int) gdims.x; c++ ) for( unsigned i = 0; i < ppc.x; i++ ) {
+                    double const X = c + ( i + 0.5 ) / ppc.x;
+                    np += ( X >= prof.a / dxv[0] && X < prof.b / dxv[0] );
+                }
+                np *= (uint64_t) gdims.y * gdims.z * ppc.y * ppc.z;
+                bad_np += ( s.global_np( true ) != np );
+            }
+
+            size_t cnt[5] = { bad_pos, bad_prof, bad_tile, dup, bad_np };
+            MPI_Allreduce( MPI_IN_PLACE, cnt, 5, MPI_UNSIGNED_LONG, MPI_SUM, parallel.get_comm() );
+            CHECK( cnt[0] + cnt[1] + cnt[2] + cnt[3] + cnt[4] == 0,
+                "%s: %zu off lattice, %zu outside profile, %zu wrong tile, %zu duplicates, %zu wrong counts (pdims %u,%u,%u)",
+                prof.name, cnt[0], cnt[1], cnt[2], cnt[3], cnt[4], dims.x, dims.y, dims.z );
+            unsigned int const nm = host_n_move( niter, dt, dxv[0] );
+            CHECK( s.get_moving_window().n_move() == nm, "%s: %u window moves, expected %u",
+                prof.name, s.get_moving_window().n_move(), nm );
+            n++;
+        });
+        if ( mpi::rank() == 0 ) printf( "  %-20s %3d configurations, %u window moves\n", prof.name, n, host_n_move( niter, dt, dxv[0] ) );
+        nconfig += n;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
 int main( int argc, char *argv[] ) {
 
     // Initialize the MPI environment
@@ -4528,6 +4798,8 @@ int main( int argc, char *argv[] ) {
     errors += test_reflect();
     errors += test_seg_count();
     errors += test_plasma_osc();
+    errors += test_mov_window_emf();
+    errors += test_mov_window_inj();
 
     if ( mpi::root() ) {
         std::cout << ansi::bold << ( errors ? ansi::red + "Some tests failed" : ansi::green + "All tests passed" )

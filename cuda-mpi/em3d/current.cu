@@ -267,6 +267,12 @@ void current::advance() {
 
     // Advance iteration count
     iter++;
+
+    // Move simulation window if needed. The current grid holds no data across
+    // iterations (it is zeroed before deposition), only the window position
+    // needs updating
+    if ( mov_window.needs_move( iter * dt ) )
+        mov_window.advance();
 }
 
 /**
@@ -299,8 +305,8 @@ void current::save( const fcomp::cart jc ) const {
     zdf::grid_axis axis[3];
     axis[0] = zdf::grid_axis {
         .name = (char *) "x",
-        .min = 0.0,
-        .max = box.x,
+        .min = mov_window.motion(),
+        .max = box.x + mov_window.motion(),
         .label = (char *) "x",
         .units = (char *) "c/\\omega_n"
     };

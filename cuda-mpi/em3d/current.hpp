@@ -8,6 +8,7 @@
 #include "parallel/partition.hpp"
 
 #include "filter.hpp"
+#include "moving_window.hpp"
 
 namespace em3d {
 
@@ -91,6 +92,9 @@ class current {
     /// @brief Iteration number
     int iter = 0;
 
+    /// @brief Moving window information
+    moving_window mov_window;
+
     /**
      * @brief Digital filter
      *
@@ -171,6 +175,12 @@ class current {
             if ( is_conducting( upper[i] ) && gc_upper[i] < 2 ) {
                 util::fatal( "PEC / PMC upper boundaries require at least 2 upper guard cells." );
             }
+        }
+
+        // The moving window requires open x boundaries
+        if ( mov_window.active() &&
+             ( test_bc.x.lower != current::bc::none || test_bc.x.upper != current::bc::none ) ) {
+            util::fatal( "With a moving window both x boundaries must be current::bc::none." );
         }
     }
 
@@ -254,6 +264,39 @@ class current {
         if ( ! part.on_edge( coord::cart3d::z, edge::lower ) ) local_bc.z.lower = current::bc::none;
         if ( ! part.on_edge( coord::cart3d::z, edge::upper ) ) local_bc.z.upper = current::bc::none;
     }
+
+    /**
+     * @brief Turns on the moving window algorithm
+     *
+     * Sets both x boundaries to current::bc::none. Can only be called before
+     * the simulation has started (iter = 0); calls util::fatal() otherwise or
+     * if the x boundaries are periodic.
+     */
+    void set_moving_window() {
+        if ( iter != 0 ) {
+            util::fatal( "set_moving_window() called with iter != 0" );
+        }
+
+        // Use the global values, local values may have been reset on internal ranks
+        if ( global_bc.x.lower == current::bc::periodic ) {
+            util::fatal( "Unable to set_moving_window() with periodic x boundaries" );
+        }
+
+        // Turn moving window on
+        mov_window.init( box.x, J -> get_global_dims().x );
+
+        // Correct boundary conditions
+        auto new_bc = global_bc;
+        new_bc.x.lower = new_bc.x.upper = current::bc::none;
+        set_bc( new_bc );
+    }
+
+    /**
+     * @brief Get the moving window object
+     *
+     * @return moving_window const&
+     */
+    moving_window const & get_moving_window() const noexcept { return mov_window; }
 
     /**
      * @brief Replace the digital filter
