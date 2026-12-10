@@ -76,7 +76,7 @@ CFLAGS   += $(INCLUDES)
 # --------------------------------------------------------------------------- #
 
 # Physics classes (added in the following steps)
-SOURCE = charge.cu current.cu
+SOURCE = charge.cu current.cu emf.cu laser.cu
 
 # Simulation driver (added in a later step)
 MAIN = main.cu

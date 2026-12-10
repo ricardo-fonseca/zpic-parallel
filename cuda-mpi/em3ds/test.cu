@@ -2,8 +2,9 @@
  * @file test.cu
  * @brief em3ds unit tests (built with `make test`)
  *
- * @note Steps 1 (3D FFTs) and 2 (charge, current, lowpass filter). The
- *       FFTs use the cuFFTMp built-in slab
+ * @note Steps 1 (3D FFTs), 2 (charge, current, lowpass filter) and 3
+ *       (PSATD field solver, laser pulses). The FFTs use the cuFFTMp
+ *       built-in slab
  *       distributions, so the parallel partition must be (1, 1, P): the
  *       tests run on that partition for the number of MPI processes. Run
  *       with e.g.
@@ -35,6 +36,8 @@
 #include "filter.cuh"
 #include "charge.hpp"
 #include "current.hpp"
+#include "emf.hpp"
+#include "laser.hpp"
 
 #include <type_traits>
 
@@ -863,6 +866,510 @@ int test_current() {
     return test_result( __func__, nconfig );
 }
 
+/// @brief Simple double precision 3D vector for analytic field values
+struct dvec3 {
+    double x, y, z;
+    dvec3 operator+( dvec3 const b ) const { return { x + b.x, y + b.y, z + b.z }; }
+    dvec3 operator-( dvec3 const b ) const { return { x - b.x, y - b.y, z - b.z }; }
+    dvec3 operator*( double const a ) const { return { a * x, a * y, a * z }; }
+    double dot( dvec3 const b ) const { return x * b.x + y * b.y + z * b.z; }
+    dvec3 cross( dvec3 const b ) const { return { y * b.z - z * b.y, z * b.x - x * b.z, x * b.y - y * b.x }; }
+    double norm() const { return std::sqrt( dot( *this ) ); }
+};
+
+/// @brief Max. absolute difference between a float3 and a dvec3
+double maxdiff( float3 const a, dvec3 const b ) {
+    return std::max( { std::abs( a.x - b.x ), std::abs( a.y - b.y ), std::abs( a.z - b.z ) } );
+}
+
+/**
+ * @brief Field test configuration: grid, cell size and time step
+ *
+ * @note Uses the FFT test grids with a non-cubic cell
+ */
+struct emf_setup {
+    uint3 g;
+    float3 dx;
+    float3 box;
+    double dt;
+
+    emf_setup( fft_config const & cfg ) : g( cfg.gdims() ),
+        dx( make_float3( 0.1f, 0.12f, 0.15f ) ),
+        box( make_float3( g.x * dx.x, g.y * dx.y, g.z * dx.z ) ),
+        dt( 0.05 ) {}
+
+    /// @brief Position of global cell (i,j,k)
+    dvec3 pos( int i, int j, int k ) const { return { i * (double) dx.x, j * (double) dx.y, k * (double) dx.z }; }
+
+    /// @brief Wavevector of mode m
+    dvec3 kvec( int3 const m ) const {
+        return { 2 * M_PI * m.x / box.x, 2 * M_PI * m.y / box.y, 2 * M_PI * m.z / box.z };
+    }
+};
+
+/// @brief Vacuum EM wave: E = e0 cos( k.x - w t + phi ), B = k^ x E
+struct em_wave {
+    dvec3 k, e0;
+    double phi;
+    dvec3 E( dvec3 const x, double const t ) const { return e0 * std::cos( k.dot( x ) - k.norm() * t + phi ); }
+    dvec3 B( dvec3 const x, double const t ) const { return k.cross( e0 ) * ( std::cos( k.dot( x ) - k.norm() * t + phi ) / k.norm() ); }
+};
+
+/**
+ * @brief Test vacuum waves for a given setup (2 waves with different
+ *        directions / polarizations)
+ */
+std::vector<em_wave> test_waves( emf_setup const & s ) {
+    std::vector<em_wave> w;
+    dvec3 const k1 = s.kvec( make_int3( 1, 2, -1 ) );
+    dvec3 const k2 = s.kvec( make_int3( 2, -1, 1 ) );
+    dvec3 const e1 = k1.cross( { 0, 0, 1 } ); 
+    dvec3 const e2 = k2.cross( { 1, 0, 0 } );
+    w.push_back( { k1, e1 * ( 1.0 / e1.norm() ), 0.3 } );
+    w.push_back( { k2, e2 * ( 0.5 / e2.norm() ), -1.1 } );
+    return w;
+}
+
+/**
+ * @brief Tests the PSATD field advance in vacuum (em3ds::emf::advance())
+ *
+ * @details Two plane EM waves (different directions and polarizations,
+ *          non-cubic cells) are set in real space and transformed into the
+ *          k-space field state; after N iterations the real space E and B
+ *          fields must match the analytic solution (PSATD is exact in
+ *          vacuum), and the field energy (per component) must match the
+ *          analytic value.
+ */
+int test_emf_vacuum() {
+    test_header( __func__ );
+    int nconfig = 0;
+    unsigned const P = mpi::size();
+
+    for( auto const & cfg : fft_configs ) {
+        if ( ! cfg.valid( P ) ) continue;
+        mpi::cart3d part( make_uint3( 1, 1, P ) );
+        emf_setup const s( cfg );
+        auto const waves = test_waves( s );
+
+        em3ds::emf emf( cfg.ntiles, cfg.tile_dims, s.box, s.dt, part );
+
+        // Initial fields (t = 0), set in k-space
+        fill_all( *emf.E, [&]( int i, int j, int k, bool ) {
+            dvec3 v{0,0,0}; for( auto const & w : waves ) v = v + w.E( s.pos( i, j, k ), 0 );
+            return make_float3( v.x, v.y, v.z );
+        });
+        fill_all( *emf.B, [&]( int i, int j, int k, bool ) {
+            dvec3 v{0,0,0}; for( auto const & w : waves ) v = v + w.B( s.pos( i, j, k ), 0 );
+            return make_float3( v.x, v.y, v.z );
+        });
+        {
+            grid::fft::r2c_plan3d fwd( *emf.E );
+            fwd.transform( *emf.fEt, *emf.E );
+            fwd.transform( *emf.fB,  *emf.B );
+        }
+
+        int const N = 10;
+        for( int n = 0; n < N; n++ ) emf.advance();
+        CHECK( emf.get_iter() == N, "iteration number" );
+
+        double const t = N * s.dt;
+        double errE = 0, errB = 0;
+        visit_inner( *emf.E, [&]( float3 v, int i, int j, int k ) {
+            dvec3 ex{0,0,0}; for( auto const & w : waves ) ex = ex + w.E( s.pos( i, j, k ), t );
+            errE = std::max( errE, maxdiff( v, ex ) );
+        });
+        visit_inner( *emf.B, [&]( float3 v, int i, int j, int k ) {
+            dvec3 ex{0,0,0}; for( auto const & w : waves ) ex = ex + w.B( s.pos( i, j, k ), t );
+            errB = std::max( errB, maxdiff( v, ex ) );
+        });
+        CHECK( errE < 5e-5, "vacuum: E max. error %g, dims %u,%u,%u", errE, s.g.x, s.g.y, s.g.z );
+        CHECK( errB < 5e-5, "vacuum: B max. error %g, dims %u,%u,%u", errB, s.g.x, s.g.y, s.g.z );
+
+        // Field energy: each wave contributes 1/4 e0_c^2 V per component
+        double3 eneE, eneB;
+        emf.get_energy( eneE, eneB );
+        double const V = (double) s.box.x * s.box.y * s.box.z;
+        dvec3 exE{0,0,0}, exB{0,0,0};
+        for( auto const & w : waves ) {
+            dvec3 const e = w.e0, b = w.k.cross( w.e0 ) * ( 1.0 / w.k.norm() );
+            exE = exE + dvec3{ e.x * e.x, e.y * e.y, e.z * e.z } * ( 0.25 * V );
+            exB = exB + dvec3{ b.x * b.x, b.y * b.y, b.z * b.z } * ( 0.25 * V );
+        }
+        double const etot = exE.x + exE.y + exE.z;
+        double const eerr = std::max( { std::abs( eneE.x - exE.x ), std::abs( eneE.y - exE.y ), std::abs( eneE.z - exE.z ),
+                                        std::abs( eneB.x - exB.x ), std::abs( eneB.y - exB.y ), std::abs( eneB.z - exB.z ) } );
+        CHECK( eerr < 1e-5 * etot, "vacuum: field energy error %g (total E energy %g)", eerr, etot );
+
+        nconfig++;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Tests the PSATD field advance with a constant current
+ *        (em3ds::emf::advance( current, charge ))
+ *
+ * @details Starting from zero fields, the current
+ *          J = ( j0 + jl k^ ) cos( k.x ) + J_0 (j0 perpendicular to k, J_0
+ *          uniform) is kept constant. The PSATD solution is exact:
+ *          E = - j0 cos( k.x ) sin( w t ) / w,
+ *          B = - ( 1 - cos( w t ) ) / k^2 ( k x j0 ) sin( k.x ),
+ *          i.e. the longitudinal and uniform ( k = 0 ) parts of J must have
+ *          no effect (zero charge).
+ */
+int test_emf_current() {
+    test_header( __func__ );
+    int nconfig = 0;
+    unsigned const P = mpi::size();
+
+    for( auto const & cfg : fft_configs ) {
+        if ( ! cfg.valid( P ) ) continue;
+        mpi::cart3d part( make_uint3( 1, 1, P ) );
+        emf_setup const s( cfg );
+
+        em3ds::emf emf( cfg.ntiles, cfg.tile_dims, s.box, s.dt, part );
+        em3ds::current current( cfg.ntiles, cfg.tile_dims, s.box, s.dt, part );
+        em3ds::charge charge( cfg.ntiles, cfg.tile_dims, s.box, s.dt, part );
+        current.set_filter( em3ds::filter::none() );
+
+        dvec3 const k = s.kvec( make_int3( 1, -1, 2 ) );
+        dvec3 const kn = k * ( 1.0 / k.norm() );
+        dvec3 j0 = k.cross( { 0.3, 1, 0 } ); j0 = j0 * ( 0.8 / j0.norm() );
+        dvec3 const jl = kn * 0.6;
+        dvec3 const J0 = { 0.3, -0.2, 0.1 };
+
+        fill_all( *current.J, [&]( int i, int j, int kk, bool inner ) {
+            if ( ! inner ) return make_float3( 0, 0, 0 );
+            dvec3 const v = ( j0 + jl ) * std::cos( k.dot( s.pos( i, j, kk ) ) ) + J0;
+            return make_float3( v.x, v.y, v.z );
+        });
+        current.advance();
+        charge.advance();
+
+        int const N = 10;
+        for( int n = 0; n < N; n++ ) emf.advance( current, charge );
+
+        double const t = N * s.dt, w = k.norm();
+        double errE = 0, errB = 0;
+        visit_inner( *emf.E, [&]( float3 v, int i, int j, int kk ) {
+            dvec3 const ex = j0 * ( - std::cos( k.dot( s.pos( i, j, kk ) ) ) * std::sin( w * t ) / w );
+            errE = std::max( errE, maxdiff( v, ex ) );
+        });
+        visit_inner( *emf.B, [&]( float3 v, int i, int j, int kk ) {
+            dvec3 const ex = k.cross( j0 ) * ( - ( 1 - std::cos( w * t ) ) / ( w * w ) * std::sin( k.dot( s.pos( i, j, kk ) ) ) );
+            errB = std::max( errB, maxdiff( v, ex ) );
+        });
+        CHECK( errE < 5e-5, "current: E max. error %g, dims %u,%u,%u", errE, s.g.x, s.g.y, s.g.z );
+        CHECK( errB < 5e-5, "current: B max. error %g, dims %u,%u,%u", errB, s.g.x, s.g.y, s.g.z );
+
+        nconfig++;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Tests the longitudinal E field from the charge density (Gauss's law,
+ *        em3ds::emf::advance( current, charge ))
+ *
+ * @details With zero current and fields, rho = sum rho_m cos( k_m.x + phi_m )
+ *          + rho_0 must give E = sum rho_m k_m sin( k_m.x + phi_m ) / k_m^2
+ *          (the uniform part has no field) and B = 0.
+ */
+int test_emf_gauss() {
+    test_header( __func__ );
+    int nconfig = 0;
+    unsigned const P = mpi::size();
+
+    for( auto const & cfg : fft_configs ) {
+        if ( ! cfg.valid( P ) ) continue;
+        mpi::cart3d part( make_uint3( 1, 1, P ) );
+        emf_setup const s( cfg );
+
+        em3ds::emf emf( cfg.ntiles, cfg.tile_dims, s.box, s.dt, part );
+        em3ds::current current( cfg.ntiles, cfg.tile_dims, s.box, s.dt, part );
+        em3ds::charge charge( cfg.ntiles, cfg.tile_dims, s.box, s.dt, part );
+        charge.set_filter( em3ds::filter::none() );
+
+        struct rmode { dvec3 k; double a, phi; };
+        std::vector<rmode> const modes = {
+            { s.kvec( make_int3( 1, 0, 0 ) ),  1.0,  0.2 },
+            { s.kvec( make_int3( 0, 1, -2 ) ), 0.5, -0.7 },
+            { s.kvec( make_int3( 2, -1, 1 ) ), 0.3,  1.3 },
+        };
+        double const rho0 = 0.7;
+
+        fill_all( *charge.rho, [&]( int i, int j, int k, bool inner ) {
+            if ( ! inner ) return 0.0f;
+            double v = rho0;
+            for( auto const & m : modes ) v += m.a * std::cos( m.k.dot( s.pos( i, j, k ) ) + m.phi );
+            return (float) v;
+        });
+        current.advance();
+        charge.advance();
+        emf.advance( current, charge );
+
+        double errE = 0, errB = 0;
+        visit_inner( *emf.E, [&]( float3 v, int i, int j, int k ) {
+            dvec3 ex{0,0,0};
+            for( auto const & m : modes ) ex = ex + m.k * ( m.a * std::sin( m.k.dot( s.pos( i, j, k ) ) + m.phi ) / m.k.dot( m.k ) );
+            errE = std::max( errE, maxdiff( v, ex ) );
+        });
+        visit_inner( *emf.B, [&]( float3 v, int, int, int ) {
+            errB = std::max( errB, maxdiff( v, { 0, 0, 0 } ) );
+        });
+        CHECK( errE < 1e-5, "gauss: E max. error %g, dims %u,%u,%u", errE, s.g.x, s.g.y, s.g.z );
+        CHECK( errB == 0, "gauss: B max. error %g", errB );
+
+        nconfig++;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Laser test configuration (long box along x)
+ */
+static const fft_config laser_config = { make_uint3( 16, 3, 12 ), make_uint3( 4, 4, 3 ) }; // 64 x 12 x 36
+
+/**
+ * @brief Copies the interior of a local vector grid to a host array indexed
+ *        by ( k - kstart, j, i ) (x varying fastest)
+ */
+std::vector<float3> local_array( grid::tiled3d_vec3<float> & g ) {
+    uint3 const ld = g.get_local_dims();
+    int const k0 = g.get_local_tile_start().z * g.tile_dims.z;
+    std::vector<float3> h( (size_t) ld.x * ld.y * ld.z );
+    visit_inner( g, [&]( float3 v, int i, int j, int k ) {
+        h[ ( (size_t) ( k - k0 ) * ld.y + j ) * ld.x + i ] = v;
+    });
+    return h;
+}
+
+/**
+ * @brief Tests the plane wave laser (em3ds::laser::plane_wave)
+ *
+ * @details After laser::pulse::add() (default lowpass filter) the fields
+ *          must match the analytic pulse (E_x = B_x = 0), and the
+ *          k-space field state must hold the same fields. The pulse
+ *          propagates along +x: after N iterations with
+ *          N dt = 10 dx the fields must be the initial fields shifted by
+ *          10 cells, and the field energy must be conserved.
+ */
+int test_laser_plane() {
+    test_header( __func__ );
+    int nconfig = 0;
+    unsigned const P = mpi::size();
+
+    auto const & cfg = laser_config;
+    if ( cfg.valid( P ) ) {
+        mpi::cart3d part( make_uint3( 1, 1, P ) );
+        uint3 const g = cfg.gdims();
+        float3 const dx = make_float3( 0.1f, 0.2f, 0.2f );
+        float3 const box = make_float3( g.x * dx.x, g.y * dx.y, g.z * dx.z );
+        double const dt = 0.05;
+
+        em3ds::emf emf( cfg.ntiles, cfg.tile_dims, box, dt, part );
+
+        em3ds::laser::plane_wave laser;
+        laser.start = 4.0;
+        laser.fwhm = 1.5;
+        laser.a0 = 0.1;
+        laser.omega0 = 2 * M_PI;
+        laser.polarization = M_PI / 6;
+        CHECK( laser.add( emf ) == 0, "laser::add() failed" );
+
+        // Analytic pulse
+        double const amp = laser.omega0 * laser.a0;
+        double const cp = std::cos( laser.polarization ), sp = std::sin( laser.polarization );
+        auto env = [&]( double x ) {
+            double const st = laser.start, r = laser.fwhm;
+            if ( x > st ) return 0.0;
+            if ( x > st - r ) { double e = std::sin( M_PI_2 * ( x - st ) / r ); return e * e; }
+            if ( x > st - 2 * r ) { double e = std::sin( M_PI_2 * ( x - ( st - 2 * r ) ) / r ); return e * e; }
+            return 0.0;
+        };
+        double errE = 0, errB = 0;
+        visit_inner( *emf.E, [&]( float3 v, int i, int, int ) {
+            double const x = i * (double) dx.x, f = amp * env( x ) * std::cos( laser.omega0 * x );
+            errE = std::max( errE, maxdiff( v, { 0, f * cp, f * sp } ) );
+        });
+        visit_inner( *emf.B, [&]( float3 v, int i, int, int ) {
+            double const x = i * (double) dx.x, f = amp * env( x ) * std::cos( laser.omega0 * x );
+            errB = std::max( errB, maxdiff( v, { 0, -f * sp, f * cp } ) );
+        });
+        CHECK( errE < 1e-3 * amp, "plane wave: E differs from analytic pulse by %g (amplitude %g)", errE, amp );
+        CHECK( errB < 1e-3 * amp, "plane wave: B differs from analytic pulse by %g (amplitude %g)", errB, amp );
+
+        auto const E0 = local_array( *emf.E ), B0 = local_array( *emf.B );
+        double3 eE0, eB0;
+        emf.get_energy( eE0, eB0 );
+
+        // k-space field state must hold the same fields
+        {
+            grid::tiled3d_vec3<float> tmp( cfg.ntiles, cfg.tile_dims, emf.E -> gc, part );
+            emf.fft_backward -> transform( tmp, *emf.fEt );
+            auto const T = local_array( tmp );
+            double err = 0;
+            for( size_t n = 0; n < T.size(); n++ ) err = std::max( err, maxdiff( T[n], { E0[n].x, E0[n].y, E0[n].z } ) );
+            CHECK( err < 1e-6, "plane wave: c2r( fEt ) differs from E by %g", err );
+        }
+
+        // Propagate 10 cells
+        int const N = 20;
+        for( int n = 0; n < N; n++ ) emf.advance();
+        int const shift = 10;
+
+        uint3 const ld = emf.E -> get_local_dims();
+        auto const E1 = local_array( *emf.E ), B1 = local_array( *emf.B );
+        double serr = 0;
+        for( unsigned k = 0; k < ld.z; k++ ) for( unsigned j = 0; j < ld.y; j++ ) for( unsigned i = 0; i < ld.x; i++ ) {
+            size_t const n1 = ( (size_t) k * ld.y + j ) * ld.x + i;
+            size_t const n0 = ( (size_t) k * ld.y + j ) * ld.x + ( i + ld.x - shift ) % ld.x;
+            serr = std::max( { serr, maxdiff( E1[n1], { E0[n0].x, E0[n0].y, E0[n0].z } ),
+                                     maxdiff( B1[n1], { B0[n0].x, B0[n0].y, B0[n0].z } ) } );
+        }
+        CHECK( serr < 2e-5, "plane wave: propagated pulse differs from shifted pulse by %g", serr );
+
+        double3 eE1, eB1;
+        emf.get_energy( eE1, eB1 );
+        double const e0 = eE0.x + eE0.y + eE0.z + eB0.x + eB0.y + eB0.z;
+        double const e1 = eE1.x + eE1.y + eE1.z + eB1.x + eB1.y + eB1.z;
+        CHECK( std::abs( e1 - e0 ) < 1e-5 * e0, "plane wave: energy %g -> %g", e0, e1 );
+        CHECK( e0 > 0, "plane wave: zero energy" );
+
+        nconfig++;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Tests the Gaussian laser (em3ds::laser::gaussian)
+ *
+ * @details With the filter disabled, after laser::pulse::add() the
+ *          transverse field components must match the analytic Gaussian
+ *          beam, except for the (small, x independent) kx = 0 plane
+ *          correction that makes the fields purely transverse, the
+ *          k-space fields must be divergence free for all modes (with the
+ *          x component zero for kx = 0), and the field energy must be
+ *          conserved over N iterations (the PSATD solver requires purely
+ *          transverse fEt / fB).
+ */
+int test_laser_gaussian() {
+    test_header( __func__ );
+    int nconfig = 0;
+    unsigned const P = mpi::size();
+
+    auto const & cfg = laser_config;
+    if ( cfg.valid( P ) ) {
+        mpi::cart3d part( make_uint3( 1, 1, P ) );
+        uint3 const g = cfg.gdims();
+        float3 const dx = make_float3( 0.1f, 0.2f, 0.2f );
+        float3 const box = make_float3( g.x * dx.x, g.y * dx.y, g.z * dx.z );
+        double const dt = 0.05;
+
+        em3ds::emf emf( cfg.ntiles, cfg.tile_dims, box, dt, part );
+
+        em3ds::laser::gaussian laser;
+        laser.start = 4.0;
+        laser.fwhm = 1.5;
+        laser.a0 = 0.1;
+        laser.omega0 = 2 * M_PI;
+        laser.polarization = M_PI / 4;
+        laser.W0 = 0.6;
+        laser.focus = 3.0;
+        laser.axis = make_float2( box.y / 2, box.z / 2 );
+        laser.filter = make_float3( 1, 1, 1 );
+        CHECK( laser.add( emf ) == 0, "laser::add() failed" );
+
+        // Analytic beam
+        double const amp = laser.omega0 * laser.a0;
+        double const cp = std::cos( laser.polarization ), sp = std::sin( laser.polarization );
+        auto fld = [&]( int i, int j, int k ) {
+            double const x = i * (double) dx.x, st = laser.start, r = laser.fwhm;
+            double env = 0;
+            if ( x > st ) env = 0;
+            else if ( x > st - r ) { double e = std::sin( M_PI_2 * ( x - st ) / r ); env = e * e; }
+            else if ( x > st - 2 * r ) { double e = std::sin( M_PI_2 * ( x - ( st - 2 * r ) ) / r ); env = e * e; }
+            double const ry = j * (double) dx.y - laser.axis.x, rz = k * (double) dx.z - laser.axis.y;
+            double const rho2 = ry * ry + rz * rz;
+            double const z = x - laser.focus, w0 = laser.W0, om = laser.omega0;
+            double const z0 = om * w0 * w0 / 2;
+            double const curv = 0.5 * rho2 * z / ( z0 * z0 + z * z );
+            double const rWl2 = z0 * z0 / ( z0 * z0 + z * z );
+            return amp * env * std::sqrt( rWl2 ) * std::exp( - rho2 * rWl2 / ( w0 * w0 ) ) *
+                   std::cos( om * ( z + curv ) - std::atan2( z, z0 ) );
+        };
+        // The difference to the analytic beam must come only from the kx = 0
+        // correction in lon_x(), i.e. it must not depend on x
+        double errE = 0, errB = 0, corr = 0;
+        {
+            uint3 const ld = emf.E -> get_local_dims();
+            int const k0 = emf.E -> get_local_tile_start().z * emf.E -> tile_dims.z;
+            auto const hE = local_array( *emf.E ), hB = local_array( *emf.B );
+            for( unsigned k = 0; k < ld.z; k++ ) for( unsigned j = 0; j < ld.y; j++ ) {
+                double dE[2] = {0,0}, dB[2] = {0,0};
+                for( unsigned i = 0; i < ld.x; i++ ) {
+                    size_t const n = ( (size_t) k * ld.y + j ) * ld.x + i;
+                    double const f = fld( i, j, k0 + k );
+                    double const e[2] = { hE[n].y - f * cp, hE[n].z - f * sp };
+                    double const b[2] = { hB[n].y + f * sp, hB[n].z - f * cp };
+                    for( int c = 0; c < 2; c++ ) {
+                        if ( i == 0 ) { dE[c] = e[c]; dB[c] = b[c]; }
+                        errE = std::max( errE, std::abs( e[c] - dE[c] ) );
+                        errB = std::max( errB, std::abs( b[c] - dB[c] ) );
+                        corr = std::max( { corr, std::abs( e[c] ), std::abs( b[c] ) } );
+                    }
+                }
+            }
+        }
+        CHECK( errE < 1e-5 * amp, "gaussian: E differs from analytic beam by %g (amplitude %g)", errE, amp );
+        CHECK( errB < 1e-5 * amp, "gaussian: B differs from analytic beam by %g (amplitude %g)", errB, amp );
+        CHECK( corr < 5e-3 * amp, "gaussian: kx = 0 correction too large (%g, amplitude %g)", corr, amp );
+
+        // Spectral divergence
+        float3 const dk = grid::fft::dk( box );
+        uint3 const kd = emf.fEt -> get_local_dims(), ks = emf.fEt -> get_local_start(), gk = emf.fEt -> get_global_dims();
+        double div = 0, ref = 0, fx0 = 0;
+        for( auto * f : { emf.fEt, emf.fB } ) {
+            auto const hx = to_host( f -> x(), f -> buffer_size() );
+            auto const hy = to_host( f -> y(), f -> buffer_size() );
+            auto const hz = to_host( f -> z(), f -> buffer_size() );
+            for( unsigned k = 0; k < kd.z; k++ ) for( unsigned j = 0; j < kd.y; j++ ) for( unsigned i = 0; i < kd.x; i++ ) {
+                size_t const idx = ( (size_t) k * kd.y + j ) * kd.x + i;
+                float3 const kv = grid::fft::k( make_int3( ks.x + i, ks.y + j, ks.z + k ), gk, dk );
+                std::complex<double> const fx( hx[idx].real(), hx[idx].imag() );
+                std::complex<double> const fy( hy[idx].real(), hy[idx].imag() );
+                std::complex<double> const fz( hz[idx].real(), hz[idx].imag() );
+                if ( ks.x + i == 0 ) fx0 = std::max( fx0, std::abs( fx ) );
+                div = std::max( div, std::abs( (double) kv.x * fx + (double) kv.y * fy + (double) kv.z * fz ) );
+                ref = std::max( ref, std::sqrt( (double) kv.x * kv.x + kv.y * kv.y + kv.z * kv.z ) *
+                                     std::sqrt( std::norm( fx ) + std::norm( fy ) + std::norm( fz ) ) );
+            }
+        }
+        double gref;
+        MPI_Allreduce( &ref, &gref, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+        CHECK( div < 1e-5 * gref, "gaussian: spectral divergence %g (reference %g)", div, gref );
+        CHECK( fx0 == 0, "gaussian: kx = 0 x component not zero (%g)", fx0 );
+
+        // Energy conservation
+        double3 eE0, eB0, eE1, eB1;
+        emf.get_energy( eE0, eB0 );
+        for( int n = 0; n < 20; n++ ) emf.advance();
+        emf.get_energy( eE1, eB1 );
+        double const e0 = eE0.x + eE0.y + eE0.z + eB0.x + eB0.y + eB0.z;
+        double const e1 = eE1.x + eE1.y + eE1.z + eB1.x + eB1.y + eB1.z;
+        CHECK( std::abs( e1 - e0 ) < 1e-5 * e0, "gaussian: energy %g -> %g", e0, e1 );
+        CHECK( eE0.x > 0, "gaussian: no longitudinal field" );
+
+        nconfig++;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
 int main( int argc, char *argv[] ) {
 
     // Initialize the MPI environment
@@ -883,6 +1390,11 @@ int main( int argc, char *argv[] ) {
     errors += test_lowpass();
     errors += test_charge();
     errors += test_current();
+    errors += test_emf_vacuum();
+    errors += test_emf_current();
+    errors += test_emf_gauss();
+    errors += test_laser_plane();
+    errors += test_laser_gaussian();
 
     if ( mpi::root() ) {
         std::cout << ansi::bold;

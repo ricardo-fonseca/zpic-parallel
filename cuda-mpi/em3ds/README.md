@@ -20,9 +20,18 @@
   - Only periodic boundaries; the parallel partition must be periodic along
     all directions
   - Charge / current deposition is part of the species class (step 4)
-- [ ] Step 3: fields (3D PSATD), longitudinal E from charge, laser in k-space
+- [x] Step 3: fields and lasers
+  - `em3ds::emf`: 3D PSATD solver (field state `fEt`, `fB` in k-space),
+    longitudinal E from the charge density (`fE`), field energy (collective)
+    and real space field output
+  - `em3ds::laser::plane_wave`, `em3ds::laser::gaussian` (3D beam, W0/W
+    amplitude and full Gouy phase), added in k-space with the lowpass filter
+  - The PSATD kernels assume `fEt` and `fB` are purely transverse; the
+    laser `lon_x()` makes the laser fields divergence free on all modes,
+    including the kx = 0 plane
+  - The k = 0 (uniform) current mode is ignored, as in em2ds
 - [ ] Step 4: species, simulation class and driver (Weibel benchmark)
-- [ ] Step 5: diagnostics, k-space data output (`frho`, `fJ`, ...)
+- [ ] Step 5: diagnostics, k-space data output (`frho`, `fJ`, `fE`, `fEt`, `fB`)
 
 ## Data distribution
 
