@@ -181,9 +181,10 @@ void test_weibel( run_options const & opt ) {
  * @note The em2d test uses a 30.72 x 25.6 box with 0.02 x 0.1 cells; the
  *       3D values were chosen to fit a single GPU.
  *
- * @note Diagnostics (Ex, Ez and Jx) are saved every 200 iterations by
- *       default (-d option, 0 disables them). The charge density
- *       diagnostic will be added in step 6.
+ * @note Diagnostics (Ex, Ez, Jx, the electron charge density and the
+ *       electron x-ux phasespace) are saved every 200 iterations by default
+ *       (-d option, 0 disables them). The em2d test does not save the
+ *       phasespace.
  *
  * @param opt   Run options
  */
@@ -243,10 +244,15 @@ void test_lwfa( run_options const & opt ) {
         std::cout << "Laser            : " << laser << '\n';
     }
 
-    auto diag = [ & sim ]( ) {
+    auto diag = [ & sim, & electrons, box, gnx ]( ) {
         sim.emf.save( em3d::emf::quantity::e, fcomp::x );
         sim.emf.save( em3d::emf::quantity::e, fcomp::z );
         sim.current.save( fcomp::x );
+        electrons.save_charge();
+        electrons.save_phasespace(
+            em3d::phasespace::quantity::x,  make_float2( 0, box.x ), gnx.x,
+            em3d::phasespace::quantity::ux, make_float2( -2, 10 ), 256
+        );
     };
 
     sim.energy_info();

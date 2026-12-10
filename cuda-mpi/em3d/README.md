@@ -28,7 +28,8 @@
   - [x] Gaussian laser (`em3d::laser::gaussian`)
   - [x] Moving window (`set_moving_window()`, `advance_mov_window()`)
   - [x] Cathode (`em3d::cathode`)
-- [ ] Step 6: diagnostics
+- [x] Step 6: diagnostics (species charge density, particle data, 1D / 2D
+  phasespaces)
 
 ## Running simulations / benchmarks
 
@@ -80,15 +81,32 @@ did not help.
   0.04 x 0.2 x 0.2 cells, 2^3 particles per cell; with the default 32 x 16
   x 16 tiles the box is 20.48 x 25.6 x 25.6 (512 x 128 x 128 cells, 2^26
   particles when the plasma fills the window). Runs until t = 3 box.x by
-  default, saving Ex, Ez and Jx every 200 iterations (the charge density
-  diagnostic comes with step 6). The 2D test uses a 30.72 x 25.6 box with
-  0.02 x 0.1 cells; the 3D values were chosen to fit a single GPU.
+  default, saving Ex, Ez, Jx, the electron charge density and the electron
+  x-ux phasespace every 200 iterations. The 2D test uses a 30.72 x 25.6 box
+  with 0.02 x 0.1 cells; the 3D values were chosen to fit a single GPU.
 
 - `gc`: guard cell update benchmark. Times `copy_to_gc()` and `add_from_gc()`
   on a float3 tiled grid with the field / current layout of the Weibel test
   (8^3 tiles, 1 lower / 2 upper guard cells, periodic), 24^3 tiles and 1000
   iterations by default. Use a profiler for the time of each kernel, e.g.
   `nsys profile --stats=true ./zpic -t gc`.
+
+### Diagnostics
+
+Fields and current: `emf::save( quantity, fcomp )` and
+`current::save( fcomp )`. Species (ports of the em2d diagnostics):
+
+- `save_charge()`: charge density (`CHARGE/<name>/`)
+- `save()`: particle positions and generalized velocities
+  (`PARTICLES/<name>/`)
+- `save_phasespace( q, range, size )` / `save_phasespace( q0, range0, size0,
+  q1, range1, size1 )`: 1D / 2D phasespace densities of x, y, z, ux, uy, uz
+  (`PHASESPACE/<name>/`); for 2D phasespaces q1 must be indexed higher than
+  q0.
+
+All x axes (and particle x positions) are in the lab frame, i.e. they include
+the moving window motion; phasespace spatial ranges are given relative to the
+window ([0, box]).
 
 ### Moving window
 
@@ -277,6 +295,17 @@ upper conducting) and checks Gauss's law on all nodes except the 2 wall
 nodes, after every few iterations; this checks the current of the injected
 particles node by node. As a control, the check must fail without the
 injection current.
+
+`test_gather()`, `test_phasespace()` and `test_diag_save()` use a thermal
+plasma with a moving window, advanced with zero fields. `test_gather()`
+compares the gathered values of all particle quantities (positions scaled as
+in `save()`, lab frame) with the host particle data, and checks that the
+particle buffer is compact (required by `save()`). `test_phasespace()`
+compares 1D and 2D phasespaces (spatial, momentum and mixed, with ranges
+covering and cutting the distribution) with a host deposit, summed over all
+ranks. `test_diag_save()` writes the charge, particle and phasespace files
+and checks that they exist; their contents can be checked with the zdf
+Python module.
 
 `test_mov_window_inj()` moves a window through a step and a slab density
 profile (along x, edges inside cells) with cold particles and zero fields,

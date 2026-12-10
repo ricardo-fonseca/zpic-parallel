@@ -14,13 +14,62 @@
 #include "udist.hpp"
 #include "moving_window.hpp"
 
+namespace part3d {
+
+/**
+ * @brief Particle quantity identifiers (for gather)
+ *
+ */
+enum class quantity { x, y, z, ux, uy, uz };
+}
+
 namespace em3d {
+
+namespace phasespace {
+    /**
+     * @brief Phasespace quantities
+     *
+     * @note 2D phasespaces require the 2nd quantity to be indexed higher than
+     *       the 1st one
+     */
+    enum class quantity { x = 0, y, z, ux, uy, uz };
+
+    /**
+     * @brief Get name, label and units for a phasespace quantity
+     *
+     * @param q         Phasespace quantity
+     * @param name      (out) Name
+     * @param label     (out) Label (for plots)
+     * @param units     (out) Units
+     */
+    inline void qinfo( quantity q, std::string & name, std::string & label, std::string & units ) {
+        switch(q) {
+        case quantity::x :
+            name = "x"; label = "x"; units = "c/\\omega_n";
+            break;
+        case quantity::y :
+            name = "y"; label = "y"; units = "c/\\omega_n";
+            break;
+        case quantity::z :
+            name = "z"; label = "z"; units = "c/\\omega_n";
+            break;
+        case quantity::ux :
+            name = "ux"; label = "u_x"; units = "c";
+            break;
+        case quantity::uy :
+            name = "uy"; label = "u_y"; units = "c";
+            break;
+        case quantity::uz :
+            name = "uz"; label = "u_z"; units = "c";
+            break;
+        }
+    }
+}
 
 /**
  * @brief Charged particles class
  *
- * @note Port of the em2d species class. The diagnostics (save(),
- *       save_charge(), phasespaces, step 6) are not implemented yet.
+ * @note Port of the em2d species class.
  */
 class species {
 
@@ -611,6 +660,117 @@ public:
      * @param charge    Charge density grid
      */
     void deposit_charge( grid::tiled3d<float> &charge ) const;
+
+    /**
+     * @brief Deposit 1D phasespace density (local particles only)
+     *
+     * @note Output data is zeroed before deposition. Spatial ranges are
+     *       relative to the moving window, i.e. in [0, box]. Used by
+     *       save_phasespace().
+     *
+     * @param d_data    Device data buffer, size >= size
+     * @param quant     Quantity for axis
+     * @param range     Value range
+     * @param size      Number of grid points
+     */
+    void dep_phasespace( float * const d_data,
+        const phasespace::quantity quant, float2 range, const int size ) const;
+
+    /**
+     * @brief Deposit 2D phasespace density (local particles only)
+     *
+     * @note Output data is zeroed before deposition; quant1 must be indexed
+     *       higher than quant0 (nothing is deposited otherwise). Data is stored
+     *       with quant0 varying fastest. Spatial ranges are relative to the
+     *       moving window, i.e. in [0, box]. Used by save_phasespace().
+     *
+     * @param d_data    Device data buffer, size >= size0 * size1
+     * @param quant0    axis 0 quantity
+     * @param range0    axis 0 value range
+     * @param size0     axis 0 number of points
+     * @param quant1    axis 1 quantity
+     * @param range1    axis 1 value range
+     * @param size1     axis 1 number of points
+     */
+    void dep_phasespace( float * const d_data,
+        const phasespace::quantity quant0, float2 range0, const int size0,
+        const phasespace::quantity quant1, float2 range1, const int size1 ) const;
+
+    /**
+     * @brief Gather data from a specific particle quantity in a device
+     *        buffer, scaling values
+     *
+     * @note Values are returned as `scale.x * val + scale.y`; positions
+     *       (val) are in cell units, relative to the global grid (moving
+     *       window) origin. Particles are stored in the same order as in the
+     *       particle buffer, i.e. d_data[ tile_offset + i ].
+     *
+     * @warning This expects the particle buffer to be compact, it will fail if
+     *          called with a non-compact buffer.
+     *
+     * @param quant     Quantity to gather
+     * @param d_data    Output data buffer, assumed to have size >= np
+     * @param scale     Scale factor for data
+     */
+    void gather( part3d::quantity quant, float * const __restrict__ d_data,
+        const float2 scale = make_float2( 1, 0 ) ) const;
+
+    /**
+     * @brief Save particle data to file
+     *
+     * @note Saves positions (lab frame, i.e. including the moving window
+     *       motion) and generalized velocities for all particles in
+     *       simulation units, to PARTICLES/<name>/particles-<name>-<iter>.zdf
+     *
+     * @warning Collective operation, must be called by all parallel nodes.
+     */
+    void save() const;
+
+    /**
+     * @brief Save charge density for species to file
+     *
+     * @note Saves to CHARGE/<name>/<name>-charge-<iter>.zdf
+     *
+     * @warning Collective operation, must be called by all parallel nodes.
+     */
+    void save_charge() const;
+
+    /**
+     * @brief Save 1D phasespace density to file
+     *
+     * @note Spatial ranges are relative to the moving window ([0, box]), the
+     *       file axis is written in the lab frame. Saves to
+     *       PHASESPACE/<name>/<name>-<q>-<iter>.zdf
+     *
+     * @warning Collective operation, must be called by all parallel nodes.
+     *
+     * @param quant     Phasespace quantity
+     * @param range     Value range
+     * @param size      Number of grid points
+     */
+    void save_phasespace (
+        phasespace::quantity quant, float2 const range, int const size ) const;
+
+    /**
+     * @brief Save 2D phasespace density to file
+     *
+     * @note quant1 must be indexed higher than quant0 (the phasespace is not
+     *       saved otherwise). Spatial ranges are relative to the moving window
+     *       ([0, box]), the file axes are written in the lab frame. Saves to
+     *       PHASESPACE/<name>/<name>-<q0><q1>-<iter>.zdf
+     *
+     * @warning Collective operation, must be called by all parallel nodes.
+     *
+     * @param quant0    axis 0 quantity
+     * @param range0    axis 0 value range
+     * @param size0     axis 0 number of points
+     * @param quant1    axis 1 quantity
+     * @param range1    axis 1 value range
+     * @param size1     axis 1 number of points
+     */
+    void save_phasespace (
+        phasespace::quantity quant0, float2 const range0, int const size0,
+        phasespace::quantity quant1, float2 const range1, int const size1 ) const;
 
     /**
      * @brief Returns total time centered kinetic energy
