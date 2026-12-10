@@ -26,6 +26,7 @@
 #include <string>
 #include <memory>
 #include <algorithm>
+#include <vector>
 
 #include "fft.cuh"
 
@@ -623,6 +624,288 @@ class c2r_plan3d : public fft_plan3d {
             norm(), real_stride() );
     }
 };
+
+/**
+ * @brief Rotates local k-space data so that the ky and kz axes are monotonic
+ *
+ * @note k-space data is stored in FFT order along ky and kz (see
+ *       grid::fft::k()). Rotating by ceil(n/2) gives a monotonic axis running
+ *       from -floor(n/2) to floor((n-1)/2) modes. kz is local to each rank
+ *       (rotated locally); ky is split across ranks, so the rotated ky rows
+ *       are exchanged between ranks. Each rank keeps its local number of ky
+ *       rows and its local start position, i.e. the output has the same
+ *       local extent as the input.
+ * @note Collective
+ *
+ * @param h_in          Host buffer with local k-space data, stored as
+ *                      [kz][ky_local][kx]
+ * @param local_dims    Local grid dimensions (x = kx, y = ky, z = kz)
+ * @param local_start   Start position of local grid
+ * @param global_dims   Global grid dimensions
+ * @param comm          k-space grid communicator (rank order must follow
+ *                      the ky split)
+ * @return              Host buffer with the rotated data (same layout and
+ *                      size as the input)
+ */
+inline std::vector<complex_t> kspace_rotate( const complex_t * h_in,
+    const uint3 local_dims, const uint3 local_start, const uint3 global_dims, MPI_Comm comm ) {
+
+    if ( local_dims.x != global_dims.x || local_dims.z != global_dims.z ||
+         local_start.x != 0 || local_start.z != 0 ) {
+        util::fatal( "kspace_rotate(): k-space data must be split along ky only" );
+    }
+
+    const int nx = local_dims.x;
+    const int ny = global_dims.y;
+    const int nz = global_dims.z;
+    const int n  = local_dims.y;
+    const int s  = local_start.y;
+
+    // Output row j' takes input row (j' + yroll) % ny, output plane k' takes
+    // input plane (k' + zroll) % nz
+    const int yroll = ( ny + 1 ) / 2;
+    const int zroll = ( nz + 1 ) / 2;
+
+    const std::size_t row_size = static_cast<std::size_t>( nx ) * nz;   // one ky row, all kz planes
+    std::vector<complex_t> out( row_size * n );
+
+    // Copies (rotated) ky row j_in (local) into a packed row buffer [kz][kx]
+    auto pack = [&]( const int j_in, complex_t * dst ) {
+        for( int k = 0; k < nz; k++ ) {
+            const complex_t * src = & h_in[ ( static_cast<std::size_t>( ( k + zroll ) % nz ) * n + j_in ) * nx ];
+            std::copy( src, src + nx, & dst[ static_cast<std::size_t>( k ) * nx ] );
+        }
+    };
+
+    // Stores a packed row buffer as (output) ky row j_out (local)
+    auto unpack = [&]( const complex_t * src, const int j_out ) {
+        for( int k = 0; k < nz; k++ ) {
+            const complex_t * row = & src[ static_cast<std::size_t>( k ) * nx ];
+            std::copy( row, row + nx, & out[ ( static_cast<std::size_t>( k ) * n + j_out ) * nx ] );
+        }
+    };
+
+    int nproc, rank;
+    MPI_Comm_size( comm, &nproc );
+    MPI_Comm_rank( comm, &rank );
+
+    if ( nproc == 1 ) {
+        std::vector<complex_t> row( row_size );
+        for( int j = 0; j < n; j++ ) {
+            pack( ( j + yroll ) % ny, row.data() );
+            unpack( row.data(), j );
+        }
+        return out;
+    }
+
+    // Local ky range of every rank
+    int my_range[2] = { s, n };
+    std::vector<int> range( 2 * nproc );
+    MPI_Allgather( my_range, 2, MPI_INT, range.data(), 2, MPI_INT, comm );
+
+    // Owner of each (input) ky row
+    std::vector<int> owner( ny, -1 );
+    for( int r = 0; r < nproc; r++ )
+        for( int j = range[2*r]; j < range[2*r] + range[2*r+1]; j++ ) owner[j] = r;
+
+    // Rows to send to each rank (in ascending output order of the
+    // destination) and to receive from each rank (in ascending local output
+    // order)
+    std::vector<int> scount( nproc, 0 ), rcount( nproc, 0 );
+    std::vector<int> send_rows;
+    for( int q = 0; q < nproc; q++ ) {
+        for( int jo = range[2*q]; jo < range[2*q] + range[2*q+1]; jo++ ) {
+            const int ji = ( jo + yroll ) % ny;
+            if ( owner[ji] == rank ) { send_rows.push_back( ji - s ); scount[q]++; }
+        }
+    }
+    for( int jo = s; jo < s + n; jo++ ) rcount[ owner[ ( jo + yroll ) % ny ] ]++;
+
+    std::vector<int> sdispl( nproc, 0 ), rdispl( nproc, 0 );
+    for( int r = 1; r < nproc; r++ ) {
+        sdispl[r] = sdispl[r-1] + scount[r-1];
+        rdispl[r] = rdispl[r-1] + rcount[r-1];
+    }
+
+    std::vector<complex_t> sbuf( row_size * send_rows.size() );
+    for( std::size_t i = 0; i < send_rows.size(); i++ ) pack( send_rows[i], & sbuf[ i * row_size ] );
+
+    std::vector<complex_t> rbuf( row_size * n );
+
+    // Each message element is one packed ky row
+    MPI_Datatype row_type;
+    MPI_Type_contiguous( 2 * row_size, MPI_FLOAT, &row_type );
+    MPI_Type_commit( &row_type );
+    MPI_Alltoallv( sbuf.data(), scount.data(), sdispl.data(), row_type,
+                   rbuf.data(), rcount.data(), rdispl.data(), row_type, comm );
+    MPI_Type_free( &row_type );
+
+    // Rows from each source rank arrive in ascending output order
+    std::vector<int> rpos( rdispl );
+    for( int jo = s; jo < s + n; jo++ ) {
+        const int p = owner[ ( jo + yroll ) % ny ];
+        unpack( & rbuf[ rpos[p]++ * row_size ], jo - s );
+    }
+
+    return out;
+}
+
+/**
+ * @brief Select one component of a vector k-space grid
+ *
+ * @param cf    Vector k-space grid
+ * @param fc    Field component
+ * @return      Device pointer to the component data
+ */
+inline const complex_t * kspace_component( const grid::flat3d_xyz<complex_t> & cf, const fcomp::cart fc ) {
+    switch( fc ) {
+    case fcomp::cart::x : return cf.x();
+    case fcomp::cart::y : return cf.y();
+    case fcomp::cart::z : return cf.z();
+    default:
+        util::fatal( "kspace_save(): invalid field component" );
+    }
+    return nullptr;
+}
+
+namespace detail {
+
+/**
+ * @brief Copies local k-space data to the host and rotates ky / kz
+ *        (see kspace_rotate())
+ */
+inline std::vector<complex_t> kspace_rotated_host( const complex_t * d_data,
+    const uint3 local_dims, const uint3 local_start, const uint3 global_dims, MPI_Comm comm ) {
+
+    const std::size_t size = static_cast<std::size_t>( local_dims.x ) * local_dims.y * local_dims.z;
+    std::vector<complex_t> h( size );
+    gpu::device::memcpy_tohost( h.data(), d_data, size );
+    return kspace_rotate( h.data(), local_dims, local_start, global_dims, comm );
+}
+
+/**
+ * @brief Saves local k-space data (device buffer) with full metadata,
+ *        rotating ky / kz
+ */
+inline void kspace_save( const complex_t * d_data,
+    const uint3 local_dims, const uint3 local_start, const uint3 global_dims, MPI_Comm comm,
+    zdf::grid_info &info, const zdf::iteration &iter, const std::string &path ) {
+
+    auto h = kspace_rotated_host( d_data, local_dims, local_start, global_dims, comm );
+
+    // Fill in global grid dimensions
+    info.ndims = 3;
+    info.count[0] = global_dims.x;
+    info.count[1] = global_dims.y;
+    info.count[2] = global_dims.z;
+
+    // Information on local chunk of grid data
+    zdf::chunk chunk;
+    chunk.data = h.data();
+    chunk.count[0] = local_dims.x;
+    chunk.count[1] = local_dims.y;
+    chunk.count[2] = local_dims.z;
+    chunk.start[0] = local_start.x;
+    chunk.start[1] = local_start.y;
+    chunk.start[2] = local_start.z;
+    chunk.stride[0] = chunk.stride[1] = chunk.stride[2] = 1;
+
+    zdf::save_grid<complex_t>( chunk, info, iter, path, comm );
+}
+
+/**
+ * @brief Saves local k-space data (device buffer) without metadata,
+ *        rotating ky / kz
+ */
+inline void kspace_save( const complex_t * d_data,
+    const uint3 local_dims, const uint3 local_start, const uint3 global_dims, MPI_Comm comm,
+    const std::string & name, const std::string & filename ) {
+
+    auto h = kspace_rotated_host( d_data, local_dims, local_start, global_dims, comm );
+
+    uint64_t global[3] = { global_dims.x, global_dims.y, global_dims.z };
+    uint64_t start[3]  = { local_start.x, local_start.y, local_start.z };
+    uint64_t local[3]  = { local_dims.x, local_dims.y, local_dims.z };
+
+    zdf::save_grid( h.data(), 3, global, start, local, name, filename, comm );
+}
+
+} // namespace detail
+
+/**
+ * @brief Saves a 3D k-space grid with full metadata, correcting the ky / kz
+ *        layout
+ *
+ * @note Collective. The ky and kz axis metadata in `info` must describe the
+ *       rotated layout, i.e. run from -floor(n/2)*dk to floor((n-1)/2)*dk
+ *
+ * @param cf        k-space grid
+ * @param info      Grid metadata
+ * @param iter      Iteration metadata
+ * @param path      File path
+ */
+inline void kspace_save( const grid::flat3d<complex_t> & cf, zdf::grid_info &info, const zdf::iteration &iter, const std::string &path ) {
+    detail::kspace_save( cf.data(), cf.get_local_dims(), cf.get_local_start(), cf.get_global_dims(),
+        cf.get_part().get_comm(), info, iter, path );
+}
+
+/**
+ * @brief Saves one component of a 3D vector k-space grid with full
+ *        metadata, correcting the ky / kz layout
+ *
+ * @note Collective. The ky and kz axis metadata in `info` must describe the
+ *       rotated layout, i.e. run from -floor(n/2)*dk to floor((n-1)/2)*dk
+ *
+ * @param cf        Vector k-space grid
+ * @param fc        Field component to save
+ * @param info      Grid metadata
+ * @param iter      Iteration metadata
+ * @param path      File path
+ */
+inline void kspace_save( const grid::flat3d_xyz<complex_t> & cf, const fcomp::cart fc, zdf::grid_info &info, const zdf::iteration &iter, const std::string &path ) {
+    detail::kspace_save( kspace_component( cf, fc ), cf.get_local_dims(), cf.get_local_start(), cf.get_global_dims(),
+        cf.get_part().get_comm(), info, iter, path );
+}
+
+/**
+ * @brief Saves a 3D k-space grid (no metadata), correcting the ky / kz
+ *        layout
+ *
+ * @note Collective
+ *
+ * @param cf        k-space grid
+ * @param filename  Output file name (includes path)
+ */
+inline void kspace_save( const grid::flat3d<complex_t> & cf, const std::string & filename ) {
+    detail::kspace_save( cf.data(), cf.get_local_dims(), cf.get_local_start(), cf.get_global_dims(),
+        cf.get_part().get_comm(), cf.name, filename );
+}
+
+/**
+ * @brief Saves one component of a 3D vector k-space grid (no metadata),
+ *        correcting the ky / kz layout
+ *
+ * @note Collective
+ *
+ * @param cf        Vector k-space grid
+ * @param fc        Field component to save
+ * @param filename  Output file name (includes path)
+ */
+inline void kspace_save( const grid::flat3d_xyz<complex_t> & cf, const fcomp::cart fc, const std::string & filename ) {
+    detail::kspace_save( kspace_component( cf, fc ), cf.get_local_dims(), cf.get_local_start(), cf.get_global_dims(),
+        cf.get_part().get_comm(), cf.name, filename );
+}
+
+/**
+ * @brief k-space axis limits for the rotated layout written by kspace_save()
+ *
+ * @param n     Number of modes (global k-space dimension, ky or kz)
+ * @param dk    k-space cell size
+ * @return      { min, max } = { -floor(n/2) dk, floor((n-1)/2) dk }
+ */
+inline double2 kspace_axis_range( const unsigned n, const float dk ) {
+    return make_double2( - static_cast<double>( dk ) * ( n / 2 ), static_cast<double>( dk ) * ( ( n - 1 ) / 2 ) );
+}
 
 } // namespace fft
 

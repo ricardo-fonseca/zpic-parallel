@@ -41,8 +41,18 @@
   - `em3ds::simulation` (`em3ds.hpp`): partition (1, 1, P) from the number of
     MPI processes, energy diagnostics (`get_energy()`, `energy_info()`)
   - `main.cu`: Weibel benchmark, same parameters as em3d
-- [ ] Step 5: diagnostics (species charge, particles, phasespaces), k-space
-      data output (`frho`, `fJ`, `fE`, `fEt`, `fB`)
+- [x] Step 5: diagnostics
+  - Species: particle data, charge density, 1D / 2D phasespaces (from em3d,
+    without the moving window)
+  - k-space output: `charge::quantity::frho`, `current::quantity::fj`,
+    `emf::quantity::fe`, `fet`, `fb`, saved with `grid::fft::kspace_save()`
+    (`common/grid/fft3d.cuh`). ky and kz are rotated so that the k axes are
+    monotonic (from -floor(n/2) to floor((n-1)/2) modes); since k-space is
+    split along ky, the rotated ky rows are exchanged between processes
+    (`grid::fft::kspace_rotate()`)
+  - `main.cu`: `-d ndump` diagnostic output for the Weibel test, and the first
+    energy output after 1 iteration (so that energy conservation can be
+    checked)
 
 ## Data distribution
 
@@ -78,6 +88,7 @@ make
 ./zpic -t weibel                    # 1 process
 ./mpgrun 4 ./zpic -t weibel         # 4 processes sharing 1 GPU
 ./zpic -t weibel -g 16,16,32 -n 200 # 128 x 128 x 256 cells, 200 iterations
+./zpic -t weibel -d 50              # with diagnostics every 50 iterations
 ```
 
 The Weibel benchmark uses the em3d parameters: 128^3 cells (16^3 tiles of
@@ -98,3 +109,23 @@ options). The test configurations used depend on the number of processes, with
 
 If NVSHMEM reports that the symmetric heap is too small, increase
 `NVSHMEM_SYMMETRIC_SIZE` (e.g. `export NVSHMEM_SYMMETRIC_SIZE=2G`).
+
+`test_save()` writes charge, current, field (real and k-space) and species
+diagnostic files; check them with (requires numpy):
+
+```bash
+./mpgrun 4 ./zpic_test && ./check_save.py
+```
+
+## Running on a single node without `mpgrun`
+
+When running directly (e.g. `./zpic` or `mpirun -np 1 ./zpic`) NVSHMEM tries
+to initialize the InfiniBand transport and NCCL, which prints
+`ibrc.cpp ... Device enumeration failed` and adds ~1.5 s to startup and
+shutdown. On a single node these can be disabled (this is what `mpgrun`
+does):
+
+```bash
+export NVSHMEM_REMOTE_TRANSPORT=none
+export NVSHMEM_DISABLE_NCCL=1
+```

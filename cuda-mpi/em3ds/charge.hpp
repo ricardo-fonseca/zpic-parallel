@@ -13,7 +13,7 @@ class charge {
 
     using complex_t = util::complex64;
 
-    enum class quantity  { rho = 0 };
+    enum class quantity  { rho = 0, frho };
 
     private:
 
@@ -180,10 +180,11 @@ class charge {
     /**
      * @brief Save charge density to disk
      *
-     * @note `rho` is saved unfiltered. Saving k-space data (`frho`) will be
-     *       added later
+     * @note `rho` is saved unfiltered, `frho` is saved filtered, with ky and
+     *       kz rotated so that the k axes are monotonic
+     * @note Collective
      *
-     * @param quant     Which quantity to save
+     * @param quant     Which quantity to save (rho or frho)
      */
     void save( const quantity quant );
 };

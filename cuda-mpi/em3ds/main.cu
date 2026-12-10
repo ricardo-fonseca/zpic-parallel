@@ -41,18 +41,26 @@ struct run_options {
     uint3 ntiles = make_uint3( 0, 0, 0 );
     /// @brief Number of iterations (0 - test default)
     int imax = 0;
+    /// @brief Diagnostic output interval (-1 - test default, 0 - none)
+    int ndump = -1;
 
     /// @brief Global number of tiles, using `def` if not set
     uint3 get_ntiles( uint3 const def ) const { return ( ntiles.x > 0 ) ? ntiles : def; }
     /// @brief Number of iterations, using `def` if not set
     int get_imax( int const def ) const { return ( imax > 0 ) ? imax : def; }
+    /// @brief Diagnostic output interval, using `def` if not set
+    int get_ndump( int const def ) const { return ( ndump >= 0 ) ? ndump : def; }
 };
 
 /**
  * @brief Prints the run time and performance (root only)
+ *
+ * @param sim       Simulation
+ * @param timer     Timer (timed iterations only)
+ * @param nmove0    Number of particles moved before the timer was started
  */
-void report( em3ds::simulation & sim, timer::clock & timer ) {
-    auto const nmove = sim.get_nmove();
+void report( em3ds::simulation & sim, timer::clock & timer, uint64_t const nmove0 ) {
+    auto const nmove = sim.get_nmove() - nmove0;
     if ( sim.parallel.root() ) {
         std::cout << "Simulation complete at i = " << sim.get_iter() << '\n';
         auto const time = timer.elapsed( timer::units::s );
@@ -76,6 +84,16 @@ void report( em3ds::simulation & sim, timer::clock & timer ) {
  * @note dt = 0.05: the em2ds test uses dt = 0.07, which is above the 3D
  *       Courant limit for these cells (0.1 / sqrt(3) ~ 0.0577)
  *
+ * @note The first energy diagnostic is printed after 1 iteration: the
+ *       particle kinetic energy is computed in the push, so it is only
+ *       available after the first iteration. Comparing it with the final
+ *       value checks energy conservation. The first iteration is not timed.
+ *
+ * @note Diagnostics (B field, fB, species charge and the electron uy-uz
+ *       phasespace) are saved every `-d ndump` iterations (default 0, i.e.
+ *       none, for benchmarking). When enabled, the diagnostic output is
+ *       included in the timing.
+ *
  * @param opt   Run options
  */
 void test_weibel( run_options const & opt ) {
@@ -84,6 +102,7 @@ void test_weibel( run_options const & opt ) {
     uint3 const ntiles    = opt.get_ntiles( make_uint3( 16, 16, 16 ) );
     uint3 const tile_dims = make_uint3( 8, 8, 8 );
     int   const imax      = opt.get_imax( 500 );
+    int   const ndump     = opt.get_ndump( 0 );
     uint3 const gnx       = ntiles * tile_dims;
 
     float3 const box = make_float3( gnx.x * 0.1f, gnx.y * 0.1f, gnx.z * 0.1f );
@@ -134,9 +153,32 @@ void test_weibel( run_options const & opt ) {
         std::cout << "Total particles  : " << np << '\n';
         std::cout << "dt               : " << dt << '\n';
         std::cout << "Iterations       : " << imax << '\n';
+        if ( ndump > 0 ) std::cout << "Diagnostics every: " << ndump << " iterations\n";
     }
 
+    // Diagnostic output
+    auto diag = [ & ]( ) {
+        sim.emf.save( em3ds::emf::quantity::b, fcomp::x );
+        sim.emf.save( em3ds::emf::quantity::b, fcomp::y );
+        sim.emf.save( em3ds::emf::quantity::b, fcomp::z );
+        sim.emf.save( em3ds::emf::quantity::fb, fcomp::x );
+
+        electrons.save_charge();
+        positrons.save_charge();
+
+        electrons.save_phasespace(
+            em3ds::phasespace::quantity::uy, make_float2( -1.5, 1.5 ), 256,
+            em3ds::phasespace::quantity::uz, make_float2( -1.5, 1.5 ), 256
+        );
+    };
+
+    if ( ndump > 0 ) diag();
+
+    // First iteration (not timed): the particle energy is only available
+    // after the first push
+    sim.advance();
     sim.energy_info();
+    uint64_t const nmove0 = sim.get_nmove();
 
     // Run simulation
     timer::clock timer;
@@ -144,13 +186,14 @@ void test_weibel( run_options const & opt ) {
 
     while ( sim.get_iter() < static_cast<unsigned int>( imax ) ) {
         sim.advance();
+        if ( ndump > 0 && sim.get_iter() % ndump == 0 ) diag();
     }
 
     timer.stop();
 
     sim.energy_info();
 
-    report( sim, timer );
+    report( sim, timer, nmove0 );
 }
 
 /**
@@ -159,7 +202,7 @@ void test_weibel( run_options const & opt ) {
  * @param argv0     Program name (from argv[0])
  */
 void cli_help( char * argv0 ) {
-    std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-g nx,ny,nz] [-n iter]\n";
+    std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-g nx,ny,nz] [-n iter] [-d ndump]\n";
     std::cerr << '\n';
     std::cerr << "Options:\n";
     std::cerr << "  -h              Display this message and exit\n";
@@ -168,6 +211,8 @@ void cli_help( char * argv0 ) {
     std::cerr << "  -g <nx,ny,nz>   Global number of tiles. Defaults to '16,16,16' (weibel).\n";
     std::cerr << "                  nz must be divisible by the number of MPI processes\n";
     std::cerr << "  -n <iter>       Number of iterations. Defaults to 500 (weibel)\n";
+    std::cerr << "  -d <ndump>      Diagnostic output interval, 0 disables diagnostics.\n";
+    std::cerr << "                  Defaults to 0 (weibel)\n";
     std::cerr << '\n';
     std::cerr << "The parallel partition is always (1, 1, P), with P the number of MPI\n";
     std::cerr << "processes.\n";
@@ -202,7 +247,7 @@ int main( int argc, char *argv[] ) {
     std::string test = "weibel";
     int silent = 0;
     int c;
-    while ( ( c = getopt( argc, argv, "hst:g:n:" ) ) != -1 ) {
+    while ( ( c = getopt( argc, argv, "hst:g:n:d:" ) ) != -1 ) {
         bool ok = true;
         switch ( c ) {
         case 't':
@@ -214,6 +259,10 @@ int main( int argc, char *argv[] ) {
         case 'n':
             opt.imax = std::atoi( optarg );
             ok = opt.imax > 0;
+            break;
+        case 'd':
+            opt.ndump = std::atoi( optarg );
+            ok = opt.ndump >= 0;
             break;
         case 's':
             silent = 1;

@@ -32,7 +32,7 @@ class emf {
 
     using complex_t = util::complex64;
 
-    enum class quantity { e = 0, b };
+    enum class quantity { e = 0, b, fe, fet, fb };
 
     private:
 
@@ -176,9 +176,12 @@ class emf {
     /**
      * @brief Save EM field component to file
      *
-     * @note Saving k-space data (`fE`, `fEt`, `fB`) will be added later
+     * @note k-space data (`fE`, `fEt`, `fB`) is saved with ky and kz
+     *       rotated so that the k axes are monotonic. `fE` is only updated
+     *       by advance( current, charge )
+     * @note Collective
      *
-     * @param quant     Which field to save (E or B)
+     * @param quant     Which field to save (E, B, fE, fEt or fB)
      * @param fc        Which field component to save (x, y or z)
      */
     void save( quantity const quant, const fcomp::cart fc ) const;

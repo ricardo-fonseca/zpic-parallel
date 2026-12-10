@@ -1,4 +1,5 @@
 #include "emf.hpp"
+#include "kspace.hpp"
 #include "grid/fft3d.cuh"
 #include "core/gpu.cuh"
 
@@ -373,7 +374,7 @@ void emf::advance( current & current, charge & charge ) {
 /**
  * @brief Save EMF data to diagnostic file
  *
- * @param quant     Field to save (E or B)
+ * @param quant     Field to save (E, B, fE, fEt or fB)
  * @param fc        Field component to save (x, y or z)
  */
 void emf::save( const quantity quant, fcomp::cart const fc ) const {
@@ -382,6 +383,7 @@ void emf::save( const quantity quant, fcomp::cart const fc ) const {
     std::string vflabel; // Dataset label (for plots)
 
     grid::tiled3d_vec3<float> * f = nullptr;
+    grid::flat3d_xyz<emf::complex_t> * cf = nullptr;
 
     switch ( quant ) {
         case quantity::e :
@@ -393,6 +395,21 @@ void emf::save( const quantity quant, fcomp::cart const fc ) const {
             f = B;
             vfname = "B";
             vflabel = "B_";
+            break;
+        case quantity::fe :
+            cf = fE;
+            vfname = "fE";
+            vflabel = "\\mathcal{F}\\,E_";
+            break;
+        case quantity::fet :
+            cf = fEt;
+            vfname = "fEt";
+            vflabel = "\\mathcal{F}\\,E^\\perp_";
+            break;
+        case quantity::fb :
+            cf = fB;
+            vfname = "fB";
+            vflabel = "\\mathcal{F}\\,B_";
             break;
         default:
             util::fatal( "Invalid quantity selected" );
@@ -416,30 +433,8 @@ void emf::save( const quantity quant, fcomp::cart const fc ) const {
     }
 
     zdf::grid_axis axis[3];
-
-    axis[0] = zdf::grid_axis {
-        .name = (char *) "x",
-        .min = 0.0,
-        .max = box.x,
-        .label = (char *) "x",
-        .units = (char *) "c/\\omega_n"
-    };
-
-    axis[1] = zdf::grid_axis {
-        .name = (char *) "y",
-        .min = 0.0,
-        .max = box.y,
-        .label = (char *) "y",
-        .units = (char *) "c/\\omega_n"
-    };
-
-    axis[2] = zdf::grid_axis {
-        .name = (char *) "z",
-        .min = 0.0,
-        .max = box.z,
-        .label = (char *) "z",
-        .units = (char *) "c/\\omega_n"
-    };
+    if ( f ) real_axes( axis, box );
+    else kspace_axes( axis, cf -> get_global_dims(), box );
 
     zdf::grid_info info = {
         .name = (char *) vfname.c_str(),
@@ -454,7 +449,11 @@ void emf::save( const quantity quant, fcomp::cart const fc ) const {
         .time_units = (char *) "1/\\omega_n"
     };
 
-    f -> save( fc, info, iteration, "EMF" );
+    if ( f ) {
+        f -> save( fc, info, iteration, "EMF" );
+    } else {
+        grid::fft::kspace_save( *cf, fc, info, iteration, "EMF" );
+    }
 }
 
 namespace kernel {

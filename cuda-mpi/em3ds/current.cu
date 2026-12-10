@@ -1,4 +1,5 @@
 #include "current.hpp"
+#include "kspace.hpp"
 
 namespace em3ds {
 
@@ -27,15 +28,26 @@ void current::advance() {
 /**
  * @brief Save electric current data to diagnostic file
  *
- * @param quant     Which quantity to save
+ * @param quant     Which quantity to save (j or fj)
  * @param jc        Current component to save
  */
 void current::save( const quantity quant, const fcomp::cart jc ) {
 
-    if ( quant != quantity::j ) util::fatal( "Invalid current quantity selected" );
+    std::string vfname;     // Dataset name
+    std::string vflabel;    // Dataset label (for plots)
 
-    std::string vfname = "J";      // Dataset name
-    std::string vflabel = "J_";    // Dataset label (for plots)
+    switch ( quant ) {
+        case quantity::j :
+            vfname = "J";
+            vflabel = "J_";
+            break;
+        case quantity::fj :
+            vfname = "fJ";
+            vflabel = "\\mathcal{F}\\,J_";
+            break;
+        default:
+            util::fatal( "Invalid current quantity selected" );
+    }
 
     switch ( jc ) {
         case( fcomp::x ) :
@@ -55,30 +67,8 @@ void current::save( const quantity quant, const fcomp::cart jc ) {
     }
 
     zdf::grid_axis axis[3];
-
-    axis[0] = zdf::grid_axis {
-        .name = (char *) "x",
-        .min = 0.0,
-        .max = box.x,
-        .label = (char *) "x",
-        .units = (char *) "c/\\omega_n"
-    };
-
-    axis[1] = zdf::grid_axis {
-        .name = (char *) "y",
-        .min = 0.0,
-        .max = box.y,
-        .label = (char *) "y",
-        .units = (char *) "c/\\omega_n"
-    };
-
-    axis[2] = zdf::grid_axis {
-        .name = (char *) "z",
-        .min = 0.0,
-        .max = box.z,
-        .label = (char *) "z",
-        .units = (char *) "c/\\omega_n"
-    };
+    if ( quant == quantity::j ) real_axes( axis, box );
+    else kspace_axes( axis, fJ -> get_global_dims(), box );
 
     zdf::grid_info info = {
         .name = (char *) vfname.c_str(),
@@ -93,7 +83,11 @@ void current::save( const quantity quant, const fcomp::cart jc ) {
         .time_units = (char *) "1/\\omega_n"
     };
 
-    J -> save( jc, info, iteration, "CURRENT" );
+    if ( quant == quantity::j ) {
+        J -> save( jc, info, iteration, "CURRENT" );
+    } else {
+        grid::fft::kspace_save( *fJ, jc, info, iteration, "CURRENT" );
+    }
 }
 
 } // namespace em3ds

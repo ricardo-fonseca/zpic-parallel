@@ -14,7 +14,7 @@ class current {
     // Complex values to use
     using complex_t = util::complex64;
 
-    enum class quantity { j = 0 };
+    enum class quantity { j = 0, fj };
 
     private:
 
@@ -171,10 +171,11 @@ class current {
     /**
      * @brief Save electric current data to diagnostic file
      *
-     * @note `J` is saved unfiltered. Saving k-space data (`fJ`) will be added
-     *       later
+     * @note `J` is saved unfiltered, `fJ` is saved filtered, with ky and kz
+     *       rotated so that the k axes are monotonic
+     * @note Collective
      *
-     * @param quant     Which quantity to save
+     * @param quant     Which quantity to save (j or fj)
      * @param jc        Current component to save
      */
     void save( const quantity quant, const fcomp::cart jc );

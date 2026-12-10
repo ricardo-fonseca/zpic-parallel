@@ -3,7 +3,8 @@
  * @brief em3ds unit tests (built with `make test`)
  *
  * @note Steps 1 (3D FFTs), 2 (charge, current, lowpass filter), 3
- *       (PSATD field solver, laser pulses) and 4 (species, simulation).
+ *       (PSATD field solver, laser pulses), 4 (species, simulation) and 5
+ *       (diagnostics, k-space output).
  *       The FFTs use the cuFFTMp built-in slab
  *       distributions, so the parallel partition must be (1, 1, P): the
  *       tests run on that partition for the number of MPI processes. Run
@@ -1958,6 +1959,141 @@ int test_weibel() {
     return test_result( __func__, nconfig );
 }
 
+/*******************************************************************************
+ * Diagnostics tests (step 5)
+ ******************************************************************************/
+
+/**
+ * @brief Tests grid::fft::kspace_rotate()
+ *
+ * @details Local k-space data holds its global (FFT order) index. After the
+ *          rotation, the value at global (kx, ky', kz') must be the one from
+ *          ky = (ky' + ceil(ny/2)) % ny, kz = (kz' + ceil(nz/2)) % nz, i.e. the
+ *          ky and kz modes must be monotonic, from -floor(n/2) to
+ *          floor((n-1)/2). Uses all FFT test configurations (including
+ *          uneven ky splits), and a vector grid component.
+ */
+int test_kspace_rotate() {
+    test_header( __func__ );
+    int nconfig = 0;
+    unsigned const P = mpi::size();
+
+    for( auto const & cfg : fft_configs ) {
+        if ( ! cfg.valid( P ) ) continue;
+        mpi::cart3d part( make_uint3( 1, 1, P ) );
+        bounds_3d<unsigned int> gc;
+        gc.x = {1,2}; gc.y = {1,2}; gc.z = {1,2};
+        grid::tiled3d<float> real( cfg.ntiles, cfg.tile_dims, gc, part );
+        grid::fft::r2c_plan3d fwd( real );
+        auto fv = fwd.kspace_grid3();
+
+        uint3 const kd = fv.get_local_dims(), ks = fv.get_local_start(), gk = fv.get_global_dims();
+        size_t const size = fv.buffer_size();
+
+        // Global index, stored in the y component of the vector grid
+        std::vector<complex_t> h( size );
+        for( unsigned k = 0; k < kd.z; k++ ) for( unsigned j = 0; j < kd.y; j++ ) for( unsigned i = 0; i < kd.x; i++ )
+            h[ ( (size_t) k * kd.y + j ) * kd.x + i ] = complex_t( ks.x + i + 1000.0f * ( ks.y + j ), ks.z + k );
+        gpu::host::memcpy_todevice( fv.y(), h.data(), size );
+
+        auto const r = grid::fft::kspace_rotate(
+            to_host( grid::fft::kspace_component( fv, fcomp::y ), size ).data(),
+            kd, ks, gk, fv.get_part().get_comm() );
+
+        int const yroll = ( gk.y + 1 ) / 2, zroll = ( gk.z + 1 ) / 2;
+        int bad = 0;
+        for( unsigned k = 0; k < kd.z; k++ ) for( unsigned j = 0; j < kd.y; j++ ) for( unsigned i = 0; i < kd.x; i++ ) {
+            int const jo = ks.y + j, ko = ks.z + k;
+            int const ji = ( jo + yroll ) % gk.y, ki = ( ko + zroll ) % gk.z;
+            complex_t const v = r[ ( (size_t) k * kd.y + j ) * kd.x + i ];
+            if ( v.real() != ks.x + i + 1000.0f * ji || v.imag() != ki ) {
+                if ( bad++ < 3 ) printf( "[%d] rotated (%u,%d,%d) = (%g,%g), expected (%g,%d)\n", mpi::rank(),
+                    i, jo, ko, v.real(), v.imag(), ks.x + i + 1000.0f * ji, ki );
+            }
+            // The rotated modes must be monotonic: mode = index - floor(n/2)
+            int const my = ( 2 * ji < (int) gk.y ) ? ji : ji - (int) gk.y;
+            int const mz = ( 2 * ki < (int) gk.z ) ? ki : ki - (int) gk.z;
+            if ( my != jo - (int) gk.y / 2 || mz != ko - (int) gk.z / 2 ) bad++;
+        }
+        CHECK( bad == 0, "kspace_rotate: %d wrong values, dims %u,%u,%u", bad, gk.x, gk.y, gk.z );
+
+        nconfig++;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Writes the diagnostic files checked by check_save.py
+ *
+ * @details On a 16 x 12 x 36 grid (P = 1, 2, 3, 4, 6, 12):
+ *          - charge: rho = cos( 2 pi ( 2 x / Lx - 3 y / Ly - 5 z / Lz ) ),
+ *            saved as rho and frho (no filter)
+ *          - current: Jy = 0.5 rho, saved as Jy and fJy
+ *          - emf: after advance( current, charge ), Ey, Bx, fEy, fEty and
+ *            fBx
+ *          - species (uniform, 2^3 particles per cell, cold u = (0.1, 0.2,
+ *            0.3)): particles, charge, x and ux-uz phasespaces
+ *          The grid files are written at iteration 1 (after advance()),
+ *          the species files at iteration 0, see check_save.py for the
+ *          expected values.
+ */
+void test_save() {
+    test_header( __func__ );
+    unsigned const P = mpi::size();
+
+    fft_config const cfg = { make_uint3( 4, 3, 12 ), make_uint3( 4, 4, 3 ) };     // 16 x 12 x 36
+    if ( ! cfg.valid( P ) ) {
+        if ( mpi::root() ) std::cout << "  not run (requires P = 1, 2, 3, 4, 6, 12)\n";
+        return;
+    }
+
+    mpi::cart3d part( make_uint3( 1, 1, P ) );
+    uint3 const g = cfg.gdims();
+    float3 const dx = make_float3( 0.1f, 0.2f, 0.15f );
+    float3 const box = make_float3( g.x * dx.x, g.y * dx.y, g.z * dx.z );
+    double const dt = 0.05;
+
+    em3ds::charge chg( cfg.ntiles, cfg.tile_dims, box, dt, part );
+    em3ds::current cur( cfg.ntiles, cfg.tile_dims, box, dt, part );
+    em3ds::emf emf( cfg.ntiles, cfg.tile_dims, box, dt, part );
+    chg.set_filter( em3ds::filter::none() );
+    cur.set_filter( em3ds::filter::none() );
+
+    auto f = [&]( int i, int j, int k ) {
+        return std::cos( 2 * M_PI * ( 2.0 * i / g.x - 3.0 * j / g.y - 5.0 * k / g.z ) );
+    };
+    fill_all( *chg.rho, [&]( int i, int j, int k, bool inner ) { return inner ? (float) f( i, j, k ) : 0.0f; } );
+    fill_all( *cur.J, [&]( int i, int j, int k, bool inner ) {
+        return inner ? make_float3( 0, 0.5f * f( i, j, k ), 0 ) : make_float3( 0, 0, 0 ); } );
+    chg.advance();
+    cur.advance();
+
+    chg.save( em3ds::charge::quantity::rho );
+    chg.save( em3ds::charge::quantity::frho );
+    cur.save( em3ds::current::quantity::j, fcomp::y );
+    cur.save( em3ds::current::quantity::fj, fcomp::y );
+
+    emf.advance( cur, chg );
+    emf.save( em3ds::emf::quantity::e, fcomp::y );
+    emf.save( em3ds::emf::quantity::b, fcomp::x );
+    emf.save( em3ds::emf::quantity::fe, fcomp::y );
+    emf.save( em3ds::emf::quantity::fet, fcomp::y );
+    emf.save( em3ds::emf::quantity::fb, fcomp::x );
+
+    em3ds::species sp( "test", -1.0f, make_uint3( 2, 2, 2 ) );
+    sp.set_udist( em3ds::udist::cold( make_float3( 0.1, 0.2, 0.3 ) ) );
+    sp.initialize( box, cfg.ntiles, cfg.tile_dims, dt, 1, part );
+    sp.save();
+    sp.save_charge();
+    sp.save_phasespace( em3ds::phasespace::quantity::x, make_float2( 0, box.x ), 32 );
+    sp.save_phasespace( em3ds::phasespace::quantity::ux, make_float2( -1, 1 ), 64,
+                        em3ds::phasespace::quantity::uz, make_float2( -1, 1 ), 32 );
+
+    if ( mpi::root() ) std::cout << "  wrote CHARGE, CURRENT, EMF, PARTICLES and PHASESPACE files,"
+                                    " check with ./check_save.py\n";
+}
+
 int main( int argc, char *argv[] ) {
 
     // Initialize the MPI environment
@@ -1989,6 +2125,8 @@ int main( int argc, char *argv[] ) {
     errors += test_gauss_kspace();
     errors += test_plasma_osc();
     errors += test_weibel();
+    errors += test_kspace_rotate();
+    test_save();
 
     if ( mpi::root() ) {
         std::cout << ansi::bold;

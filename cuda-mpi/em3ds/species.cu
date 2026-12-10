@@ -928,4 +928,739 @@ void species::deposit_charge( grid::tiled3d<float> &charge ) const {
     );
 }
 
+/**
+ * @brief Saves charge density to file
+ * 
+ * The routine will create a new charge grid, deposit the charge and save the grid
+ * 
+ */
+void species::save_charge() const {
+
+    // For linear interpolation we only require 1 guard cell at the upper boundary
+    bounds_3d<unsigned int> gc;
+    gc.x = {0,1};
+    gc.y = {0,1};
+    gc.z = {0,1};
+
+    // Deposit charge on device
+    grid::tiled3d<float> charge( particles -> get_global_ntiles(), particles -> get_tile_dims(), gc, particles -> parallel );
+
+    charge.zero();
+
+    deposit_charge( charge );
+
+    charge.add_from_gc();
+
+    // Prepare file info
+    zdf::grid_axis axis[3];
+    axis[0] = zdf::grid_axis {
+        .name = (char *) "x",
+        .min = 0.,
+        .max = box.x,
+        .label = (char *) "x",
+        .units = (char *) "c/\\omega_n"
+    };
+
+    axis[1] = zdf::grid_axis {
+        .name = (char *) "y",
+        .min = 0.,
+        .max = box.y,
+        .label = (char *) "y",
+        .units = (char *) "c/\\omega_n"
+    };
+
+    axis[2] = zdf::grid_axis {
+        .name = (char *) "z",
+        .min = 0.,
+        .max = box.z,
+        .label = (char *) "z",
+        .units = (char *) "c/\\omega_n"
+    };
+
+    std::string grid_name = name + "-charge";
+    std::string grid_label = name + " \\rho";
+
+    zdf::grid_info info = {
+        .name = (char *) grid_name.c_str(),
+        .label = (char *) grid_label.c_str(),
+        .units = (char *) "n_e",
+        .axis  = axis
+    };
+
+    zdf::iteration iter_info = {
+        .name = (char *) "ITERATION",
+        .n = iter,
+        .t = iter * dt,
+        .time_units = (char *) "1/\\omega_n"
+    };
+
+    std::string path = "CHARGE/";
+    path += name;
+
+    charge.save( info, iter_info, path );
+}
+
+namespace kernel {
+
+/**
+ * @brief Gather particle data, scaling values
+ * 
+ * @note Data (val) will be returned as `scale.x * val + scale.y`
+ *
+ * @note Launch with one block per local tile
+ *
+ * @tparam quant    Quantity to gather
+ * @param src       Particle data
+ * @param scale     Scale factor
+ * @param d_data    Output data
+ */
+template < part3d::quantity quant >
+__global__
+void gather( 
+    part3d::particles_view src,
+    const float2 scale,
+    float * const __restrict__ d_data
+) {
+    const int  tile_id  = blockIdx.x;
+    const int3 tile_idx = part3d::tile_coords( tile_id, make_int3( src.local_ntiles.x, src.local_ntiles.y, src.local_ntiles.z ) );
+
+    // Spatial offsets of local tile
+    const int offx = (src.local_tile_start.x + tile_idx.x) * src.tile_dims.x;
+    const int offy = (src.local_tile_start.y + tile_idx.y) * src.tile_dims.y;
+    const int offz = (src.local_tile_start.z + tile_idx.z) * src.tile_dims.z;
+
+    // Offset and number of particles on particle buffer
+    const auto  offset = src.tile_offset[ tile_id ];
+    const auto  np     = src.tile_np[ tile_id ];
+
+    auto const * __restrict__ const ix = & src.ix[ offset ];
+    auto const * __restrict__ const x  = & src.x [ offset ];
+    auto const * __restrict__ const u  = & src.u [ offset ];
+
+    for( int idx = gpu::block::thread_rank(); idx < np; idx += gpu::block::num_threads() ) {
+        float val;
+        if constexpr( quant == part3d::quantity::x  ) val = (offx + ix[idx].x) + (0.5f + x[idx].x);
+        if constexpr( quant == part3d::quantity::y  ) val = (offy + ix[idx].y) + (0.5f + x[idx].y);
+        if constexpr( quant == part3d::quantity::z  ) val = (offz + ix[idx].z) + (0.5f + x[idx].z);
+        if constexpr( quant == part3d::quantity::ux ) val = u[idx].x;
+        if constexpr( quant == part3d::quantity::uy ) val = u[idx].y;
+        if constexpr( quant == part3d::quantity::uz ) val = u[idx].z;
+        d_data[ offset + idx ] = fma( scale.x, val, scale.y );
+    }
+}
+
+} // namespace kernel
+
+
+/**
+ * @brief Gather data from a specific particle quantity in a device buffer, scaling values
+ * 
+ * @warning This expects the particle buffer to be compact, it will fail if 
+ *          called with a non-compact buffer.
+ *
+ * @param quant     Quantity to gather
+ * @param d_data    Output data buffer, assumed to have size >= np
+ * @param scale     Scale factor for data
+ */
+void species::gather( part3d::quantity quant, float * const __restrict__ d_data, 
+    const float2 scale ) const
+{
+    const dim3 grid( part3d::local_tiles( particles -> get_local_ntiles() ) );
+    const dim3 block( 1024 );
+
+    auto view = particles -> view();
+
+    // Gather data on device
+    switch (quant) {
+    case part3d::quantity::x : 
+        kernel::gather<part3d::quantity::x>  <<<grid,block>>> ( view, scale, d_data );
+        break; 
+    case part3d::quantity::y: 
+        kernel::gather<part3d::quantity::y> <<<grid,block>>> ( view, scale, d_data );
+        break; 
+    case part3d::quantity::z: 
+        kernel::gather<part3d::quantity::z> <<<grid,block>>> ( view, scale, d_data );
+        break; 
+    case part3d::quantity::ux: 
+        kernel::gather<part3d::quantity::ux> <<<grid,block>>> ( view, scale, d_data );
+        break; 
+    case part3d::quantity::uy: 
+        kernel::gather<part3d::quantity::uy> <<<grid,block>>> ( view, scale, d_data );
+        break; 
+    case part3d::quantity::uz: 
+        kernel::gather<part3d::quantity::uz> <<<grid,block>>> ( view, scale, d_data );
+        break;
+    }
+}
+
+/**
+ * @brief Save particle data to file
+ * 
+ */
+void species::save() const {
+
+    const std::string path = "PARTICLES";
+
+    const part3d::quantity quants[] = {
+        part3d::quantity::x, part3d::quantity::y, part3d::quantity::z,
+        part3d::quantity::ux, part3d::quantity::uy, part3d::quantity::uz
+    };
+
+    const char * qnames[] = {
+        "x","y","z",
+        "ux","uy","uz"
+    };
+
+    const char * qlabels[] = {
+        "x","y","z",
+        "u_x","u_y","u_z"
+    };
+
+    const char * qunits[] = {
+        "c/\\omega_n", "c/\\omega_n", "c/\\omega_n",
+        "c","c","c"
+    };
+
+    zdf::iteration iter_info = {
+        .name = (char*) "ITERATION",
+        .n = iter,
+        .t = iter * dt,
+        .time_units = (char *) "1/\\omega_n"
+    };
+
+    // Omit number of particles, this will be filled in later
+    zdf::part_info info = {
+        .name = name.c_str(),
+        .label = (char *) name.c_str(),
+        .nquants = 6,
+        .quants = (char **) qnames,
+        .qlabels = (char **) qlabels,
+        .qunits = (char **) qunits,
+    };
+
+    // Get total number of particles to save
+    uint64_t local = local_np();
+    uint64_t global = 0;
+
+    particles -> parallel.allreduce( &local, &global, 1, mpi::sum );
+
+    // Update metadata entry
+    info.np = global;
+
+    if ( global > 0 ) {
+        // Create a communicator including only the nodes with local particles
+        int color = ( local > 0 ) ? 1 : MPI_UNDEFINED;
+        MPI_Comm comm;
+        MPI_Comm_split( particles -> parallel.get_comm(), color, 0, & comm );
+
+        // Only nodes with particles are involved in this section
+        if ( local > 0 ) {
+
+            // Get rank in new communicator
+            int rank;
+            MPI_Comm_rank( comm, & rank );
+
+            // Open file
+            zdf::par_file part_file;
+            zdf::open_part_file( part_file, info, iter_info, path+"/"+info.name, comm );
+
+            // create the datasets
+            std::vector<zdf::dataset> dsets( info.nquants );
+
+            for( uint32_t i = 0; i < info.nquants; i++ ) {
+                dsets[i].name      = info.quants[i];
+                dsets[i].data_type = zdf::data_type<float>();
+                dsets[i].ndims     = 1;
+                dsets[i].data      = nullptr;
+                dsets[i].count[0]  = global; 
+
+                if ( !zdf::start_cdset( part_file, dsets[i] ) ) {
+                    util::fatal( 
+                        "species::save() - Unable to create chunked dataset " + 
+                        std::string(dsets[i].name) );
+                }
+            }
+
+            // Allocate buffer for gathering particle data
+            float *d_data = gpu::device::malloc<float>( local );
+            float *h_data = gpu::host::malloc<float>( local );
+
+            // Get offsets - this avoids recalculating offsets for each quantity
+            uint64_t file_off;
+            MPI_Exscan( &local, &file_off, 1, MPI_UINT64_T, MPI_SUM, comm );
+            if ( rank == 0 ) file_off = 0;
+
+            // Local data chunk
+            zdf::chunk chunk;
+            chunk.count[0] = local;
+            chunk.start[0] = file_off;
+            chunk.stride[0] = 1;
+            chunk.data = h_data;
+
+            float2 scale;
+            
+            // Positions are scaled before saving to file
+            scale = make_float2( dx.x, 0 );
+            gather( part3d::quantity::x, d_data, scale );
+            gpu::device::memcpy_tohost( h_data, d_data, local );
+            zdf::write_cdset( part_file, dsets[0], chunk, file_off );
+
+            scale = make_float2( dx.y, 0 );
+            gather( part3d::quantity::y, d_data, scale );
+            gpu::device::memcpy_tohost( h_data, d_data, local );
+            zdf::write_cdset( part_file, dsets[1], chunk, file_off );
+
+            scale = make_float2( dx.z, 0 );
+            gather( part3d::quantity::z, d_data, scale );
+            gpu::device::memcpy_tohost( h_data, d_data, local );
+            zdf::write_cdset( part_file, dsets[2], chunk, file_off );
+
+            // Remaining quantities are saved "as is"
+            for( uint32_t i = 3; i < info.nquants; i++ ) {
+                gather( quants[i], d_data );
+                gpu::device::memcpy_tohost( h_data, d_data, local );
+                zdf::write_cdset( part_file, dsets[i], chunk, file_off );
+            }
+
+            // Free temporary memory
+            gpu::device::free( d_data );
+            gpu::host::free( h_data );
+
+            // close the datasets
+            for( uint32_t i = 0; i < info.nquants; i++ ) 
+                zdf::end_cdset( part_file, dsets[i] );
+
+            // Close the file
+            zdf::close_file( part_file );
+
+            MPI_Comm_free(&comm);
+        }
+
+    } else {
+        // No particles - root node creates an empty file
+        if ( particles -> parallel.root() ) {
+            zdf::file part_file;
+            zdf::open_part_file( part_file, info, iter_info, path+"/"+info.name );
+
+            for ( uint32_t i = 0; i < info.nquants; i ++) {
+                zdf::add_quant_part_file( part_file, info.quants[i],  nullptr, 0 );
+            }
+
+            zdf::close_file( part_file );
+        }
+    }
+}
+
+namespace phasespace {
+
+/**
+ * @brief Phasespace value of particle i
+ *
+ * @note Positions are in cell units, relative to the global grid origin
+ */
+template < phasespace::quantity quant >
+__device__
+float value ( int const i, int3 const shift,
+    int3 const * const __restrict__ ix, float3 const * const __restrict__ x,
+    float3 const * const __restrict__ u )
+{
+    if constexpr ( quant == quantity::x  ) return ( shift.x + ix[i].x ) + ( x[i].x + 0.5f );
+    if constexpr ( quant == quantity::y  ) return ( shift.y + ix[i].y ) + ( x[i].y + 0.5f );
+    if constexpr ( quant == quantity::z  ) return ( shift.z + ix[i].z ) + ( x[i].z + 0.5f );
+    if constexpr ( quant == quantity::ux ) return u[i].x;
+    if constexpr ( quant == quantity::uy ) return u[i].y;
+    if constexpr ( quant == quantity::uz ) return u[i].z;
+}
+
+/**
+ * @brief Converts a phasespace range to cell units for spatial quantities
+ */
+template < phasespace::quantity quant >
+inline float2 cell_range( float2 range, float3 const dx ) {
+    if constexpr ( quant == quantity::x ) { range.x /= dx.x; range.y /= dx.x; }
+    if constexpr ( quant == quantity::y ) { range.x /= dx.y; range.y /= dx.y; }
+    if constexpr ( quant == quantity::z ) { range.x /= dx.z; range.y /= dx.z; }
+    return range;
+}
+
+namespace kernel {
+
+/**
+ * @brief Deposits a 1D phasespace (linear interpolation)
+ *
+ * @note Launch with one block per local tile
+ */
+template < phasespace::quantity quant >
+__global__
+void dep_pha1(
+    float * const __restrict__ d_data, float2 const range, int const size,
+    float const norm, 
+    part3d::particles_view const part )
+{
+    const int  tid      = blockIdx.x;
+    const int3 tile_idx = part3d::tile_coords( tid, make_int3( part.local_ntiles.x, part.local_ntiles.y, part.local_ntiles.z ) );
+    const uint3 tile_dims = part.tile_dims;
+
+    const int part_offset = part.tile_offset[ tid ];
+    const int np          = part.tile_np[ tid ];
+    int3   const * __restrict__ ix = &part.ix[ part_offset ];
+    float3 const * __restrict__ x  = &part.x[ part_offset ];
+    float3 const * __restrict__ u  = &part.u[ part_offset ];
+
+    float const pha_rdx = size / (range.y - range.x);
+
+    const int3 shift = make_int3(
+        (part.local_tile_start.x + tile_idx.x) * tile_dims.x,
+        (part.local_tile_start.y + tile_idx.y) * tile_dims.y,
+        (part.local_tile_start.z + tile_idx.z) * tile_dims.z
+    );
+
+    for( int i = gpu::block::thread_rank(); i < np; i += gpu::block::num_threads() ) {
+        float d = phasespace::value<quant>( i, shift, ix, x, u );
+
+        float n =  (d - range.x ) * pha_rdx - 0.5f;
+        int   k = floorf( n );
+        float w = n - k;
+
+        // Atomic across threads and tiles
+        if ((k   >= 0) && (k   < size)) gpu::device::atomic_fetch_add( &d_data[k  ], (1-w) * norm );
+        if ((k+1 >= 0) && (k+1 < size)) gpu::device::atomic_fetch_add( &d_data[k+1],    w  * norm );
+    }
+}
+
+/**
+ * @brief Deposits a 2D phasespace (bilinear interpolation)
+ *
+ * @note Launch with one block per local tile
+ */
+template < phasespace::quantity quant0, phasespace::quantity quant1 >
+__global__
+void dep_pha2(
+    float * const __restrict__ d_data, 
+    float2 const range0, int const size0,
+    float2 const range1, int const size1,
+    float const norm, 
+    part3d::particles_view const part )
+{
+    static_assert( quant1 > quant0, "quant1 must be > quant0" );
+
+    const int  tid      = blockIdx.x;
+    const int3 tile_idx = part3d::tile_coords( tid, make_int3( part.local_ntiles.x, part.local_ntiles.y, part.local_ntiles.z ) );
+    const uint3 tile_dims = part.tile_dims;
+
+    const int part_offset = part.tile_offset[ tid ];
+    const int np          = part.tile_np[ tid ];
+    int3   const * __restrict__ ix  = &part.ix[ part_offset ];
+    float3 const * __restrict__ x   = &part.x[ part_offset ];
+    float3 const * __restrict__ u   = &part.u[ part_offset ];
+
+    float const pha_rdx0 = size0 / (range0.y - range0.x);
+    float const pha_rdx1 = size1 / (range1.y - range1.x);
+
+    const int3 shift = make_int3(
+        (part.local_tile_start.x + tile_idx.x) * tile_dims.x,
+        (part.local_tile_start.y + tile_idx.y) * tile_dims.y,
+        (part.local_tile_start.z + tile_idx.z) * tile_dims.z
+    );
+
+    for( int i = gpu::block::thread_rank(); i < np; i += gpu::block::num_threads() ) {
+        float d0 = phasespace::value<quant0>( i, shift, ix, x, u );
+
+        float n0 =  (d0 - range0.x ) * pha_rdx0 - 0.5f;
+        int   k0 = floorf( n0 );
+        float w0 = n0 - k0;
+
+        float d1 = phasespace::value<quant1>( i, shift, ix, x, u );
+
+        float n1 =  (d1 - range1.x ) * pha_rdx1 - 0.5f;
+        int   k1 = floorf( n1 );
+        float w1 = n1 - k1;
+
+        // Most common case, particle inside grid for all deposits
+        if ( k0 >= 0 && k0+1 < size0 && k1 >= 0 && k1+1 < size1 ) {
+            gpu::device::atomic_fetch_add( &d_data[(k1  )*size0 + k0  ], (1-w0) * (1-w1) * norm );
+            gpu::device::atomic_fetch_add( &d_data[(k1  )*size0 + k0+1],    w0  * (1-w1) * norm );
+            gpu::device::atomic_fetch_add( &d_data[(k1+1)*size0 + k0  ], (1-w0) *    w1  * norm );
+            gpu::device::atomic_fetch_add( &d_data[(k1+1)*size0 + k0+1],    w0  *    w1  * norm );
+        } else {
+            // corner cases
+            if ((k1   >= 0) && (k1   < size1)) {
+                if ((k0   >= 0) && (k0   < size0)) 
+                    gpu::device::atomic_fetch_add( &d_data[(k1  )*size0 + k0  ], (1-w0) * (1-w1) * norm );
+                if ((k0+1 >= 0) && (k0+1 < size0)) 
+                    gpu::device::atomic_fetch_add( &d_data[(k1  )*size0 + k0+1],    w0  * (1-w1) * norm );
+            }
+            if ((k1+1 >= 0) && (k1+1 < size1)) {
+                if ((k0   >= 0) && (k0   < size0)) 
+                    gpu::device::atomic_fetch_add( &d_data[(k1+1)*size0 + k0  ], (1-w0) *    w1  * norm );
+                if ((k0+1 >= 0) && (k0+1 < size0)) 
+                    gpu::device::atomic_fetch_add( &d_data[(k1+1)*size0 + k0+1],    w0  *    w1  * norm );
+            }
+        }
+    }
+}
+
+} // namespace kernel
+
+
+/**
+ * @brief Helper function to dispatch the appropriate template phasespace deposition
+ * 
+ * @note 
+ * The lambda function should be declared as [&] ( auto qc ), and start with
+ *     constexpr auto quant = decltype(qc)::value;
+ * The dep_pha kernel can then be called using:
+ *     dep_pha1<quant>(...)
+ *
+ * @tparam F    Generic lambda function type
+ * @param q     Phasespace quantity to deposit
+ * @param f     lambda function that calls the dep_pha* kernel
+ */
+template < typename F >
+inline void dispatch( quantity q, F && f ) {
+    switch( q ) {
+    case quantity::x : f( std::integral_constant< quantity, quantity::x >{} ); break;
+    case quantity::y : f( std::integral_constant< quantity, quantity::y >{} ); break;
+    case quantity::z : f( std::integral_constant< quantity, quantity::z >{} ); break;
+    case quantity::ux: f( std::integral_constant< quantity, quantity::ux>{} ); break;
+    case quantity::uy: f( std::integral_constant< quantity, quantity::uy>{} ); break;
+    case quantity::uz: f( std::integral_constant< quantity, quantity::uz>{} ); break;
+    }
+}
+
+} // namespace phasespace
+
+
+/**
+ * @brief Deposit 1D phasespace
+ * 
+ * Output data will be zeroed before deposition
+ * 
+ * @param d_data    Output (device) data
+ * @param quant     Phasespace quantity
+ * @param range     Phasespace value range
+ * @param size      Phasespace grid size
+ */
+void species::dep_phasespace( float * const d_data, const phasespace::quantity quant, 
+    float2 range, const int size ) const
+{
+    // Zero device memory
+    gpu::device::zero( d_data, size );
+    
+    // In OSIRIS we don't take the absolute value of q
+    float norm = fabs(q) * ( dx.x * dx.y * dx.z ) *
+                 size / (range.y - range.x) ;
+
+    dim3 grid( part3d::local_tiles( particles -> get_local_ntiles() ) );
+    auto block = 64;
+
+    // Launch the appropriate phasespace deposition kernel
+    phasespace::dispatch(quant, [&] ( auto quant_c ) {
+        constexpr auto quant = decltype(quant_c)::value;
+        
+        // Normalize range to cell sizes, if required
+        float2 const crange = phasespace::cell_range<quant>( range, dx );
+        
+        phasespace::kernel::dep_pha1<quant> <<< grid, block >>> (
+            d_data, crange, size, norm, 
+            particles -> view()
+        );
+    });
+}
+
+/**
+ * @brief Deposits a 2D phasespace in a device buffer
+ * 
+ * @param d_data    Pointer to device buffer
+ * @param quant0    Quantity 0
+ * @param range0    Range of values of quantity 0
+ * @param size0     Phasespace grid size for quantity 0
+ * @param quant0    Quantity 1
+ * @param range1    Range of values of quantity 1
+ * @param size1     Phasespace grid size for quantity 1
+ */
+void species::dep_phasespace( 
+    float * const d_data,
+    const phasespace::quantity quant0, float2 range0, const int size0,
+    const phasespace::quantity quant1, float2 range1, const int size1 ) const
+{
+    // Zero device memory
+    gpu::device::zero( d_data, size0 * size1 );
+
+    // In OSIRIS we don't take the absolute value of q
+    float norm = fabs(q) * ( dx.x * dx.y * dx.z ) *
+                          ( size0 / (range0.y - range0.x) ) *
+                          ( size1 / (range1.y - range1.x) );
+
+    dim3 grid( part3d::local_tiles( particles -> get_local_ntiles() ) );
+    auto block = 64;
+
+    // Launch the appropriate phasespace deposition kernel
+    phasespace::dispatch(quant0, [&] ( auto qc0 ) {
+    phasespace::dispatch(quant1, [&] ( auto qc1 ) {
+
+        constexpr auto quant0 = decltype(qc0)::value;
+        constexpr auto quant1 = decltype(qc1)::value;
+        
+        // Don't generate code for quant1 <= quant0
+        if constexpr ( quant1 > quant0 ) {
+
+            // Normalize range to cell sizes, if required
+            float2 const crange0 = phasespace::cell_range<quant0>( range0, dx );
+            float2 const crange1 = phasespace::cell_range<quant1>( range1, dx );
+            
+            phasespace::kernel::dep_pha2<quant0,quant1> <<< grid, block >>> (
+                d_data, crange0, size0, crange1, size1, norm, 
+                particles -> view()
+            );
+        }
+    });
+    });
+}
+
+/**
+ * @brief Save 1D phasespace
+ * 
+ * @param q         Phasespace quantity
+ * @param range     Phasespace range
+ * @param size      Phasespace grid size
+ */
+void species::save_phasespace( phasespace::quantity quant, float2 const range, 
+    int const size ) const
+{
+    // Get metadata for quantity
+    std::string qname, qlabel, qunits;
+    phasespace::qinfo( quant, qname, qlabel, qunits );
+    
+    // Prepare file info
+    zdf::grid_axis axis = {
+        .name = (char *) qname.c_str(),
+        .min = range.x,
+        .max = range.y,
+        .label = (char *) qlabel.c_str(),
+        .units = (char *) qunits.c_str()
+    };
+
+    std::string pha_name  = name + "-" + qname;
+    std::string pha_label = name + "\\,(" + qlabel+")";
+
+    zdf::grid_info info = {
+        .name = (char *) pha_name.c_str(),
+        .ndims = 1,
+        .label = (char *) pha_label.c_str(),
+        .units = (char *) "n_e",
+        .axis  = &axis
+    };
+
+    info.count[0] = size;
+
+    zdf::iteration iter_info = {
+        .name = (char *) "ITERATION",
+        .n = iter,
+        .t = iter * dt,
+        .time_units = (char *) "1/\\omega_n"
+    };
+
+    // Deposit local 1D phasespace
+    float * d_data = gpu::device::malloc<float>( size );
+
+    dep_phasespace( d_data, quant, range, size );
+
+    // Add contributions from all parallel nodes to root node
+    particles -> parallel.reduce( d_data, size, mpi::sum );
+
+    // Save file (data is on root node)
+    if ( particles -> parallel.root() ) {
+        float * h_data = gpu::host::malloc<float>( size );
+        gpu::device::memcpy_tohost(  h_data, d_data, size );
+        zdf::save_grid( h_data, info, iter_info, "PHASESPACE/" + name );
+        gpu::host::free( h_data );
+    }
+
+    gpu::device::free( d_data );
+}
+
+/**
+ * @brief Save 2D phasespace
+ * 
+ * @param quant0    Quantity 0
+ * @param range0    Range of values of quantity 0
+ * @param size0     Phasespace grid size for quantity 0
+ * @param quant1    Quantity 1
+ * @param range1    Range of values of quantity 1
+ * @param size1     Phasespace grid size for quantity 0
+ */
+void species::save_phasespace( 
+    phasespace::quantity quant0, float2 const range0, int const size0,
+    phasespace::quantity quant1, float2 const range1, int const size1 )
+    const
+{
+
+    if ( quant0 >= quant1 ) {
+        mpi::cout << "(*error*) for 2D phasespaces, the 2nd quantity must be indexed higher"
+                     " than the first one, phasespace not saved\n";
+        return;
+    }
+
+    std::string qname0, qlabel0, qunits0;
+    std::string qname1, qlabel1, qunits1;
+
+    phasespace::qinfo( quant0, qname0, qlabel0, qunits0 );
+    phasespace::qinfo( quant1, qname1, qlabel1, qunits1 );
+    
+    // Prepare file info
+    zdf::grid_axis axis[2] = {
+        zdf::grid_axis {
+            .name = (char *) qname0.c_str(),
+            .min = range0.x,
+            .max = range0.y,
+            .label = (char *) qlabel0.c_str(),
+            .units = (char *) qunits0.c_str()
+        },
+        zdf::grid_axis {
+            .name = (char *) qname1.c_str(),
+            .min = range1.x,
+            .max = range1.y,
+            .label = (char *) qlabel1.c_str(),
+            .units = (char *) qunits1.c_str()
+        }
+    };
+
+    std::string pha_name  = name + "-" + qname0 + qname1;
+    std::string pha_label = name + " \\,(" + qlabel0 + "\\rm{-}" + qlabel1+")";
+
+    zdf::grid_info info = {
+        .name = (char *) pha_name.c_str(),
+        .ndims = 2,
+        .count = { static_cast<unsigned>(size0), static_cast<unsigned>(size1), 0 },
+        .label = (char *) pha_label.c_str(),
+        .units = (char *) "n_e",
+        .axis  = axis
+    };
+
+    zdf::iteration iter_info = {
+        .name = (char *) "ITERATION",
+        .n = iter,
+        .t = iter * dt,
+        .time_units = (char *) "1/\\omega_n"
+    };
+
+    // Deposit local 2D phasespace
+    float * d_data = gpu::device::malloc<float>( size0 * size1 );
+    dep_phasespace( d_data, quant0, range0, size0, quant1, range1, size1 );
+
+    // Add contributions from all parallel nodes to root node
+    particles -> parallel.reduce( d_data, size0 * size1, mpi::sum );
+
+    // Save file (data is on root node)
+    if ( particles -> parallel.root() ) {
+        float * h_data = gpu::host::malloc<float>( size0 * size1 );
+        gpu::device::memcpy_tohost( h_data, d_data, size0 * size1 );
+        zdf::save_grid( h_data, info, iter_info, "PHASESPACE/" + name );
+        gpu::host::free( h_data );
+    }
+
+    gpu::device::free( d_data );
+}
+
 } // namespace em3ds
