@@ -665,6 +665,39 @@ class cart3d : public cart {
         };
     };
 
+    /// @brief Tag type selecting the y / z swapping constructor
+    struct swap_yz_t {};
+
+    /**
+     * @brief Construct a copy of an existing partition with the y and z
+     *        directions swapped
+     *
+     * @note Creates a new cartesian communicator with y and z swapped, keeping
+     *       the same MPI ranks (e.g. a (1,1,P) z slab partition becomes a
+     *       (1,P,1) y slab partition). This is used for the k-space grids of
+     *       3D FFTs, which are distributed along ky. As for the cart2d
+     *       transposed partition, it is only possible for partitions along a
+     *       single direction (y or z, with dims.x == 1), since MPI assigns
+     *       coordinates in row-major order.
+     * @note Collective: must be called by all processes.
+     *
+     * @param src   Source partition
+     */
+    cart3d( const cart3d & src, swap_yz_t ) :
+        cart3d( swapped_yz_dims( src ), make_int3( src.periodic.x, src.periodic.z, src.periodic.y ) )
+    {
+        // Sanity checks: same rank, swapped position in the parallel domain
+        if ( rank != src.rank ) {
+            util::fatal( "Swapped (y/z) partition: rank mismatch (" + std::to_string( rank ) +
+                        " vs " + std::to_string( src.rank ) + ")" );
+        }
+
+        if ( coords.x != src.coords.x || coords.y != src.coords.z || coords.z != src.coords.y ) {
+            util::fatal( "Swapped (y/z) partition: coordinates " + to_string( coords ) +
+                        " are not the y/z swap of " + to_string( src.coords ) );
+        }
+    }
+
     /**
      * @brief Delete the default copy constructor
      *
@@ -701,6 +734,22 @@ class cart3d : public cart {
      */
     void info() const {
         mpi::cout << '[' << rank << '/' << size << "] - coords " << coords << '\n';
+    }
+
+    /**
+     * @brief Partition dimensions with y and z swapped
+     *
+     * @note Calls util::fatal() if `src` is not a partition along y or z only
+     *
+     * @param src       Source partition
+     * @return uint3    Swapped dimensions
+     */
+    static uint3 swapped_yz_dims( const cart3d & src ) {
+        if ( src.dims.x != 1 || ( src.dims.y != 1 && src.dims.z != 1 ) ) {
+            util::fatal( "Swapped (y/z) partition requires a partition along y or z only, got " +
+                         to_string( src.dims ) );
+        }
+        return make_uint3( src.dims.x, src.dims.z, src.dims.y );
     }
 
     /**
