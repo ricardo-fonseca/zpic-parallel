@@ -75,10 +75,16 @@ CFLAGS   += $(INCLUDES)
 
 # --------------------------------------------------------------------------- #
 
-# Physics classes (added in the following steps)
+# Physics classes
 SOURCE = charge.cu current.cu emf.cu laser.cu
 
-# Simulation driver (added in a later step)
+SOURCE += density.cu
+SOURCE += udist.cu
+SOURCE += species.cu
+
+SOURCE += part3d/particles.cu
+
+# Simulation driver (tests / benchmarks such as the Weibel instability)
 MAIN = main.cu
 TARGET = zpic
 
@@ -96,8 +102,8 @@ DEPDIR := .deps
 #   common/ -> $(OBJDIR)/common/part/particles.o
 #   zdf/    -> $(OBJDIR)/zdf/zdf.o
 # Shared compiled sources: COMMON_SRC holds the 2D particle code, which em3ds
-# does not use (the 3D particle code will be added with the species class)
-EM3DS_COMMON_SRC :=
+# does not use; em3ds uses the 3D version instead.
+EM3DS_COMMON_SRC := part/sort3d.cu
 
 OBJS := $(patsubst %,$(OBJDIR)/%.o,$(basename $(SOURCE))) \
         $(patsubst %,$(OBJDIR)/common/%.o,$(basename $(EM3DS_COMMON_SRC))) \
@@ -118,10 +124,8 @@ CPPMSG  := $(shell tput bold && tput setaf 4 && echo "[c++]" && tput sgr0)
 CUDAMSG := $(shell tput bold && tput setaf 5 && echo "[cuda]" && tput sgr0)
 LINKMSG := $(shell tput bold && tput setaf 2 && echo "[link]" && tput sgr0)
 
-# The simulation driver (main.cu) is added in a later step; until then the
-# default target builds the unit tests
 .PHONY: all
-all: $(TEST_TARGET)
+all: $(TARGET)
 
 .PHONY: test
 test: $(TEST_TARGET)

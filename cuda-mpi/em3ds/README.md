@@ -30,8 +30,19 @@
     laser `lon_x()` makes the laser fields divergence free on all modes,
     including the kx = 0 plane
   - The k = 0 (uniform) current mode is ignored, as in em2ds
-- [ ] Step 4: species, simulation class and driver (Weibel benchmark)
-- [ ] Step 5: diagnostics, k-space data output (`frho`, `fJ`, `fE`, `fEt`, `fB`)
+- [x] Step 4: species, simulation class and driver
+  - `em3ds::species`: node centered field interpolation, Boris /
+    Euler-Rodrigues pushers, current deposited at the time centered
+    position and charge at the new position (linear weights at the cell
+    nodes, as in em2ds; no charge conserving deposit is needed since the
+    longitudinal field comes from the charge density). Periodic boundaries
+    only. Uses the em3d 3D particle classes (`part3d`, `common/part`), density
+    profiles and velocity distributions
+  - `em3ds::simulation` (`em3ds.hpp`): partition (1, 1, P) from the number of
+    MPI processes, energy diagnostics (`get_energy()`, `energy_info()`)
+  - `main.cu`: Weibel benchmark, same parameters as em3d
+- [ ] Step 5: diagnostics (species charge, particles, phasespaces), k-space
+      data output (`frho`, `fJ`, `fE`, `fEt`, `fB`)
 
 ## Data distribution
 
@@ -54,6 +65,23 @@ an error message otherwise.
 The `[kz][ky_local][kx]` layout is checked by `test_fft_modes()` in `test.cu`
 against analytic values; if it fails it prints where the peak of each test
 mode was found.
+
+## Running simulations / benchmarks
+
+`main.cu` is the simulation driver (`make` builds `zpic`), with the em3ds
+`simulation` class in `em3ds.hpp`. The parallel partition is always
+(1, 1, P), with P the number of MPI processes, so the number of z tiles must
+be divisible by P:
+
+```bash
+make
+./zpic -t weibel                    # 1 process
+./mpgrun 4 ./zpic -t weibel         # 4 processes sharing 1 GPU
+./zpic -t weibel -g 16,16,32 -n 200 # 128 x 128 x 256 cells, 200 iterations
+```
+
+The Weibel benchmark uses the em3d parameters: 128^3 cells (16^3 tiles of
+8^3 cells), 2^3 particles per cell per species, 500 iterations.
 
 ## Building and running the tests
 

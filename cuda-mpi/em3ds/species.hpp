@@ -1,0 +1,403 @@
+#pragma once
+
+#include <string>
+#include <memory>
+#include <cmath>
+
+#include "parallel/partition.hpp"
+#include "part3d/particles.hpp"
+
+#include "emf.hpp"
+#include "current.hpp"
+#include "charge.hpp"
+
+#include "density.hpp"
+#include "udist.hpp"
+
+namespace em3ds {
+
+/**
+ * @brief Charged particles class
+ *
+ * @note 3D version of the em2ds species class. The field solve is spectral,
+ *       so all fields (and the current / charge deposited by the particles)
+ *       are defined at the cell nodes. Only periodic boundaries are
+ *       supported.
+ */
+class species {
+
+public:
+
+    enum class pusher{ boris = 0, euler };
+
+protected:
+
+    /// @brief Unique species identifier
+    int id;
+
+    /// @brief Number of particles per cell
+    uint3 ppc;
+
+    /// @brief reference particle charge
+    float q;
+
+    /// @brief Cell size
+    float3 dx;
+
+    /// @brief Simulation box size
+    float3 box;
+
+    /// @brief Time step
+    double dt;
+
+    /// @brief Iteration
+    int iter;
+
+    /// @brief Particle data buffer
+    part3d::particles *particles;
+
+    /// @brief Secondary data buffer to speed up some calculations
+    part3d::particles *tmp;
+
+    /// @brief Particle tile sort aux. data
+    part3d::particle_sort *sort;
+
+    /// @brief Initial density profile
+    std::unique_ptr<density::profile> density;
+
+    /// @brief Initial velocity distribution
+    std::unique_ptr<udist::type> udist;
+
+    /// @brief Number of particles being injected
+    int * np_inj;
+
+private:
+
+    /// @brief Total species energy on device
+    double * d_energy;
+
+    /// @brief Total number of particles moved
+    unsigned long long * d_nmove;
+
+public:
+
+    /// @brief Species name
+    const std::string name;
+
+    /// @brief  Mass over charge ratio
+    const float m_q;
+
+    /// @brief Type of particle pusher to use
+    species::pusher push_type;
+
+    /**
+     * @brief Construct a new Species object
+     *
+     * @param name  Name for the species object (used for diagnostics)
+     * @param m_q   Mass over charge ratio
+     * @param ppc   Number of particles per cell
+     */
+    species( std::string const name, float const m_q, uint3 const ppc ):
+    ppc(ppc), name(name), m_q(m_q)
+    {
+
+        // Validate parameters
+        if ( m_q == 0 ) {
+            util::fatal( "Invalid m_q value (0.0) must be not 0" );
+        }
+
+        if ( ppc.x < 1 || ppc.y < 1 || ppc.z < 1 ) {
+            util::fatal( "Invalid ppc value (" + to_string(ppc) +
+                "), must be >= 1 in all directions" );
+        }
+
+        // Set default parameters
+        density   = std::make_unique<density::uniform>( 1.0 );
+        udist     = std::make_unique<udist::none>();
+        push_type = species::pusher::boris;
+
+        // Nullify pointers to data structures
+        particles = nullptr;
+        tmp = nullptr;
+        sort = nullptr;
+        np_inj = nullptr;
+
+        // Invalidate parameters that will be set on initialize
+        id = 0;
+        q = 0;
+        dx = make_float3( 0, 0, 0 );
+        box = make_float3( 0, 0, 0 );
+        dt = 0;
+        iter = -1;
+
+        d_energy = nullptr;
+        d_nmove = nullptr;
+    }
+
+    species( const species & ) = delete;
+    species( species && ) = delete;
+    species & operator=( const species & ) = delete;
+    species & operator=( species && ) = delete;
+
+    /**
+     * @brief Initialize data structures and inject initial particle distribution
+     *
+     * @note The parallel partition must be periodic along all directions
+     *
+     * @param box               Global simulation box size
+     * @param global_ntiles     Global number of tiles
+     * @param tile_dims         Individual tile grid size
+     * @param dt                Time step
+     * @param id                Species unique identifier
+     * @param parallel          Parallel configuration
+     */
+    virtual void initialize( float3 const box_, uint3 const global_ntiles, uint3 const tile_dims,
+        double const dt_, int const id_, mpi::cart3d & parallel );
+
+    /**
+     * @brief Destroy the Species object
+     */
+    virtual ~species() {
+        gpu::device::free( np_inj );
+        gpu::device::free( d_energy );
+        gpu::device::free( d_nmove );
+
+        delete( tmp );
+        delete( sort );
+        delete( particles );
+    };
+
+    /**
+     * @brief Set the density profile object
+     *
+     * @param new_density   New density object to be cloned
+     */
+    virtual void set_density( density::profile const & new_density ) {
+        density = new_density.clone();
+
+        // Recompute charge normalization factor in case initialize()
+        // has already been called
+        q = copysign( density->n0 , m_q ) / (ppc.x * ppc.y * ppc.z);
+    }
+
+    /// @brief Get the density object
+    density::profile & get_density() { return * density; }
+
+    /// @brief Get the density object (read only)
+    const density::profile & get_density() const { return * density; }
+
+    /**
+     * @brief Set the velocity distribution object
+     *
+     * @param new_udist     New udist object to be cloned
+     */
+    virtual void set_udist( udist::type const & new_udist ) {
+        udist = new_udist.clone();
+    }
+
+    /// @brief Get the udist object
+    udist::type & get_udist() { return *udist; }
+
+    /// @brief Get the udist object (read only)
+    const udist::type & get_udist() const { return *udist; }
+
+    /**
+     * @brief Inject particles in the specified range of the simulation
+     *
+     * @param range     Range in which to inject particles
+     */
+    virtual void inject( bounds_3d<unsigned int> range ){
+
+        /// @brief position of lower corner of global grid in simulation units
+        float3 const global_ref = make_float3( 0, 0, 0 );
+
+        density -> inject( *particles, ppc, dx, global_ref, range );
+    }
+
+    /**
+     * @brief Inject particles in the complete simulation box
+     */
+    void inject() {
+        inject( particles -> local_range() );
+    }
+
+    /**
+     * @brief Gets number of particles that will be injected per tile
+     *
+     * @note Although the routine only considers injection in a specific
+     *       range, the number of particles to be injected is calculated on
+     *       all tiles (returning zero on those, as expected)
+     *
+     * @param range     Range in which to inject particles
+     * @param np        Device pointer to number of particles to be injected per tile
+     */
+    virtual void np_inject( bounds_3d<unsigned int> range, int * np ) {
+
+        /// @brief position of lower corner of global grid in simulation units
+        float3 const global_ref = make_float3( 0, 0, 0 );
+
+        density -> np_inject( *particles, ppc, dx, global_ref, range, np );
+    }
+
+    /**
+     * @brief Advance particle velocities
+     *
+     * @note Fields are interpolated from the cell nodes (no staggering)
+     *
+     * @param E     Electric field
+     * @param B     Magnetic field
+     */
+    void push( grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3<float> const & B );
+
+    /**
+     * @brief Move particles (advance positions) and deposit current / charge
+     *
+     * @note The current is deposited at the time centered position, the
+     *       charge at the final position (both at the cell nodes). Values are
+     *       accumulated on existing data.
+     *
+     * @param current   Electric current density
+     * @param charge    Electric charge density
+     */
+    void move( grid::tiled3d_vec3<float> & current, grid::tiled3d<float> & charge );
+
+    /**
+     * @brief Move particles (advance positions) without depositing current
+     */
+    void move();
+
+    /**
+     * @brief Free stream particles 1 timestep
+     *
+     * @note Particles are free-streamed (no momentum update), no current is
+     *       deposited. Used mostly for debug purposes.
+     */
+    virtual void advance() {
+
+        // Advance positions
+        move();
+
+        // Sort particles according to tile
+        particles -> tile_sort( *tmp, *sort );
+
+        // Increase internal iteration number
+        iter++;
+    }
+
+    /**
+     * @brief Free stream particles 1 timestep, depositing current / charge
+     *
+     * This routine will:
+     * 1. Advance positions and deposit current / charge
+     * 2. Sort particles according to tiles
+     *
+     * @param current   Electric current density
+     * @param charge    Electric charge density
+     */
+    virtual void advance( current &current, charge &charge ) {
+
+        // Advance positions and deposit current/charge
+        move( * current.J, * charge.rho );
+
+        // Sort particles according to tile
+        particles -> tile_sort( *tmp, *sort );
+
+        // Increase internal iteration number
+        iter++;
+    }
+
+    /**
+     * @brief Advance particles 1 iteration
+     *
+     * This routine will:
+     * 1. Advance momenta
+     * 2. Advance positions and deposit current / charge
+     * 3. Sort particles according to tiles
+     *
+     * @param emf       EM fields
+     * @param current   Electric current density
+     * @param charge    Electric charge density
+     */
+    virtual void advance( emf const &emf, current &current, charge &charge ){
+
+        // Advance momenta
+        push( * emf.E, * emf.B );
+
+        // Advance positions and deposit current/charge
+        move( * current.J, * charge.rho );
+
+        // Sort particles according to tile
+        particles -> tile_sort( *tmp, *sort );
+
+        // Increase internal iteration number
+        iter++;
+    }
+
+    /**
+     * @brief Deposit species charge
+     *
+     * @note Charge is accumulated on existing data, call add_from_gc()
+     *       afterwards
+     *
+     * @param charge    Charge density grid
+     */
+    void deposit_charge( grid::tiled3d<float> &charge ) const;
+
+    /**
+     * @brief Returns total time centered kinetic energy (local node)
+     *
+     * @note The energy is computed during push(); the value refers to the
+     *       last push
+     *
+     * @return double
+     */
+    double get_energy() const {
+        double energy;
+        gpu::device::memcpy_tohost( &energy, d_energy, 1 );
+
+        // Normalize and return
+        return energy * q * m_q * dx.x * dx.y * dx.z;
+    }
+
+    /**
+     * @brief Returns total number of particles moved on local node
+     *
+     * @return uint64_t
+     */
+    unsigned long long get_nmove() const {
+        unsigned long long nmove;
+        gpu::device::memcpy_tohost( &nmove, d_nmove, 1 );
+        return nmove;
+    }
+
+    /// @brief Gets the number of iterations
+    auto get_iter() const { return iter; }
+
+    /// @brief Reference particle charge
+    float get_q() const { return q; }
+
+    /// @brief Returns the maximum number of particles per tile
+    uint32_t tile_np_max() const { return particles -> tile_np_max(); }
+
+    /// @brief Returns the (node) local number of particles
+    uint64_t local_np() const { return particles -> local_np(); }
+
+    /**
+     * @brief Gets global number of particles
+     *
+     * @note By default, the correct result is only returned on root node
+     *
+     * @param all           Return result on all parallel nodes (defaults to false)
+     * @return uint64_t     Global number of particles
+     */
+    uint64_t global_np( bool all = false ) {
+        return particles -> global_np( all );
+    }
+
+    /**
+     * @brief Access to the particle data (e.g. for tests)
+     */
+    part3d::particles & get_particles() const { return * particles; }
+};
+
+} // namespace em3ds
