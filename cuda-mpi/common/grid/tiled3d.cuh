@@ -231,28 +231,58 @@ __device__ inline void box_for( uint3 const origin, uint3 const size,
  *       the same as packing whole values with box_for()). Must be called by
  *       all threads in the block.
  *
+ * @note Rows that are contiguous in the tile buffer are merged: boxes
+ *       spanning the full buffer along x (y and z layers) are processed as
+ *       size.z contiguous runs, and boxes spanning the full buffer along x
+ *       and y (z layers) as a single run, which reduces the index
+ *       calculations (integer divisions) per scalar from 3 to 1 (y layers) or
+ *       0 (z layers). Boxes not spanning the full buffer along x (x layers)
+ *       use 2 divisions per scalar.
+ *
  * @tparam nc       Number of scalar components per value
  * @param origin    Box origin, in tile buffer coordinates (guard cells
  *                  included, i.e. (0,0,0) is the first guard cell)
  * @param size      Box size (values)
- * @param ystride   Tile buffer y stride (values)
- * @param zstride   Tile buffer z stride (values)
+ * @param ystride   Tile buffer y stride (values), must be the buffer x size
+ * @param zstride   Tile buffer z stride (values), must be ystride times the
+ *                  buffer y size
  * @param f         Function to call
  */
 template< unsigned int nc, class F >
 __device__ inline void box_for_comp( uint3 const origin, uint3 const size,
     unsigned int const ystride, unsigned int const zstride, F f ) {
-    unsigned int const row  = size.x * nc;
-    unsigned int const nxy  = row * size.y;
-    unsigned int const n    = nxy * size.z;
     unsigned int const base = ( origin.z * zstride + origin.y * ystride + origin.x ) * nc;
     unsigned int const ys   = ystride * nc;
     unsigned int const zs   = zstride * nc;
-    for( unsigned int idx = gpu::block::thread_rank(); idx < n; idx += gpu::block::num_threads() ) {
-        unsigned int const i = idx % row;
-        unsigned int const j = ( idx / row ) % size.y;
-        unsigned int const k = idx / nxy;
-        f( base + k * zs + j * ys + i, idx );
+
+    if ( size.x == ystride ) {
+        if ( size.y * ystride == zstride ) {
+            // Single contiguous run
+            unsigned int const n = size.x * size.y * size.z * nc;
+            for( unsigned int idx = gpu::block::thread_rank(); idx < n; idx += gpu::block::num_threads() ) {
+                f( base + idx, idx );
+            }
+        } else {
+            // size.z contiguous runs (each spanning size.y rows)
+            unsigned int const run = size.x * size.y * nc;
+            unsigned int const n   = run * size.z;
+            for( unsigned int idx = gpu::block::thread_rank(); idx < n; idx += gpu::block::num_threads() ) {
+                unsigned int const k = idx / run;
+                unsigned int const i = idx - k * run;
+                f( base + k * zs + i, idx );
+            }
+        }
+    } else {
+        // size.y * size.z rows
+        unsigned int const row = size.x * nc;
+        unsigned int const n   = row * size.y * size.z;
+        for( unsigned int idx = gpu::block::thread_rank(); idx < n; idx += gpu::block::num_threads() ) {
+            unsigned int const r = idx / row;
+            unsigned int const i = idx - r * row;
+            unsigned int const k = r / size.y;
+            unsigned int const j = r - k * size.y;
+            f( base + k * zs + j * ys + i, idx );
+        }
     }
 }
 
@@ -278,6 +308,62 @@ template< int axis >
 __device__ inline uint3 layer_size( uint3 ext_dims, unsigned int const nlayers ) {
     comp<axis>( ext_dims ) = nlayers;
     return ext_dims;
+}
+
+/**
+ * @brief Restricts a set of layers (normal to `axis`) to the interior of the
+ *        tile along the directions that are processed after `axis` in a full
+ *        guard cell update (y and z for x layers, z for y layers)
+ *
+ * @note Used by copy_to_gc() (passes in x, y, z order): the guard cells of
+ *       the later directions are overwritten by the later passes (which
+ *       include the guard cells of the earlier ones), so the earlier passes
+ *       only need to copy the interior rows.
+ *
+ * @note Used by add_from_gc() (passes in z, y, x order): the values in the
+ *       guard cells of the earlier directions have already been added to
+ *       their destination by the earlier passes (which include the guard
+ *       cells of the later ones), so the later passes only need to add the
+ *       interior rows.
+ *
+ * @note In both cases this does not hold on the global (non-periodic) edges
+ *       of the domain, where no pass writes / adds the guard cells beyond the
+ *       edge: these may hold wall values (e.g. the upper PEC / PMC wall
+ *       nodes) or values that the boundary conditions fold back into the
+ *       domain (e.g. current deposited beyond a wall). On tiles at these
+ *       edges the guard cells on that side are kept.
+ *
+ * @param origin    (in/out) Box origin
+ * @param size      (in/out) Box size
+ * @param gc        Number of guard cells
+ * @param dims      Tile dimensions
+ * @param tile_idx  Local tile index
+ * @param ntiles    Local number of tiles
+ * @param open      Global non-periodic edges of the local node (no neighbor
+ *                  node): bit 0 / 1 - y lower / upper, bit 2 / 3 - z lower /
+ *                  upper
+ */
+template< int axis >
+__device__ inline void layer_partial( uint3 & origin, uint3 & size, bounds_3d<unsigned int> const gc,
+    uint3 const dims, uint3 const tile_idx, uint3 const ntiles, unsigned int const open ) {
+
+    // Restrict the range along direction d (1 - y, 2 - z) to the interior
+    // rows, except on the global edges
+    auto restrict = [&]( unsigned int & o, unsigned int & n, unsigned int const d,
+        bounds<unsigned int> const g, unsigned int const dim, unsigned int const t, unsigned int const nt ) {
+        bool const keep_lower = ( t == 0      ) && ( open & ( 1u << ( 2 * d - 2 ) ) );
+        bool const keep_upper = ( t == nt - 1 ) && ( open & ( 1u << ( 2 * d - 1 ) ) );
+        o = keep_lower ? 0 : g.lower;
+        n = ( keep_lower ? g.lower : 0 ) + dim + ( keep_upper ? g.upper : 0 );
+    };
+
+    if constexpr ( axis == 0 ) {
+        restrict( origin.y, size.y, 1, gc.y, dims.y, tile_idx.y, ntiles.y );
+        restrict( origin.z, size.z, 2, gc.z, dims.z, tile_idx.z, ntiles.z );
+    }
+    if constexpr ( axis == 1 ) {
+        restrict( origin.z, size.z, 2, gc.z, dims.z, tile_idx.z, ntiles.z );
+    }
 }
 
 /**
@@ -430,15 +516,19 @@ void scatter(
  *
  * @note Launch with grid( local_ntiles.x, local_ntiles.y, local_ntiles.z ).
  *       The full extent of the tile buffer (guard cells included) is copied
- *       along the other directions.
+ *       along the other directions, unless `partial` is set (see
+ *       layer_partial()).
  *
  * @tparam axis     Direction (0 - x, 1 - y, 2 - z)
+ * @tparam partial  Copy only the interior rows of the later directions
  * @param tiles     Tiled grid
  * @param periodic  Local periodic boundaries along `axis`
+ * @param open      Global non-periodic edges of the local node (only used
+ *                  if `partial` is set, see layer_partial())
  */
-template< int axis, typename T >
+template< int axis, bool partial, typename T >
 __global__
-void local_copy_to_gc( tiled3d_view<T> tiles, const int periodic )
+void local_copy_to_gc( tiled3d_view<T> tiles, const int periodic, const unsigned int open )
 {
     // Data is accessed component by component (coalesced access)
     using S = typename scalar_comp<T>::type;
@@ -462,7 +552,10 @@ void local_copy_to_gc( tiled3d_view<T> tiles, const int periodic )
         if ( nt >= 0 && lower > 0 ) {
             uint3 neighbor_idx = tile_idx; comp<axis>( neighbor_idx ) = nt;
             S const * __restrict__ neighbor = reinterpret_cast< S const * >( tiles.tile_buffer( neighbor_idx ) );
-            box_for_comp<nc>( layer_origin<axis>( 0 ), layer_size<axis>( ext_dims, lower ), ystride, zstride,
+            uint3 origin = layer_origin<axis>( 0 );
+            uint3 size   = layer_size<axis>( ext_dims, lower );
+            if constexpr ( partial ) layer_partial<axis>( origin, size, tiles.gc, tiles.tile_dims, tile_idx, tiles.local_ntiles, open );
+            box_for_comp<nc>( origin, size, ystride, zstride,
                 [&]( unsigned int const off, unsigned int ) {
                     local[ off ] = neighbor[ off + shift ];
                 }
@@ -475,7 +568,10 @@ void local_copy_to_gc( tiled3d_view<T> tiles, const int periodic )
         if ( nt >= 0 && upper > 0 ) {
             uint3 neighbor_idx = tile_idx; comp<axis>( neighbor_idx ) = nt;
             S const * __restrict__ neighbor = reinterpret_cast< S const * >( tiles.tile_buffer( neighbor_idx ) );
-            box_for_comp<nc>( layer_origin<axis>( lower + dims ), layer_size<axis>( ext_dims, upper ), ystride, zstride,
+            uint3 origin = layer_origin<axis>( lower + dims );
+            uint3 size   = layer_size<axis>( ext_dims, upper );
+            if constexpr ( partial ) layer_partial<axis>( origin, size, tiles.gc, tiles.tile_dims, tile_idx, tiles.local_ntiles, open );
+            box_for_comp<nc>( origin, size, ystride, zstride,
                 [&]( unsigned int const off, unsigned int ) {
                     local[ off ] = neighbor[ off - shift ];
                 }
@@ -490,15 +586,20 @@ void local_copy_to_gc( tiled3d_view<T> tiles, const int periodic )
  *
  * @note Launch with grid( local_ntiles.x, local_ntiles.y, local_ntiles.z ).
  *       The full extent of the tile buffer (guard cells included) is added
- *       along the other directions.
+ *       along the other directions, unless `partial` is set (see
+ *       layer_partial()).
  *
  * @tparam axis     Direction (0 - x, 1 - y, 2 - z)
+ * @tparam partial  Add only the interior rows of the earlier directions
+ *                  (passes in z, y, x order)
  * @param tiles     Tiled grid
  * @param periodic  Local periodic boundaries along `axis`
+ * @param open      Global non-periodic edges of the local node (only used
+ *                  if `partial` is set, see layer_partial())
  */
-template< int axis, typename T >
+template< int axis, bool partial, typename T >
 __global__
-void local_add_from_gc( tiled3d_view<T> tiles, const int periodic )
+void local_add_from_gc( tiled3d_view<T> tiles, const int periodic, const unsigned int open )
 {
     // Data is accessed component by component (coalesced access)
     using S = typename scalar_comp<T>::type;
@@ -522,7 +623,10 @@ void local_add_from_gc( tiled3d_view<T> tiles, const int periodic )
         if ( nt >= 0 && upper > 0 ) {
             uint3 neighbor_idx = tile_idx; comp<axis>( neighbor_idx ) = nt;
             S const * __restrict__ neighbor = reinterpret_cast< S const * >( tiles.tile_buffer( neighbor_idx ) );
-            box_for_comp<nc>( layer_origin<axis>( lower ), layer_size<axis>( ext_dims, upper ), ystride, zstride,
+            uint3 origin = layer_origin<axis>( lower );
+            uint3 size   = layer_size<axis>( ext_dims, upper );
+            if constexpr ( partial ) layer_partial<axis>( origin, size, tiles.gc, tiles.tile_dims, tile_idx, tiles.local_ntiles, open );
+            box_for_comp<nc>( origin, size, ystride, zstride,
                 [&]( unsigned int const off, unsigned int ) {
                     local[ off ] += neighbor[ off + shift ];
                 }
@@ -539,7 +643,10 @@ void local_add_from_gc( tiled3d_view<T> tiles, const int periodic )
         if ( nt >= 0 && lower > 0 ) {
             uint3 neighbor_idx = tile_idx; comp<axis>( neighbor_idx ) = nt;
             S const * __restrict__ neighbor = reinterpret_cast< S const * >( tiles.tile_buffer( neighbor_idx ) );
-            box_for_comp<nc>( layer_origin<axis>( dims ), layer_size<axis>( ext_dims, lower ), ystride, zstride,
+            uint3 origin = layer_origin<axis>( dims );
+            uint3 size   = layer_size<axis>( ext_dims, lower );
+            if constexpr ( partial ) layer_partial<axis>( origin, size, tiles.gc, tiles.tile_dims, tile_idx, tiles.local_ntiles, open );
+            box_for_comp<nc>( origin, size, ystride, zstride,
                 [&]( unsigned int const off, unsigned int ) {
                     local[ off ] += neighbor[ off - shift ];
                 }
@@ -959,9 +1066,17 @@ class tiled3d {
      * @brief Copies edge values to neighboring guard cells along `axis`,
      *        including cells on other parallel nodes
      *
+     * @note With `partial` set, the local copies (between tiles on this node)
+     *       only cover the interior rows of the directions processed later
+     *       (see kernel::tiled3d::layer_partial()); use only as part of a
+     *       full x, y, z update. Messages always cover the full extent.
+     *
+     * @tparam axis     Direction (0 - x, 1 - y, 2 - z)
+     * @tparam partial  Local copies of the interior rows only
+     *
      * @warning Collective operation, must be called by all parallel nodes.
      */
-    template< int axis >
+    template< int axis, bool partial = false >
     void copy_to_gc_dir() {
 
         // Get neighbors
@@ -1010,7 +1125,7 @@ class tiled3d {
         {
             dim3 const grid( local_ntiles.x, local_ntiles.y, local_ntiles.z );
             int const periodic = comp<axis>( local_periodic );
-            kernel::tiled3d::local_copy_to_gc< axis > <<< grid, block >>> ( view(), periodic );
+            kernel::tiled3d::local_copy_to_gc< axis, partial > <<< grid, block >>> ( view(), periodic, open_edges() );
         }
 
         // Wait for receive messages
@@ -1033,12 +1148,37 @@ class tiled3d {
     }
 
     /**
+     * @brief Global non-periodic edges of the local node along y and z (no
+     *        neighbor node)
+     *
+     * @return unsigned int     bit 0 / 1 - y lower / upper, bit 2 / 3 - z
+     *                          lower / upper
+     */
+    unsigned int open_edges() const {
+        unsigned int open = 0;
+        if ( part.get_neighbor( 0, -1, 0 ) < 0 ) open |= 1;
+        if ( part.get_neighbor( 0, +1, 0 ) < 0 ) open |= 2;
+        if ( part.get_neighbor( 0, 0, -1 ) < 0 ) open |= 4;
+        if ( part.get_neighbor( 0, 0, +1 ) < 0 ) open |= 8;
+        return open;
+    }
+
+    /**
      * @brief Adds values from neighboring guard cells to local data along
      *        `axis`, including values from other parallel nodes
      *
+     * @note With `partial` set, the local additions (between tiles on this
+     *       node) only cover the interior rows of the directions processed
+     *       earlier, assuming the z, y, x order (see
+     *       kernel::tiled3d::layer_partial()); use only as part of a full
+     *       z, y, x update. Messages always cover the full extent.
+     *
+     * @tparam axis     Direction (0 - x, 1 - y, 2 - z)
+     * @tparam partial  Local additions of the interior rows only
+     *
      * @warning Collective operation, must be called by all parallel nodes.
      */
-    template< int axis >
+    template< int axis, bool partial = false >
     void add_from_gc_dir() {
 
         // Get neighbors
@@ -1087,7 +1227,7 @@ class tiled3d {
         {
             dim3 const grid( local_ntiles.x, local_ntiles.y, local_ntiles.z );
             int const periodic = comp<axis>( local_periodic );
-            kernel::tiled3d::local_add_from_gc< axis > <<< grid, block >>> ( view(), periodic );
+            kernel::tiled3d::local_add_from_gc< axis, partial > <<< grid, block >>> ( view(), periodic, open_edges() );
         }
 
         // Wait for receive messages
@@ -1575,33 +1715,48 @@ class tiled3d {
      *
      * @note Directions are processed in order (x, then y, then z), each pass
      *       including the guard cells of the previous ones, so that edge and
-     *       corner guard cells are also set.
+     *       corner guard cells are also set. Since the later passes overwrite
+     *       the guard cells along their direction, the local copies of the x
+     *       pass only cover the interior y / z rows, and those of the y pass
+     *       the interior z rows (except on the global non-periodic edges, see
+     *       kernel::tiled3d::layer_partial()).
      *
      * @warning Collective operation, must be called by all parallel nodes.
      */
     void copy_to_gc()  {
-        copy_to_gc_x();
-        copy_to_gc_y();
-        copy_to_gc_z();
+        copy_to_gc_dir< 0, true >();
+        copy_to_gc_dir< 1, true >();
+        copy_to_gc_dir< 2 >();
     };
 
     /**
      * @brief Adds values from neighboring guard cells to local data, including
      *        values from other parallel nodes
      *
-     * @note Directions are processed in order (x, then y, then z), each pass
-     *       including the guard cells of the previous ones, so that values in
-     *       edge and corner guard cells reach the diagonal neighbors. A
-     *       partial reduction along a single direction would leave those
-     *       unaccounted for, which is why no single direction version is
-     *       public.
+     * @note Directions are processed in order (z, then y, then x), each pass
+     *       including the guard cells of the later ones, so that values in
+     *       edge and corner guard cells reach the diagonal neighbors. Since
+     *       the values in the guard cells of the earlier directions have
+     *       already been added, the local additions of the y pass only cover
+     *       the interior z rows, and those of the x pass the interior y / z
+     *       rows (except on the global non-periodic edges, see
+     *       kernel::tiled3d::layer_partial()). The x pass, where each row is
+     *       only a few values long, is the most expensive one, hence the
+     *       reverse order. A partial reduction along a single direction would
+     *       leave the corner values unaccounted for, which is why no single
+     *       direction version is public.
+     *
+     * @note The values left in the guard cells may differ from an x, y, z
+     *       order update. The guard cells beyond the global non-periodic
+     *       edges (used by the current boundary conditions) still receive
+     *       all the contributions destined for them.
      *
      * @warning Collective operation, must be called by all parallel nodes.
      */
     void add_from_gc() {
-        add_from_gc_dir<0>();
-        add_from_gc_dir<1>();
-        add_from_gc_dir<2>();
+        add_from_gc_dir< 2 >();
+        add_from_gc_dir< 1, true >();
+        add_from_gc_dir< 0, true >();
     }
 
     /**

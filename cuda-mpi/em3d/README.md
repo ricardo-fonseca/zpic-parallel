@@ -43,6 +43,7 @@ mpirun -np 8 ./zpic -t weibel -p 2,2,2      # 8 GPUs, 2x2x2 partition
 ./zpic -t weibel -g 8,8,8 -n 100            # 64^3 cells, 100 iterations
 ./zpic -t lwfa                              # LWFA, moving window
 ./zpic -t lwfa -g 16,8,8 -n 400 -d 0        # smaller box, no diagnostics
+./zpic -t gc                                # guard cell update benchmark
 ./benchmark -t weibel                       # 1 warm up + average of 10 runs
 LAUNCH="mpirun -np 8" ./benchmark -p 2,2,2  # same, with MPI
 ```
@@ -82,6 +83,12 @@ did not help.
   default, saving Ex, Ez and Jx every 200 iterations (the charge density
   diagnostic comes with step 6). The 2D test uses a 30.72 x 25.6 box with
   0.02 x 0.1 cells; the 3D values were chosen to fit a single GPU.
+
+- `gc`: guard cell update benchmark. Times `copy_to_gc()` and `add_from_gc()`
+  on a float3 tiled grid with the field / current layout of the Weibel test
+  (8^3 tiles, 1 lower / 2 upper guard cells, periodic), 24^3 tiles and 1000
+  iterations by default. Use a profiler for the time of each kernel, e.g.
+  `nsys profile --stats=true ./zpic -t gc`.
 
 ### Moving window
 

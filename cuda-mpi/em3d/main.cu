@@ -29,6 +29,7 @@
 
 #include "em3d.hpp"
 #include "laser.hpp"
+#include "grid/tiled3d_vec3.cuh"
 
 /**
  * @brief Simulation parameters from the command line
@@ -276,6 +277,67 @@ void test_lwfa( run_options const & opt ) {
 }
 
 /**
+ * @brief Guard cell update benchmark
+ *
+ * @details Times copy_to_gc() and add_from_gc() on a float3 tiled grid with
+ *          the same layout as the em3d fields / current in the Weibel test
+ *          (8^3 tiles, 1 lower / 2 upper guard cells, periodic boundaries).
+ *          The default 24^3 tiles match the Weibel benchmark grid used for the
+ *          guard cell profiles; the default number of iterations is 1000. For
+ *          the time of each kernel use a profiler, e.g.
+ *
+ *              nsys profile --stats=true ./zpic -t gc
+ *
+ * @param opt   Run options
+ */
+void test_gc( run_options const & opt ) {
+
+    uint3 const ntiles    = opt.get_ntiles( make_uint3( 24, 24, 24 ) );
+    uint3 const tile_dims = make_uint3( 8, 8, 8 );
+    int   const imax      = opt.get_imax( 1000 );
+
+    bounds_3d<unsigned int> gc;
+    gc.x = {1,2};
+    gc.y = {1,2};
+    gc.z = {1,2};
+
+    mpi::cart3d parallel( opt.partition, make_int3( 1, 1, 1 ) );
+    grid::tiled3d_vec3<float> grid( ntiles, tile_dims, gc, parallel );
+    grid.zero();
+
+    if ( parallel.root() ) {
+        std::cout << ansi::bold << "Running guard cell benchmark" << ansi::reset << '\n';
+        std::cout << "MPI partition    : " << opt.partition << '\n';
+        std::cout << "Global tiles     : " << ntiles << '\n';
+        std::cout << "Tile size        : " << tile_dims << '\n';
+        std::cout << "Guard cells      : " << gc << '\n';
+        std::cout << "Iterations       : " << imax << '\n';
+    }
+
+    // Warm up
+    grid.copy_to_gc();
+    grid.add_from_gc();
+
+    timer::clock t_copy( "copy_to_gc" ), t_add( "add_from_gc" );
+
+    t_copy.start();
+    for( int i = 0; i < imax; i++ ) grid.copy_to_gc();
+    t_copy.stop();
+
+    t_add.start();
+    for( int i = 0; i < imax; i++ ) grid.add_from_gc();
+    t_add.stop();
+
+    double const copy = t_copy.elapsed( timer::units::ms ) / imax;
+    double const add  = t_add.elapsed( timer::units::ms ) / imax;
+
+    if ( parallel.root() ) {
+        std::cout << "copy_to_gc()     : " << copy << " ms\n";
+        std::cout << "add_from_gc()    : " << add << " ms\n";
+    }
+}
+
+/**
  * @brief Print command line help
  *
  * @param argv0     Program name (from argv[0])
@@ -291,15 +353,15 @@ void cli_help( char * argv0 ) {
     std::cerr << "  -p <px,py,pz>   Parallel partition, must match the number of MPI\n";
     std::cerr << "                  processes. Defaults to '1,1,1'\n";
     std::cerr << "  -g <nx,ny,nz>   Global number of tiles. Defaults to '16,16,16' (weibel),\n";
-    std::cerr << "                  '32,16,16' (lwfa)\n";
+    std::cerr << "                  '32,16,16' (lwfa), '24,24,24' (gc)\n";
     std::cerr << "  -n <iter>       Number of iterations. Defaults to 500 (weibel), until\n";
-    std::cerr << "                  t = 3 box.x (lwfa)\n";
+    std::cerr << "                  t = 3 box.x (lwfa), 1000 (gc)\n";
     std::cerr << "  -d <ndump>      Diagnostic output interval (lwfa), 0 disables\n";
     std::cerr << "                  diagnostics. Defaults to 200\n";
     std::cerr << "  -c              Count trajectory segments (prints the average number\n";
     std::cerr << "                  of segments per particle push)\n";
     std::cerr << '\n';
-    std::cerr << "Available tests: weibel, lwfa\n";
+    std::cerr << "Available tests: weibel, lwfa, gc\n";
 }
 
 /**
@@ -389,6 +451,8 @@ int main( int argc, char *argv[] ) {
         test_weibel( opt );
     } else if ( test == "lwfa" ) {
         test_lwfa( opt );
+    } else if ( test == "gc" ) {
+        test_gc( opt );
     } else {
         if ( mpi::root() )
             std::cerr << "Unknown test '" << test << "', aborting...\n";
