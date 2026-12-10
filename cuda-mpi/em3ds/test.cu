@@ -2,7 +2,8 @@
  * @file test.cu
  * @brief em3ds unit tests (built with `make test`)
  *
- * @note Step 1 (3D FFTs). The FFTs use the cuFFTMp built-in slab
+ * @note Steps 1 (3D FFTs) and 2 (charge, current, lowpass filter). The
+ *       FFTs use the cuFFTMp built-in slab
  *       distributions, so the parallel partition must be (1, 1, P): the
  *       tests run on that partition for the number of MPI processes. Run
  *       with e.g.
@@ -30,6 +31,12 @@
 #include "grid/flat3d.cuh"
 #include "grid/flat3d_xyz.cuh"
 #include "grid/fft3d.cuh"
+
+#include "filter.cuh"
+#include "charge.hpp"
+#include "current.hpp"
+
+#include <type_traits>
 
 using complex_t = grid::fft::complex_t;
 
@@ -489,6 +496,373 @@ int test_fft_vec3() {
     return test_result( __func__, nconfig );
 }
 
+/**
+ * @brief Sets all values of a tiled grid, including guard cells
+ *
+ * @param g     Tiled grid (tiled3d or tiled3d_vec3)
+ * @param f     Function f( i, j, k, inner ) returning the value at global
+ *              cell (i,j,k) (not wrapped); `inner` is true for cells inside
+ *              the tile (not guard cells)
+ */
+template< class G, class F >
+void fill_all( G & g, F f ) {
+    auto v = g.view();
+    using V = std::remove_cv_t< std::remove_reference_t< decltype( v.d_buffer[0] ) > >;
+    std::vector<V> h( v.buffer_size() );
+    uint3 const ext = v.tile_ext_dims;
+    for( unsigned tz = 0; tz < v.local_ntiles.z; tz++ )
+    for( unsigned ty = 0; ty < v.local_ntiles.y; ty++ )
+    for( unsigned tx = 0; tx < v.local_ntiles.x; tx++ ) {
+        size_t const t0 = static_cast<size_t>( v.tile_id( tx, ty, tz ) ) * v.tile_vol;
+        int const ox = ( v.local_tile_start.x + tx ) * v.tile_dims.x - v.gc.x.lower;
+        int const oy = ( v.local_tile_start.y + ty ) * v.tile_dims.y - v.gc.y.lower;
+        int const oz = ( v.local_tile_start.z + tz ) * v.tile_dims.z - v.gc.z.lower;
+        for( unsigned k = 0; k < ext.z; k++ ) for( unsigned j = 0; j < ext.y; j++ ) for( unsigned i = 0; i < ext.x; i++ ) {
+            bool const inner = ( i >= v.gc.x.lower && i < v.gc.x.lower + v.tile_dims.x ) &&
+                               ( j >= v.gc.y.lower && j < v.gc.y.lower + v.tile_dims.y ) &&
+                               ( k >= v.gc.z.lower && k < v.gc.z.lower + v.tile_dims.z );
+            h[ t0 + ( k * ext.y + j ) * ext.x + i ] = f( ox + (int) i, oy + (int) j, oz + (int) k, inner );
+        }
+    }
+    gpu::host::memcpy_todevice( v.d_buffer, h.data(), h.size() );
+}
+
+/**
+ * @brief Visits all interior (non guard cell) values of a tiled grid
+ *
+ * @param g     Tiled grid (tiled3d or tiled3d_vec3)
+ * @param f     Function f( val, i, j, k ) called with the value at global
+ *              cell (i,j,k)
+ */
+template< class G, class F >
+void visit_inner( G & g, F f ) {
+    auto v = g.view();
+    using V = std::remove_cv_t< std::remove_reference_t< decltype( v.d_buffer[0] ) > >;
+    std::vector<V> h( v.buffer_size() );
+    gpu::device::memcpy_tohost( h.data(), v.d_buffer, h.size() );
+    uint3 const ext = v.tile_ext_dims;
+    for( unsigned tz = 0; tz < v.local_ntiles.z; tz++ )
+    for( unsigned ty = 0; ty < v.local_ntiles.y; ty++ )
+    for( unsigned tx = 0; tx < v.local_ntiles.x; tx++ ) {
+        size_t const t0 = static_cast<size_t>( v.tile_id( tx, ty, tz ) ) * v.tile_vol;
+        int const ox = ( v.local_tile_start.x + tx ) * v.tile_dims.x;
+        int const oy = ( v.local_tile_start.y + ty ) * v.tile_dims.y;
+        int const oz = ( v.local_tile_start.z + tz ) * v.tile_dims.z;
+        for( unsigned k = 0; k < v.tile_dims.z; k++ ) for( unsigned j = 0; j < v.tile_dims.y; j++ ) for( unsigned i = 0; i < v.tile_dims.x; i++ ) {
+            size_t const idx = t0 + ( ( k + v.gc.z.lower ) * ext.y + j + v.gc.y.lower ) * ext.x + i + v.gc.x.lower;
+            f( h[ idx ], ox + (int) i, oy + (int) j, oz + (int) k );
+        }
+    }
+}
+
+/**
+ * @brief Number of times a cell is covered by tiles (including guard cells)
+ *        along one direction, for guard cells {1,2} and periodic boundaries
+ *
+ * @note A cell receives the upper guard cells (2) of the lower tile if it is
+ *       one of the first 2 cells of its tile, and the lower guard cell (1)
+ *       of the upper tile if it is the last cell of its tile
+ */
+int gc_count( int const i, unsigned const tile ) {
+    int const l = i % (int) tile;
+    return 1 + ( l < 2 ) + ( l == (int) tile - 1 );
+}
+
+/**
+ * @brief Expected lowpass mask value for global k-space index (kx,ky,kz)
+ */
+bool lowpass_keep( float3 const c, uint3 const gk, int const kx, int const ky, int const kz ) {
+    auto amode = []( int ki, int n ) { return std::abs( ( 2 * ki < n ) ? ki : ki - n ); };
+    int const kcx = c.x * float( gk.x - 1 );
+    int const kcy = c.y * float( gk.y / 2 );
+    int const kcz = c.z * float( gk.z / 2 );
+    return kx <= kcx && amode( ky, gk.y ) <= kcy && amode( kz, gk.z ) <= kcz;
+}
+
+/**
+ * @brief Tests the k-space lowpass filter (em3ds::filter::lowpass)
+ *
+ * @details Local k-space grids (scalar and vector) are set to constant
+ *          values and filtered; every local value must be either unchanged
+ *          or zero, according to the cutoff along each direction (kx, |ky|,
+ *          |kz|), for several cutoff values including 0 and 1.
+ */
+int test_lowpass() {
+    test_header( __func__ );
+    int nconfig = 0;
+    unsigned const P = mpi::size();
+
+    float3 const cutoffs[] = {
+        make_float3( 0.5f, 0.5f, 0.5f ),
+        make_float3( 0.5f, 0.75f, 0.3f ),
+        make_float3( 0.2f, 1.0f, 0.6f ),
+        make_float3( 1.0f, 1.0f, 1.0f ),
+        make_float3( 0.0f, 0.0f, 0.0f ),
+    };
+
+    for( auto const & cfg : fft_configs ) {
+        if ( ! cfg.valid( P ) ) continue;
+        mpi::cart3d part( make_uint3( 1, 1, P ) );
+
+        bounds_3d<unsigned int> gc;
+        gc.x = {1,2}; gc.y = {1,2}; gc.z = {1,2};
+        grid::tiled3d<float> real( cfg.ntiles, cfg.tile_dims, gc, part );
+        grid::fft::r2c_plan3d fwd( real );
+
+        auto fs = fwd.kspace_grid();
+        auto fv = fwd.kspace_grid3();
+        uint3 const kd = fs.get_local_dims(), ks = fs.get_local_start(), gk = fs.get_global_dims();
+
+        for( auto const c : cutoffs ) {
+            em3ds::filter::lowpass filter( c );
+
+            fs.set( complex_t( 1.0f, -1.0f ) );
+            filter.apply( fs );
+            fv.set( complex_t( 1.0f, 0.0f ), complex_t( 0.0f, 2.0f ), complex_t( 3.0f, 3.0f ) );
+            filter.apply( fv );
+
+            auto const hs = to_host( fs.data(), fs.buffer_size() );
+            auto const hx = to_host( fv.x(), fv.buffer_size() );
+            auto const hy = to_host( fv.y(), fv.buffer_size() );
+            auto const hz = to_host( fv.z(), fv.buffer_size() );
+
+            int bad = 0, kept = 0;
+            for( unsigned k = 0; k < kd.z; k++ ) for( unsigned j = 0; j < kd.y; j++ ) for( unsigned i = 0; i < kd.x; i++ ) {
+                size_t const idx = ( k * kd.y + j ) * kd.x + i;
+                bool const keep = lowpass_keep( c, gk, ks.x + i, ks.y + j, ks.z + k );
+                float const m = keep ? 1.0f : 0.0f;
+                kept += keep;
+                if ( hs[idx].real() != m || hs[idx].imag() != -m ) bad++;
+                if ( hx[idx].real() != m || hx[idx].imag() != 0 ) bad++;
+                if ( hy[idx].real() != 0 || hy[idx].imag() != 2*m ) bad++;
+                if ( hz[idx].real() != 3*m || hz[idx].imag() != 3*m ) bad++;
+            }
+            CHECK( bad == 0, "lowpass cutoff (%g,%g,%g): %d wrong values, dims %u,%u,%u",
+                c.x, c.y, c.z, bad, 2 * ( gk.x - 1 ), gk.y, gk.z );
+
+            // Sanity check on the number of kept modes (global)
+            long lkept = kept, gkept;
+            MPI_Allreduce( &lkept, &gkept, 1, MPI_LONG, MPI_SUM, MPI_COMM_WORLD );
+            long ex = 0;
+            for( unsigned k = 0; k < gk.z; k++ ) for( unsigned j = 0; j < gk.y; j++ ) for( unsigned i = 0; i < gk.x; i++ )
+                ex += lowpass_keep( c, gk, i, j, k );
+            CHECK( gkept == ex, "lowpass: global number of kept modes %ld, expected %ld", gkept, ex );
+            if ( c.x == 1.0f && c.y == 1.0f && c.z == 1.0f )
+                CHECK( ex == (long) gk.x * gk.y * gk.z, "lowpass: cutoff 1 must keep all modes" );
+            if ( c.x == 0.0f && c.y == 0.0f && c.z == 0.0f )
+                CHECK( ex == 1, "lowpass: cutoff 0 must keep only the k = 0 mode" );
+        }
+
+        nconfig++;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/// @brief Cosine mode used in the charge / current filter tests
+struct cos_mode {
+    int mx, my, mz;
+    double a, phi;
+    double operator()( int i, int j, int k, uint3 const g ) const {
+        return a * std::cos( 2 * M_PI * ( double( mx ) * i / g.x + double( my ) * j / g.y + double( mz ) * k / g.z ) + phi );
+    }
+};
+
+/**
+ * @brief Modes above the default (0.5) lowpass cutoff, each above the
+ *        cutoff along a single direction
+ */
+std::vector<cos_mode> high_modes( uint3 const g ) {
+    return {
+        { (int) g.x / 2, 1, 0, 0.7, 0.3 },
+        { 1, (int) g.y / 2, -1, 0.4, -0.2 },
+        { 0, 1, (int) g.z / 2, 0.3, 0.0 },
+    };
+}
+
+/**
+ * @brief Tests the em3ds::charge class
+ *
+ * @details
+ * 1. Guard cell accumulation and neutralizing background: every cell
+ *    (including guard cells) is set to 1 and the background to -0.5; after
+ *    advance() each interior value must be the number of tiles covering the
+ *    cell minus 0.5, and (no filter) the c2r transform of `frho` must give
+ *    back `rho`.
+ * 2. Default lowpass filter: `rho` (interior only) is set to a low mode plus
+ *    3 modes above the cutoff; after advance() `rho` must be unchanged and
+ *    the c2r transform of `frho` must hold only the low mode.
+ */
+int test_charge() {
+    test_header( __func__ );
+    int nconfig = 0;
+    unsigned const P = mpi::size();
+
+    for( auto const & cfg : fft_configs ) {
+        if ( ! cfg.valid( P ) ) continue;
+        mpi::cart3d part( make_uint3( 1, 1, P ) );
+        uint3 const g = cfg.gdims();
+        uint3 const t = cfg.tile_dims;
+        float3 const box = make_float3( 0.1f * g.x, 0.1f * g.y, 0.1f * g.z );
+
+        // 1. Guard cells and neutralizing background
+        {
+            em3ds::charge charge( cfg.ntiles, t, box, 0.05f, part );
+            charge.set_filter( em3ds::filter::none() );
+
+            fill_all( *charge.rho, []( int, int, int, bool ) { return 1.0f; } );
+            charge.neutral = new grid::tiled3d<float>( cfg.ntiles, t, charge.rho -> gc, part );
+            fill_all( *charge.neutral, []( int, int, int, bool ) { return -0.5f; } );
+
+            charge.advance();
+            CHECK( charge.get_iter() == 1, "iteration number" );
+
+            int bad = 0;
+            visit_inner( *charge.rho, [&]( float v, int i, int j, int k ) {
+                float const ex = gc_count( i, t.x ) * gc_count( j, t.y ) * gc_count( k, t.z ) - 0.5f;
+                if ( v != ex ) { if ( bad++ < 3 ) printf( "[%d] rho(%d,%d,%d) = %g, expected %g\n", mpi::rank(), i, j, k, v, ex ); }
+            });
+            CHECK( bad == 0, "charge guard cell accumulation: %d wrong values", bad );
+
+            grid::fft::c2r_plan3d bwd( *charge.rho );
+            grid::tiled3d<float> out( cfg.ntiles, t, charge.rho -> gc, part );
+            bwd.transform( out, *charge.frho );
+            auto const r0 = to_host( *charge.rho ), r1 = to_host( out );
+            double err = 0;
+            for( size_t n = 0; n < r0.size(); n++ ) err = std::max( err, (double) std::abs( r0[n] - r1[n] ) );
+            CHECK( err < 1e-4, "charge: c2r( frho ) differs from rho by %g", err );
+        }
+
+        // 2. Default lowpass filter
+        {
+            em3ds::charge charge( cfg.ntiles, t, box, 0.05f, part );
+
+            cos_mode const lo = { 1, 1, -1, 1.0, 0.4 };
+            auto const hi = high_modes( g );
+            auto f = [&]( int i, int j, int k ) {
+                double v = lo( i, j, k, g );
+                for( auto const & m : hi ) v += m( i, j, k, g );
+                return v;
+            };
+
+            fill_all( *charge.rho, [&]( int i, int j, int k, bool inner ) {
+                return inner ? (float) f( i, j, k ) : 0.0f;
+            });
+            charge.advance();
+
+            double err = 0;
+            visit_inner( *charge.rho, [&]( float v, int i, int j, int k ) {
+                err = std::max( err, std::abs( v - f( i, j, k ) ) );
+            });
+            CHECK( err < 1e-6, "charge: rho modified by advance(), max. error %g", err );
+
+            grid::fft::c2r_plan3d bwd( *charge.rho );
+            grid::tiled3d<float> out( cfg.ntiles, t, charge.rho -> gc, part );
+            bwd.transform( out, *charge.frho );
+            err = 0;
+            visit_inner( out, [&]( float v, int i, int j, int k ) {
+                err = std::max( err, std::abs( v - lo( i, j, k, g ) ) );
+            });
+            CHECK( err < 1e-5, "charge: filtered frho differs from low mode by %g, dims %u,%u,%u", err, g.x, g.y, g.z );
+        }
+
+        nconfig++;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Tests the em3ds::current class
+ *
+ * @details Same as test_charge() (without the neutralizing background),
+ *          with different values / modes for each current component.
+ */
+int test_current() {
+    test_header( __func__ );
+    int nconfig = 0;
+    unsigned const P = mpi::size();
+
+    for( auto const & cfg : fft_configs ) {
+        if ( ! cfg.valid( P ) ) continue;
+        mpi::cart3d part( make_uint3( 1, 1, P ) );
+        uint3 const g = cfg.gdims();
+        uint3 const t = cfg.tile_dims;
+        float3 const box = make_float3( 0.1f * g.x, 0.1f * g.y, 0.1f * g.z );
+
+        // 1. Guard cells
+        {
+            em3ds::current current( cfg.ntiles, t, box, 0.05f, part );
+            current.set_filter( em3ds::filter::none() );
+
+            fill_all( *current.J, []( int, int, int, bool ) { return make_float3( 1, 2, -3 ); } );
+            current.advance();
+            CHECK( current.get_iter() == 1, "iteration number" );
+
+            int bad = 0;
+            visit_inner( *current.J, [&]( float3 v, int i, int j, int k ) {
+                float const n = gc_count( i, t.x ) * gc_count( j, t.y ) * gc_count( k, t.z );
+                if ( v.x != n || v.y != 2 * n || v.z != -3 * n ) {
+                    if ( bad++ < 3 ) printf( "[%d] J(%d,%d,%d) = (%g,%g,%g), expected %g x (1,2,-3)\n",
+                        mpi::rank(), i, j, k, v.x, v.y, v.z, n );
+                }
+            });
+            CHECK( bad == 0, "current guard cell accumulation: %d wrong values", bad );
+
+            grid::fft::c2r_plan3d bwd( *current.J );
+            grid::tiled3d_vec3<float> out( cfg.ntiles, t, current.J -> gc, part );
+            bwd.transform( out, *current.fJ );
+            double err = 0;
+            visit_inner( out, [&]( float3 v, int i, int j, int k ) {
+                float const n = gc_count( i, t.x ) * gc_count( j, t.y ) * gc_count( k, t.z );
+                err = std::max( { err, (double) std::abs( v.x - n ), (double) std::abs( v.y - 2 * n ), (double) std::abs( v.z + 3 * n ) } );
+            });
+            CHECK( err < 1e-4, "current: c2r( fJ ) differs from J by %g", err );
+        }
+
+        // 2. Default lowpass filter
+        {
+            em3ds::current current( cfg.ntiles, t, box, 0.05f, part );
+
+            cos_mode const lo[3] = {
+                { 1, 1, -1, 1.0, 0.4 },
+                { 0, -1, 1, 0.5, 0.0 },
+                { 1, 0, 0, 0.8, -1.0 }
+            };
+            auto const hi = high_modes( g );
+            auto f = [&]( int c, int i, int j, int k ) {
+                double v = lo[c]( i, j, k, g );
+                for( auto const & m : hi ) v += ( c + 1 ) * m( i, j, k, g );
+                return v;
+            };
+
+            fill_all( *current.J, [&]( int i, int j, int k, bool inner ) {
+                return inner ? make_float3( f( 0, i, j, k ), f( 1, i, j, k ), f( 2, i, j, k ) ) : make_float3( 0, 0, 0 );
+            });
+            current.advance();
+
+            double err = 0;
+            visit_inner( *current.J, [&]( float3 v, int i, int j, int k ) {
+                err = std::max( { err, std::abs( v.x - f( 0, i, j, k ) ), std::abs( v.y - f( 1, i, j, k ) ), std::abs( v.z - f( 2, i, j, k ) ) } );
+            });
+            CHECK( err < 1e-6, "current: J modified by advance(), max. error %g", err );
+
+            grid::fft::c2r_plan3d bwd( *current.J );
+            grid::tiled3d_vec3<float> out( cfg.ntiles, t, current.J -> gc, part );
+            bwd.transform( out, *current.fJ );
+            err = 0;
+            visit_inner( out, [&]( float3 v, int i, int j, int k ) {
+                err = std::max( { err, std::abs( v.x - lo[0]( i, j, k, g ) ), std::abs( v.y - lo[1]( i, j, k, g ) ), std::abs( v.z - lo[2]( i, j, k, g ) ) } );
+            });
+            CHECK( err < 1e-5, "current: filtered fJ differs from low modes by %g, dims %u,%u,%u", err, g.x, g.y, g.z );
+        }
+
+        nconfig++;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
 int main( int argc, char *argv[] ) {
 
     // Initialize the MPI environment
@@ -506,6 +880,9 @@ int main( int argc, char *argv[] ) {
     errors += test_fft_k();
     errors += test_fft_modes();
     errors += test_fft_vec3();
+    errors += test_lowpass();
+    errors += test_charge();
+    errors += test_current();
 
     if ( mpi::root() ) {
         std::cout << ansi::bold;

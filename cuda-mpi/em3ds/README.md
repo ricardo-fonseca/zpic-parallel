@@ -11,11 +11,18 @@
     scalar and vec3 transforms of `tiled3d` / `tiled3d_vec3` grids
   - `mpi::cart3d( src, mpi::cart3d::swap_yz_t{} )`, k-space partition
   - Shared cuFFTMp / NVSHMEM setup moved from `fft2d.cuh` to `common/grid/fft.cuh`
-- [ ] Step 2: charge and current (deposition, guard cells, FFT, k-space
-      lowpass filter)
+- [x] Step 2: charge and current
+  - `em3ds::charge` (`rho`, `frho`, neutralizing background) and
+    `em3ds::current` (`J`, `fJ`): periodic guard cell accumulation, FFT and
+    k-space filtering (`rho` / `J` are kept unfiltered)
+  - `em3ds::filter::lowpass` (`filter.cuh`): sharp spectral cutoff along kx,
+    |ky| and |kz|, default 0.5 of the Nyquist mode in each direction
+  - Only periodic boundaries; the parallel partition must be periodic along
+    all directions
+  - Charge / current deposition is part of the species class (step 4)
 - [ ] Step 3: fields (3D PSATD), longitudinal E from charge, laser in k-space
 - [ ] Step 4: species, simulation class and driver (Weibel benchmark)
-- [ ] Step 5: diagnostics, k-space data output
+- [ ] Step 5: diagnostics, k-space data output (`frho`, `fJ`, ...)
 
 ## Data distribution
 
