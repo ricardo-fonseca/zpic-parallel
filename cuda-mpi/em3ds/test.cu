@@ -1443,15 +1443,25 @@ void visit_particles( part3d::particles & p, std::function< void( host_part & ) 
  *          of all particles: the current q v with linear weights at the time
  *          centered position x + delta / 2, and the charge q with linear
  *          weights at the new position x + delta. deposit_charge() must then
- *          give the same charge density.
+ *          give the same charge density. Repeated with the default
+ *          species::deposit_max_np and with deposit_max_np = 7 (particles
+ *          accumulated in shared memory in many small sets), with 2 particles
+ *          per cell.
+ * @note Besides the FFT test grids (several blocks per tile), uses a grid with
+ *       2048 tiles, so that the move / deposit kernel uses a single block per
+ *       tile (opt_move_min_blocks in species.cu), as in large simulations.
  */
 int test_deposit() {
     test_header( __func__ );
     int nconfig = 0;
     unsigned const P = mpi::size();
 
-    for( auto const & cfg : fft_configs ) {
-        if ( ! cfg.valid( P ) ) continue;
+    std::vector<fft_config> configs( std::begin( fft_configs ), std::end( fft_configs ) );
+    configs.push_back( { make_uint3( 16, 16, 8 ), make_uint3( 3, 3, 3 ) } );   // 48 x 48 x 24, 2048 tiles
+
+    for( auto const & cfg : configs ) {
+      if ( ! cfg.valid( P ) ) continue;
+      for( int const max_np : { em3ds::species::deposit_fixed_max_np, 7 } ) {
         mpi::cart3d part( make_uint3( 1, 1, P ) );
         emf_setup const s( cfg );
         uint3 const g = s.g;
@@ -1460,7 +1470,8 @@ int test_deposit() {
         em3ds::current cur( cfg.ntiles, cfg.tile_dims, s.box, s.dt, part );
         em3ds::charge chg( cfg.ntiles, cfg.tile_dims, s.box, s.dt, part );
 
-        em3ds::species sp( "test", -2.0f, make_uint3( 1, 1, 1 ) );
+        em3ds::species sp( "test", -2.0f, make_uint3( 2, 1, 1 ) );
+        sp.deposit_max_np = max_np;
         sp.initialize( s.box, cfg.ntiles, cfg.tile_dims, s.dt, 1, part );
         float const q = sp.get_q();
 
@@ -1484,7 +1495,8 @@ int test_deposit() {
         visit_particles( sp.get_particles(), [&]( host_part & h ) {
             int const c[3] = { h.cell[0], h.cell[1], h.cell[2] };
             float r[6];
-            for( int a = 0; a < 6; a++ ) r[a] = test_value( c[0], c[1], c[2], a + 7 );   // [-0.5, 0.5)
+            // Different values for the 2 particles of each cell (x = -0.25, 0.25)
+            for( int a = 0; a < 6; a++ ) r[a] = test_value( c[0], c[1], c[2], a + 7 + 6 * ( h.x.x > 0 ) );   // [-0.5, 0.5)
             h.x = make_float3( r[0], r[1], r[2] );
             h.u = make_float3( 1.5f * r[3], 1.5f * r[4], 1.5f * r[5] );
             double const rg = 1.0 / std::sqrt( 1.0 + (double) h.u.x * h.u.x + (double) h.u.y * h.u.y + (double) h.u.z * h.u.z );
@@ -1516,8 +1528,13 @@ int test_deposit() {
         visit_inner( *chg.rho, [&]( float v, int i, int j, int k ) {
             errR = std::max( errR, (double) std::abs( v - hR[ node( i, j, k ) ] ) );
         });
-        CHECK( errJ < 1e-5, "deposit: current max. error %g, dims %u,%u,%u", errJ, g.x, g.y, g.z );
-        CHECK( errR < 1e-5, "deposit: charge max. error %g, dims %u,%u,%u", errR, g.x, g.y, g.z );
+        // Fixed point accumulation rounds each contribution to
+        // |q| 2^-deposit_fixed_bits: with up to 2 particles in each of the 8
+        // (current: up to 27) cells around a node the error is bounded by
+        // ~ 54 * 0.5 * |q| 2^-deposit_fixed_bits
+        double const tol = 54 * 0.5 * std::abs( q ) / ( 1 << em3ds::species::deposit_fixed_bits );
+        CHECK( errJ < tol, "deposit: current max. error %g, dims %u,%u,%u, max_np %d", errJ, g.x, g.y, g.z, max_np );
+        CHECK( errR < tol, "deposit: charge max. error %g, dims %u,%u,%u, max_np %d", errR, g.x, g.y, g.z, max_np );
 
         // deposit_charge() at the new positions
         grid::tiled3d<float> rho( cfg.ntiles, cfg.tile_dims, chg.rho -> gc, part );
@@ -1531,6 +1548,7 @@ int test_deposit() {
         CHECK( errD < 1e-5, "deposit_charge: max. error %g", errD );
 
         nconfig++;
+      }
     }
 
     return test_result( __func__, nconfig );

@@ -81,6 +81,35 @@ public:
 
     enum class pusher{ boris = 0, euler };
 
+    /**
+     * @brief Number of fractional bits of the fixed point (integer) shared
+     *        memory accumulators used by the move / deposit kernel
+     *
+     * @note Contributions are stored as int( value * 2^deposit_fixed_bits / |q| ).
+     *       A single particle contributes at most |q| to any node / current
+     *       component (|v| < 1, weights <= 1), i.e. at most
+     *       2^deposit_fixed_bits units, so the accumulators cannot overflow
+     *       when adding at most 2^(31 - deposit_fixed_bits) - 1 particles
+     *       (see deposit_fixed_max_np). The rounding error of each
+     *       contribution is <= 2^-(deposit_fixed_bits+1) |q| (~ 2e-6 |q|),
+     *       i.e. the error of a node value is ~ 1e-6 |q| times the number of
+     *       contributions. This is larger than the float32 rounding error for
+     *       small node values (low density), but well below the particle
+     *       noise.
+     */
+    static constexpr int deposit_fixed_bits = 18;
+
+    /**
+     * @brief Maximum number of particles accumulated in shared memory (fixed
+     *        point) before adding the values to the global grids
+     *
+     * @note 2^(31 - deposit_fixed_bits) - 1 = 8191 (no overflow), rounded down
+     *       to a multiple of the warp size. This is twice the number of
+     *       particles per tile and species in the Weibel benchmark (8^3 cells,
+     *       8 particles per cell); denser tiles are processed in several sets.
+     */
+    static constexpr int deposit_fixed_max_np = ( ( ( 1 << ( 31 - deposit_fixed_bits ) ) - 1 ) / 32 ) * 32;
+
 protected:
 
     /// @brief Unique species identifier
@@ -142,6 +171,16 @@ public:
     species::pusher push_type;
 
     /**
+     * @brief Maximum number of particles accumulated in shared memory before
+     *        adding the values to the global grids, in the move / deposit
+     *        kernel
+     *
+     * @note Defaults to (and must not be larger than) deposit_fixed_max_np.
+     *       Smaller values are only useful for testing.
+     */
+    int deposit_max_np;
+
+    /**
      * @brief Construct a new Species object
      *
      * @param name  Name for the species object (used for diagnostics)
@@ -166,6 +205,7 @@ public:
         density   = std::make_unique<density::uniform>( 1.0 );
         udist     = std::make_unique<udist::none>();
         push_type = species::pusher::boris;
+        deposit_max_np = deposit_fixed_max_np;
 
         // Nullify pointers to data structures
         particles = nullptr;

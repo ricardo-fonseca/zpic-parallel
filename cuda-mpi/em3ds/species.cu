@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <iostream>
 #include <string>
+#include <type_traits>
 
 #include "core/gpu.cuh"
 #include "grid/tiled3d.cuh"
@@ -374,17 +375,45 @@ inline float3 dudt_boris_euler( const float alpha, float3 e, float3 b, float3 u,
 }
 
 /**
+ * @brief Adds a (scaled) contribution to a shared memory accumulator
+ *
+ * @note For float accumulators (used by dep_charge_all()) this is a floating
+ *       point atomic addition, which on sm_80 is implemented as a
+ *       compare-and-swap loop (ATOMS.CAST.SPIN); for integer (fixed point)
+ *       accumulators (used by move_deposit()) the value is rounded and added
+ *       with a native integer atomic (ATOMS.ADD)
+ *
+ * @tparam T    Accumulator type (float or int)
+ * @param addr  Accumulator address (shared memory)
+ * @param val   Value to add, already scaled to accumulator units
+ */
+template< class T >
+__device__ inline void acc_add( T * const addr, const float val );
+
+template<>
+__device__ inline void acc_add<float>( float * const addr, const float val ) {
+    gpu::block::atomic_fetch_add( addr, val );
+}
+
+template<>
+__device__ inline void acc_add<int>( int * const addr, const float val ) {
+    gpu::block::atomic_fetch_add( addr, __float2int_rn( val ) );
+}
+
+/**
  * @brief Deposit a scalar quantity at the 8 nodes around a particle position
  *
+ * @tparam T        Accumulator type (float or int, see acc_add())
  * @param buf       Pointer to position (0,0,0) of the (shared memory) grid
  * @param ystride   Grid y stride
  * @param zstride   Grid z stride
  * @param ix        Particle cell index
  * @param x         Particle position inside cell
- * @param val       Value to deposit
+ * @param val       Value to deposit (in accumulator units)
  */
+template< class T >
 __device__
-inline void dep_nodes( float * const __restrict__ buf, const int ystride, const int zstride,
+inline void dep_nodes( T * const __restrict__ buf, const int ystride, const int zstride,
     const int3 ix, const float3 x, const float val )
 {
     const node_weights w( x );
@@ -397,8 +426,8 @@ inline void dep_nodes( float * const __restrict__ buf, const int ystride, const 
         for( int j = 0; j < 2; j++ ) {
             const float wyz = wz * ( j ? w.y.y : w.y.x );
             const int n = idx + k * zstride + j * ystride;
-            gpu::block::atomic_fetch_add( & buf[ n     ], wyz * w.x.x );
-            gpu::block::atomic_fetch_add( & buf[ n + 1 ], wyz * w.x.y );
+            acc_add( & buf[ n     ], wyz * w.x.x );
+            acc_add( & buf[ n + 1 ], wyz * w.x.y );
         }
     }
 }
@@ -410,19 +439,22 @@ inline void dep_nodes( float * const __restrict__ buf, const int ystride, const 
  *       position at the middle of the time step (time centered with the
  *       particle velocity)
  *
- * @param J         Electric current buffer
- * @param ystride   y-stride for J
- * @param zstride   z-stride for J
+ * @tparam T        Accumulator type (float or int, see acc_add())
+ * @param J         Electric current buffer, 3 (x,y,z) interleaved values per
+ *                  node
+ * @param ystride   y-stride for J (in nodes)
+ * @param zstride   z-stride for J (in nodes)
  * @param ix0       Initial position of particle (cell)
  * @param x0        Initial position of particle (position inside cell)
  * @param u         Particle momenta
  * @param rg        1 / Lorentz γ
  * @param delta     Particle motion normalized to cell size
- * @param q         Particle charge
+ * @param q         Particle charge (in accumulator units)
  */
+template< class T >
 __device__
 inline void dep_current(
-    float3 * const __restrict__ J, const int ystride, const int zstride,
+    T * const __restrict__ J, const int ystride, const int zstride,
     int3 const ix0, float3 const x0, float3 const u,
     float const rg, float3 const delta, float const q ) {
 
@@ -456,10 +488,10 @@ inline void dep_current(
             #pragma unroll
             for( int i = 0; i < 2; i++ ) {
                 const float s = wyz * ( i ? w.x.y : w.x.x );
-                float3 * const tgt = & J[ idx + k * zstride + jj * ystride + i ];
-                gpu::block::atomic_fetch_add( & tgt -> x, s * j.x );
-                gpu::block::atomic_fetch_add( & tgt -> y, s * j.y );
-                gpu::block::atomic_fetch_add( & tgt -> z, s * j.z );
+                T * const tgt = & J[ 3 * ( idx + k * zstride + jj * ystride + i ) ];
+                acc_add( & tgt[0], s * j.x );
+                acc_add( & tgt[1], s * j.y );
+                acc_add( & tgt[2], s * j.z );
             }
         }
     }
@@ -546,14 +578,24 @@ void move(
  * @note Launch with grid( local tiles, blocks_per_tile ): blockIdx.x is the
  *       tile id and each of the `gridDim.y` blocks of a tile processes a
  *       contiguous subset of the tile particles. Requires
- *       current.tile_vol * ( sizeof(float3) + sizeof(float) ) bytes of
- *       dynamic shared memory.
+ *       current.tile_vol * ( 3 + 1 ) * sizeof(int) bytes of dynamic shared
+ *       memory.
+ * @note Current and charge are accumulated in shared memory as fixed point
+ *       (integer) values, in units of |q| 2^-species::deposit_fixed_bits,
+ *       using native integer atomics (float shared memory atomics are
+ *       compare-and-swap loops on sm_80). To avoid overflow, particles are
+ *       processed in sets of at most `max_np` particles (see
+ *       species::deposit_max_np), adding the shared memory values to the
+ *       global grids after each set.
  *
  * @param part              Particle data
  * @param current           Electric current density
  * @param charge            Electric charge density
  * @param dt_dx             Ratio between time step and cell size (x/y/z)
  * @param q                 Particle charge
+ * @param max_np            Maximum number of particles accumulated in shared
+ *                          memory before adding the values to the global
+ *                          grids
  * @param d_nmove           (out) Number of particles pushed (for performance metrics)
  */
 __global__ __launch_bounds__(opt_move_block)
@@ -561,7 +603,7 @@ void move_deposit(
     part3d::particles_view const part,
     grid::tiled3d_view<float3> current,
     grid::tiled3d_view<float> charge,
-    float3 const dt_dx, float const q,
+    float3 const dt_dx, float const q, int const max_np,
     unsigned long long * const __restrict__ d_nmove )
 {
     const int tile_id   = blockIdx.x;
@@ -575,20 +617,18 @@ void move_deposit(
     // If the block does not have any particles to process return
     if ( begin >= tile_np ) return;
 
-    /// @brief [shared] Local copy of current and charge density
-    float3 * __restrict__ const _current_buffer = gpu::block::shared_mem<float3>();
-    float  * __restrict__ const _charge_buffer  = reinterpret_cast<float *>( & _current_buffer[ current.tile_vol ] );
-
-    // Zero local buffers
-    gpu::block::zero( _current_buffer, current.tile_vol );
-    gpu::block::zero( _charge_buffer, charge.tile_vol );
-    gpu::block::sync();
-
-    // Move particles and deposit current
     const int end   = ( begin + set_size < tile_np ) ? begin + set_size : tile_np;
 
-    float3 * __restrict__ J   = & _current_buffer[ current.inner_offset ];
-    float  * __restrict__ rho = & _charge_buffer[ charge.inner_offset ];
+    /// @brief [shared] Local copy of current (3 values per node) and charge density
+    int * __restrict__ const _current_buffer = gpu::block::shared_mem<int>();
+    int * __restrict__ const _charge_buffer  = & _current_buffer[ 3 * current.tile_vol ];
+
+    // Fixed point units: values are stored in units of |q| 2^-deposit_fixed_bits
+    const float unit = fabsf( q ) / static_cast<float>( 1 << species::deposit_fixed_bits );
+    const float qs   = copysign( static_cast<float>( 1 << species::deposit_fixed_bits ), q );
+
+    int * __restrict__ J   = & _current_buffer[ 3 * current.inner_offset ];
+    int * __restrict__ rho = & _charge_buffer[ charge.inner_offset ];
     int const ystride = current.tile_ystride();
     int const zstride = current.tile_zstride();
 
@@ -597,81 +637,94 @@ void move_deposit(
     float3 * __restrict__ x  = &part.x[ part_offset ];
     float3 * __restrict__ u  = &part.u[ part_offset ];
 
-    for( auto i = begin + gpu::block::thread_rank(); i < end; i+= gpu::block::num_threads() ) {
-        float3 const pu  = u[i];
-        float3 const x0  = x[i];
-        int3   const ix0 = ix[i];
-
-        // Get 1 / Lorentz gamma
-        float const rg = rgamma( pu );
-
-        // Get particle motion
-        float3 const delta = make_float3(
-            dt_dx.x * rg * pu.x,
-            dt_dx.y * rg * pu.y,
-            dt_dx.z * rg * pu.z
-        );
-
-        // Deposit current
-        dep_current( J, ystride, zstride, ix0, x0, pu, rg, delta, q );
-
-        // Advance position
-        float3 x1 = make_float3(
-            x0.x + delta.x,
-            x0.y + delta.y,
-            x0.z + delta.z
-        );
-
-        // Check for cell crossings
-        int3 const deltai = make_int3(
-            ((x1.x >= 0.5f) - (x1.x < -0.5f)),
-            ((x1.y >= 0.5f) - (x1.y < -0.5f)),
-            ((x1.z >= 0.5f) - (x1.z < -0.5f))
-        );
-
-        // Correct position
-        x1.x -= deltai.x;
-        x1.y -= deltai.y;
-        x1.z -= deltai.z;
-
-        // Modify cell
-        int3 const ix1 = make_int3(
-            ix0.x + deltai.x,
-            ix0.y + deltai.y,
-            ix0.z + deltai.z
-        );
-
-        // Deposit charge
-        dep_nodes( rho, ystride, zstride, ix1, x1, q );
-
-        // Store result
-        x[i]  = x1;
-        ix[i] = ix1;
-    }
-
-    gpu::block::sync();
-
-    // Add current and charge to global buffers using coallesced access
     float * dev_J   = reinterpret_cast< float * > ( current.tile_buffer(tile_id));
-    float * shm_J   = reinterpret_cast< float * > ( _current_buffer );
     float * dev_rho = charge.tile_buffer(tile_id);
 
-    if ( gridDim.y > 1 ) {
-        // When using multiple blocks per tile we must add the values using atomic ops
-        for( auto i =  gpu::block::thread_rank(); i < 3 * current.tile_vol; i+= gpu::block::num_threads() ) {
-            gpu::device::atomic_fetch_add( & dev_J[ i ], shm_J[ i ] );
+    // Process particles in sets of at most max_np particles
+    for( int set_begin = begin; set_begin < end; set_begin += max_np ) {
+        const int set_end = ( set_begin + max_np < end ) ? set_begin + max_np : end;
+
+        // Zero local buffers
+        gpu::block::zero( _current_buffer, 3 * current.tile_vol );
+        gpu::block::zero( _charge_buffer, charge.tile_vol );
+        gpu::block::sync();
+
+        for( int i = set_begin + gpu::block::thread_rank(); i < set_end; i += gpu::block::num_threads() ) {
+            float3 const pu  = u[i];
+            float3 const x0  = x[i];
+            int3   const ix0 = ix[i];
+
+            // Get 1 / Lorentz gamma
+            float const rg = rgamma( pu );
+
+            // Get particle motion
+            float3 const delta = make_float3(
+                dt_dx.x * rg * pu.x,
+                dt_dx.y * rg * pu.y,
+                dt_dx.z * rg * pu.z
+            );
+
+            // Deposit current
+            dep_current( J, ystride, zstride, ix0, x0, pu, rg, delta, qs );
+
+            // Advance position
+            float3 x1 = make_float3(
+                x0.x + delta.x,
+                x0.y + delta.y,
+                x0.z + delta.z
+            );
+
+            // Check for cell crossings
+            int3 const deltai = make_int3(
+                ((x1.x >= 0.5f) - (x1.x < -0.5f)),
+                ((x1.y >= 0.5f) - (x1.y < -0.5f)),
+                ((x1.z >= 0.5f) - (x1.z < -0.5f))
+            );
+
+            // Correct position
+            x1.x -= deltai.x;
+            x1.y -= deltai.y;
+            x1.z -= deltai.z;
+
+            // Modify cell
+            int3 const ix1 = make_int3(
+                ix0.x + deltai.x,
+                ix0.y + deltai.y,
+                ix0.z + deltai.z
+            );
+
+            // Deposit charge
+            dep_nodes( rho, ystride, zstride, ix1, x1, qs );
+
+            // Store result
+            x[i]  = x1;
+            ix[i] = ix1;
         }
-        for( auto i =  gpu::block::thread_rank(); i < charge.tile_vol; i+= gpu::block::num_threads() ) {
-            gpu::device::atomic_fetch_add( & dev_rho[ i ], _charge_buffer[ i ] );
+
+        gpu::block::sync();
+
+        // Add current and charge to global buffers using coallesced access
+        if ( gridDim.y > 1 ) {
+            // When using multiple blocks per tile we must add the values using atomic ops
+            for( int i = gpu::block::thread_rank(); i < static_cast<int>( 3 * current.tile_vol ); i += gpu::block::num_threads() ) {
+                gpu::device::atomic_fetch_add( & dev_J[ i ], unit * _current_buffer[ i ] );
+            }
+            for( int i = gpu::block::thread_rank(); i < static_cast<int>( charge.tile_vol ); i += gpu::block::num_threads() ) {
+                gpu::device::atomic_fetch_add( & dev_rho[ i ], unit * _charge_buffer[ i ] );
+            }
+        } else {
+            // only 1 block deposits to each buffer, no need for atomic ops
+            for( int i = gpu::block::thread_rank(); i < static_cast<int>( 3 * current.tile_vol ); i += gpu::block::num_threads() ) {
+                dev_J[ i ] += unit * _current_buffer[ i ];
+            }
+            for( int i = gpu::block::thread_rank(); i < static_cast<int>( charge.tile_vol ); i += gpu::block::num_threads() ) {
+                dev_rho[ i ] += unit * _charge_buffer[ i ];
+            }
         }
-    } else {
-        // only 1 block deposits to each buffer, no need for atomic ops
-        for( auto i =  gpu::block::thread_rank(); i < 3 * current.tile_vol; i+= gpu::block::num_threads() ) {
-            dev_J[ i ] += shm_J[ i ];
-        }
-        for( auto i =  gpu::block::thread_rank(); i < charge.tile_vol; i+= gpu::block::num_threads() ) {
-            dev_rho[ i ] += _charge_buffer[ i ];
-        }
+
+        // Make sure all threads are done with the shared memory buffers
+        // before they are zeroed for the next set
+        gpu::block::sync();
     }
 
     if ( gpu::block::thread_rank() == 0 && blockIdx.y == 0 ) {
@@ -834,13 +887,19 @@ void species::move( grid::tiled3d_vec3<float> & J, grid::tiled3d<float> & rho )
     if ( tile_blocks < 1 ) tile_blocks = 1;
     dim3 grid( ntiles, tile_blocks );
 
-    size_t shm_size = J.tile_vol * ( sizeof(float3) + sizeof(float) );
+    // Fixed point (int) current and charge accumulators
+    size_t shm_size = J.tile_vol * ( 3 + 1 ) * sizeof(int);
 
     auto block = opt_move_block;
 
+    if ( deposit_max_np < 1 || deposit_max_np > deposit_fixed_max_np ) {
+        util::fatal( "species::move(): deposit_max_np must be in the range [1, " +
+            std::to_string( deposit_fixed_max_np ) + "]" );
+    }
+
     gpu::block::set_shmem_size( kernel::move_deposit, shm_size );
     kernel::move_deposit <<< grid, block, shm_size >>> (
-        particles -> view(), J.view(), rho.view(), dt_dx, q, d_nmove
+        particles -> view(), J.view(), rho.view(), dt_dx, q, deposit_max_np, d_nmove
     );
 }
 

@@ -41,6 +41,12 @@
   - `em3ds::simulation` (`em3ds.hpp`): partition (1, 1, P) from the number of
     MPI processes, energy diagnostics (`get_energy()`, `energy_info()`)
   - `main.cu`: Weibel benchmark, same parameters as em3d
+  - The move / deposit kernel accumulates current and charge in shared memory
+    using fixed point (integer) values, since float shared memory atomics are
+    compare-and-swap loops on sm_80 (Weibel benchmark: 3.97 -> 5.24 GPart/s).
+    Tiles with more than `species::deposit_fixed_max_np` particles are
+    processed in several sets to avoid overflow; see
+    `species::deposit_fixed_bits` for the precision
 - [x] Step 5: diagnostics
   - Species: particle data, charge density, 1D / 2D phasespaces (from em3d,
     without the moving window)
