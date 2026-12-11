@@ -82,8 +82,24 @@ public:
     enum class pusher{ boris = 0, euler };
 
     /**
+     * @brief Current / charge accumulation in the move / deposit kernel
+     *
+     * - fp32: float shared memory accumulators. Float shared memory atomic
+     *   additions are compare-and-swap loops on sm_80 (ATOMS.CAST.SPIN)
+     * - fixed: fixed point (integer) shared memory accumulators, using
+     *   native integer atomics (ATOMS.ADD). Faster (Weibel benchmark on an
+     *   A100: 3.97 -> 5.24 GPart/s), but each contribution is rounded to
+     *   |q| 2^-deposit_fixed_bits (see below). In particular, current
+     *   contributions | q s v | < 2^-(deposit_fixed_bits+1) |q| (~ 1.9e-6 |q|),
+     *   where s is the node weight, are rounded to 0, so the current of
+     *   slow (e.g. cold) particles may be (systematically) lost.
+     */
+    enum class deposit{ fp32 = 0, fixed };
+
+    /**
      * @brief Number of fractional bits of the fixed point (integer) shared
      *        memory accumulators used by the move / deposit kernel
+     *        (deposit::fixed)
      *
      * @note Contributions are stored as int( value * 2^deposit_fixed_bits / |q| ).
      *       A single particle contributes at most |q| to any node / current
@@ -101,7 +117,7 @@ public:
 
     /**
      * @brief Maximum number of particles accumulated in shared memory (fixed
-     *        point) before adding the values to the global grids
+     *        point, deposit::fixed) before adding the values to the global grids
      *
      * @note 2^(31 - deposit_fixed_bits) - 1 = 8191 (no overflow), rounded down
      *       to a multiple of the warp size. This is twice the number of
@@ -170,10 +186,14 @@ public:
     /// @brief Type of particle pusher to use
     species::pusher push_type;
 
+    /// @brief Current / charge accumulation in the move / deposit kernel
+    /// (defaults to deposit::fp32)
+    species::deposit deposit_type;
+
     /**
      * @brief Maximum number of particles accumulated in shared memory before
      *        adding the values to the global grids, in the move / deposit
-     *        kernel
+     *        kernel (deposit::fixed only)
      *
      * @note Defaults to (and must not be larger than) deposit_fixed_max_np.
      *       Smaller values are only useful for testing.
@@ -205,6 +225,7 @@ public:
         density   = std::make_unique<density::uniform>( 1.0 );
         udist     = std::make_unique<udist::none>();
         push_type = species::pusher::boris;
+        deposit_type = species::deposit::fp32;
         deposit_max_np = deposit_fixed_max_np;
 
         // Nullify pointers to data structures

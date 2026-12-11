@@ -1443,10 +1443,11 @@ void visit_particles( part3d::particles & p, std::function< void( host_part & ) 
  *          of all particles: the current q v with linear weights at the time
  *          centered position x + delta / 2, and the charge q with linear
  *          weights at the new position x + delta. deposit_charge() must then
- *          give the same charge density. Repeated with the default
- *          species::deposit_max_np and with deposit_max_np = 7 (particles
- *          accumulated in shared memory in many small sets), with 2 particles
- *          per cell.
+ *          give the same charge density. Repeated for float accumulators
+ *          (species::deposit::fp32) and fixed point accumulators
+ *          (species::deposit::fixed) with the default species::deposit_max_np
+ *          and with deposit_max_np = 7 (particles accumulated in shared memory
+ *          in many small sets), with 2 particles per cell.
  * @note Besides the FFT test grids (several blocks per tile), uses a grid with
  *       2048 tiles, so that the move / deposit kernel uses a single block per
  *       tile (opt_move_min_blocks in species.cu), as in large simulations.
@@ -1461,7 +1462,15 @@ int test_deposit() {
 
     for( auto const & cfg : configs ) {
       if ( ! cfg.valid( P ) ) continue;
-      for( int const max_np : { em3ds::species::deposit_fixed_max_np, 7 } ) {
+      // Float accumulators, and fixed point with the default / small sets
+      struct { em3ds::species::deposit mode; int max_np; } const runs[] = {
+          { em3ds::species::deposit::fp32,  em3ds::species::deposit_fixed_max_np },
+          { em3ds::species::deposit::fixed, em3ds::species::deposit_fixed_max_np },
+          { em3ds::species::deposit::fixed, 7 }
+      };
+      for( auto const & run : runs ) {
+        bool const fixed = ( run.mode == em3ds::species::deposit::fixed );
+        int const max_np = run.max_np;
         mpi::cart3d part( make_uint3( 1, 1, P ) );
         emf_setup const s( cfg );
         uint3 const g = s.g;
@@ -1471,6 +1480,7 @@ int test_deposit() {
         em3ds::charge chg( cfg.ntiles, cfg.tile_dims, s.box, s.dt, part );
 
         em3ds::species sp( "test", -2.0f, make_uint3( 2, 1, 1 ) );
+        sp.deposit_type = run.mode;
         sp.deposit_max_np = max_np;
         sp.initialize( s.box, cfg.ntiles, cfg.tile_dims, s.dt, 1, part );
         float const q = sp.get_q();
@@ -1531,10 +1541,11 @@ int test_deposit() {
         // Fixed point accumulation rounds each contribution to
         // |q| 2^-deposit_fixed_bits: with up to 2 particles in each of the 8
         // (current: up to 27) cells around a node the error is bounded by
-        // ~ 54 * 0.5 * |q| 2^-deposit_fixed_bits
-        double const tol = 54 * 0.5 * std::abs( q ) / ( 1 << em3ds::species::deposit_fixed_bits );
-        CHECK( errJ < tol, "deposit: current max. error %g, dims %u,%u,%u, max_np %d", errJ, g.x, g.y, g.z, max_np );
-        CHECK( errR < tol, "deposit: charge max. error %g, dims %u,%u,%u, max_np %d", errR, g.x, g.y, g.z, max_np );
+        // ~ 54 * 0.5 * |q| 2^-deposit_fixed_bits. Float accumulation: float32
+        // rounding only
+        double const tol = fixed ? 54 * 0.5 * std::abs( q ) / ( 1 << em3ds::species::deposit_fixed_bits ) : 1e-5;
+        CHECK( errJ < tol, "deposit: current max. error %g, dims %u,%u,%u, %s, max_np %d", errJ, g.x, g.y, g.z, fixed ? "fixed" : "float", max_np );
+        CHECK( errR < tol, "deposit: charge max. error %g, dims %u,%u,%u, %s, max_np %d", errR, g.x, g.y, g.z, fixed ? "fixed" : "float", max_np );
 
         // deposit_charge() at the new positions
         grid::tiled3d<float> rho( cfg.ntiles, cfg.tile_dims, chg.rho -> gc, part );

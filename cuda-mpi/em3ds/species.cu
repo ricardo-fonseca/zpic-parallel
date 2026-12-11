@@ -377,11 +377,10 @@ inline float3 dudt_boris_euler( const float alpha, float3 e, float3 b, float3 u,
 /**
  * @brief Adds a (scaled) contribution to a shared memory accumulator
  *
- * @note For float accumulators (used by dep_charge_all()) this is a floating
- *       point atomic addition, which on sm_80 is implemented as a
- *       compare-and-swap loop (ATOMS.CAST.SPIN); for integer (fixed point)
- *       accumulators (used by move_deposit()) the value is rounded and added
- *       with a native integer atomic (ATOMS.ADD)
+ * @note For float accumulators this is a floating point atomic addition,
+ *       which on sm_80 is implemented as a compare-and-swap loop
+ *       (ATOMS.CAST.SPIN); for integer (fixed point) accumulators the value is
+ *       rounded and added with a native integer atomic (ATOMS.ADD)
  *
  * @tparam T    Accumulator type (float or int)
  * @param addr  Accumulator address (shared memory)
@@ -578,16 +577,19 @@ void move(
  * @note Launch with grid( local tiles, blocks_per_tile ): blockIdx.x is the
  *       tile id and each of the `gridDim.y` blocks of a tile processes a
  *       contiguous subset of the tile particles. Requires
- *       current.tile_vol * ( 3 + 1 ) * sizeof(int) bytes of dynamic shared
+ *       current.tile_vol * ( 3 + 1 ) * sizeof(T) bytes of dynamic shared
  *       memory.
- * @note Current and charge are accumulated in shared memory as fixed point
- *       (integer) values, in units of |q| 2^-species::deposit_fixed_bits,
- *       using native integer atomics (float shared memory atomics are
- *       compare-and-swap loops on sm_80). To avoid overflow, particles are
- *       processed in sets of at most `max_np` particles (see
- *       species::deposit_max_np), adding the shared memory values to the
- *       global grids after each set.
+ * @note With T = float current and charge are accumulated in shared memory
+ *       using float atomics (compare-and-swap loops on sm_80), and `max_np`
+ *       is ignored (species::deposit::fp32).
+ * @note With T = int current and charge are accumulated in shared memory as
+ *       fixed point (integer) values, in units of
+ *       |q| 2^-species::deposit_fixed_bits, using native integer atomics
+ *       (species::deposit::fixed). To avoid overflow, particles are processed
+ *       in sets of at most `max_np` particles (see species::deposit_max_np),
+ *       adding the shared memory values to the global grids after each set.
  *
+ * @tparam T                Shared memory accumulator type (float or int)
  * @param part              Particle data
  * @param current           Electric current density
  * @param charge            Electric charge density
@@ -595,9 +597,10 @@ void move(
  * @param q                 Particle charge
  * @param max_np            Maximum number of particles accumulated in shared
  *                          memory before adding the values to the global
- *                          grids
+ *                          grids (T = int only)
  * @param d_nmove           (out) Number of particles pushed (for performance metrics)
  */
+template< class T >
 __global__ __launch_bounds__(opt_move_block)
 void move_deposit(
     part3d::particles_view const part,
@@ -619,16 +622,31 @@ void move_deposit(
 
     const int end   = ( begin + set_size < tile_np ) ? begin + set_size : tile_np;
 
+    static_assert( std::is_same_v<T, float> || std::is_same_v<T, int>,
+        "move_deposit: accumulator type must be float or int" );
+
     /// @brief [shared] Local copy of current (3 values per node) and charge density
-    int * __restrict__ const _current_buffer = gpu::block::shared_mem<int>();
-    int * __restrict__ const _charge_buffer  = & _current_buffer[ 3 * current.tile_vol ];
+    T * __restrict__ const _current_buffer = gpu::block::shared_mem<T>();
+    T * __restrict__ const _charge_buffer  = & _current_buffer[ 3 * current.tile_vol ];
 
-    // Fixed point units: values are stored in units of |q| 2^-deposit_fixed_bits
-    const float unit = fabsf( q ) / static_cast<float>( 1 << species::deposit_fixed_bits );
-    const float qs   = copysign( static_cast<float>( 1 << species::deposit_fixed_bits ), q );
+    // Accumulator units: values are stored in units of `unit`, and particles
+    // add qs * (weights, velocity)
+    float unit, qs;
+    int set_np;
+    if constexpr ( std::is_same_v<T, int> ) {
+        // Fixed point: units of |q| 2^-deposit_fixed_bits, sets of max_np particles
+        unit   = fabsf( q ) / static_cast<float>( 1 << species::deposit_fixed_bits );
+        qs     = copysign( static_cast<float>( 1 << species::deposit_fixed_bits ), q );
+        set_np = max_np;
+    } else {
+        // Float: no scaling, a single set
+        unit   = 1;
+        qs     = q;
+        set_np = end - begin;
+    }
 
-    int * __restrict__ J   = & _current_buffer[ 3 * current.inner_offset ];
-    int * __restrict__ rho = & _charge_buffer[ charge.inner_offset ];
+    T * __restrict__ J   = & _current_buffer[ 3 * current.inner_offset ];
+    T * __restrict__ rho = & _charge_buffer[ charge.inner_offset ];
     int const ystride = current.tile_ystride();
     int const zstride = current.tile_zstride();
 
@@ -640,9 +658,9 @@ void move_deposit(
     float * dev_J   = reinterpret_cast< float * > ( current.tile_buffer(tile_id));
     float * dev_rho = charge.tile_buffer(tile_id);
 
-    // Process particles in sets of at most max_np particles
-    for( int set_begin = begin; set_begin < end; set_begin += max_np ) {
-        const int set_end = ( set_begin + max_np < end ) ? set_begin + max_np : end;
+    // Process particles in sets of at most set_np particles
+    for( int set_begin = begin; set_begin < end; set_begin += set_np ) {
+        const int set_end = ( set_begin + set_np < end ) ? set_begin + set_np : end;
 
         // Zero local buffers
         gpu::block::zero( _current_buffer, 3 * current.tile_vol );
@@ -887,20 +905,29 @@ void species::move( grid::tiled3d_vec3<float> & J, grid::tiled3d<float> & rho )
     if ( tile_blocks < 1 ) tile_blocks = 1;
     dim3 grid( ntiles, tile_blocks );
 
-    // Fixed point (int) current and charge accumulators
-    size_t shm_size = J.tile_vol * ( 3 + 1 ) * sizeof(int);
-
     auto block = opt_move_block;
 
-    if ( deposit_max_np < 1 || deposit_max_np > deposit_fixed_max_np ) {
-        util::fatal( "species::move(): deposit_max_np must be in the range [1, " +
-            std::to_string( deposit_fixed_max_np ) + "]" );
-    }
+    // Current and charge shared memory accumulators (int and float have the same size)
+    size_t shm_size = J.tile_vol * ( 3 + 1 ) * sizeof(float);
 
-    gpu::block::set_shmem_size( kernel::move_deposit, shm_size );
-    kernel::move_deposit <<< grid, block, shm_size >>> (
-        particles -> view(), J.view(), rho.view(), dt_dx, q, deposit_max_np, d_nmove
-    );
+    switch( deposit_type ) {
+    case species::deposit::fixed:
+        if ( deposit_max_np < 1 || deposit_max_np > deposit_fixed_max_np ) {
+            util::fatal( "species::move(): deposit_max_np must be in the range [1, " +
+                std::to_string( deposit_fixed_max_np ) + "]" );
+        }
+        gpu::block::set_shmem_size( kernel::move_deposit<int>, shm_size );
+        kernel::move_deposit<int> <<< grid, block, shm_size >>> (
+            particles -> view(), J.view(), rho.view(), dt_dx, q, deposit_max_np, d_nmove
+        );
+        break;
+    case species::deposit::fp32:
+        gpu::block::set_shmem_size( kernel::move_deposit<float>, shm_size );
+        kernel::move_deposit<float> <<< grid, block, shm_size >>> (
+            particles -> view(), J.view(), rho.view(), dt_dx, q, 0, d_nmove
+        );
+        break;
+    }
 }
 
 /**
