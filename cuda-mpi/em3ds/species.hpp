@@ -373,6 +373,9 @@ public:
      *       new velocities, as in move( current, charge ), reading / writing
      *       the particle data only once. Values are accumulated on existing
      *       data.
+     * @note Also tracks the particles leaving their tiles (see
+     *       part3d::tile_exit), so the following tile_sort() must be called
+     *       with `bnd_checked = true`.
      *
      * @param E         Electric field
      * @param B         Magnetic field
@@ -441,11 +444,12 @@ public:
      */
     virtual void advance( emf const &emf, current &current, charge &charge ){
 
-        // Advance momenta and positions, deposit current/charge
+        // Advance momenta and positions, deposit current/charge (also tracks
+        // particles leaving their tiles)
         push_move( * emf.E, * emf.B, * current.J, * charge.rho );
 
-        // Sort particles according to tile
-        particles -> tile_sort( *tmp, *sort );
+        // Sort particles according to tile (boundary check already done)
+        particles -> tile_sort( *tmp, *sort, nullptr, true );
 
         // Increase internal iteration number
         iter++;

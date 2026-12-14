@@ -20,6 +20,7 @@
 #include <string>
 #include <algorithm>
 #include <memory>
+#include <array>
 #include <cmath>
 #include <complex>
 
@@ -1842,6 +1843,156 @@ int test_push_move() {
 }
 
 /**
+ * @brief Returns the local particles as (tile, global cell, x, u) records,
+ *        sorted, and counts the particles outside their tile
+ *
+ * @param p     Particles
+ * @param nbad  (in/out) Number of particles outside their tile (added)
+ */
+std::vector< std::array<float, 10> > tile_particles( part3d::particles & p, int & nbad ) {
+    using rec = std::array<float, 10>;
+    auto v = p.view();
+    uint3 const nt = p.get_local_ntiles();
+    uint3 const td = p.get_tile_dims();
+    uint3 const ts = p.get_local_tile_start();
+    int const nlt  = nt.x * nt.y * nt.z;
+    std::vector<int> np( nlt ), off( nlt );
+    gpu::device::memcpy_tohost( np.data(), v.tile_np, nlt );
+    gpu::device::memcpy_tohost( off.data(), v.tile_offset, nlt );
+    size_t size = 0;
+    for( int t = 0; t < nlt; t++ ) size = std::max<size_t>( size, off[t] + np[t] );
+    std::vector<rec> out;
+    if ( size == 0 ) return out;
+    std::vector<int3> ix( size ); std::vector<float3> x( size ), u( size );
+    gpu::device::memcpy_tohost( ix.data(), v.ix, size );
+    gpu::device::memcpy_tohost( x.data(), v.x, size );
+    gpu::device::memcpy_tohost( u.data(), v.u, size );
+    for( int t = 0; t < nlt; t++ ) {
+        int3 const c = part3d::tile_coords( t, make_int3( nt.x, nt.y, nt.z ) );
+        for( int i = 0; i < np[t]; i++ ) {
+            size_t const n = off[t] + i;
+            if ( ix[n].x < 0 || ix[n].x >= (int) td.x || ix[n].y < 0 || ix[n].y >= (int) td.y ||
+                 ix[n].z < 0 || ix[n].z >= (int) td.z ) nbad++;
+            out.push_back( { float( t ),
+                float( ( ts.x + c.x ) * td.x + ix[n].x ), float( ( ts.y + c.y ) * td.y + ix[n].y ),
+                float( ( ts.z + c.z ) * td.z + ix[n].z ),
+                x[n].x, x[n].y, x[n].z, u[n].x, u[n].y, u[n].z } );
+        }
+    }
+    std::sort( out.begin(), out.end() );
+    return out;
+}
+
+/**
+ * @brief Test kernel: tracks all particles with part3d::tile_exit, as a
+ *        particle advance kernel would (without moving them)
+ *
+ * @note Launch with grid( local tiles, blocks per tile )
+ */
+__global__ void tile_exit_test_kernel( part3d::particles_view const part, part3d::tile_exit_view const exit ) {
+    const int tile_id  = blockIdx.x;
+    const int np       = part.tile_np[ tile_id ];
+    const int set_size = ( ( ( np + gridDim.y - 1 ) / gridDim.y + 31 ) / 32 ) * 32;
+    const int begin    = blockIdx.y * set_size;
+    if ( begin >= np ) return;
+    const int end      = ( begin + set_size < np ) ? begin + set_size : np;
+
+    int3 const * __restrict__ ix = & part.ix[ part.tile_offset[ tile_id ] ];
+
+    part3d::tile_exit tracker( exit, tile_id );
+    for( int i = begin + gpu::block::thread_rank(); i < end; i += gpu::block::num_threads() )
+        tracker.check( i, ix[i] );
+    tracker.finish( end - begin );
+}
+
+/**
+ * @brief Tests the tracking of particles leaving their tiles inside a kernel
+ *        (part3d::tile_exit, particles::tile_exit() and
+ *        tile_sort( ..., bnd_checked = true ))
+ *
+ * @details Two identical particle sets; the cell of every particle is shifted
+ *          by -1, 0 or +1 along each direction (deterministic pattern), so
+ *          that particles leave their tile in all directions (and node, for
+ *          P > 1). The first set is tracked with tile_exit_test_kernel() and
+ *          sorted with bnd_checked = true, the second is sorted normally
+ *          (bnd_check()). Both must give the same particles in each tile, all
+ *          inside their tile. Repeated with 1 and 2 blocks per tile (block
+ *          size 96).
+ */
+int test_tile_exit() {
+    test_header( __func__ );
+    int nconfig = 0;
+    unsigned const P = mpi::size();
+
+    std::vector<fft_config> configs( std::begin( fft_configs ), std::end( fft_configs ) );
+    configs.push_back( { make_uint3( 16, 16, 8 ), make_uint3( 3, 3, 3 ) } );   // 48 x 48 x 24, 2048 tiles
+
+    // Shift the cell of all particles by -1, 0, +1 (pattern from the tile and index)
+    auto shift_cells = []( part3d::particles & p ) {
+        auto v = p.view();
+        uint3 const nt = p.get_local_ntiles();
+        int const nlt  = nt.x * nt.y * nt.z;
+        std::vector<int> np( nlt ), off( nlt );
+        gpu::device::memcpy_tohost( np.data(), v.tile_np, nlt );
+        gpu::device::memcpy_tohost( off.data(), v.tile_offset, nlt );
+        size_t size = 0;
+        for( int t = 0; t < nlt; t++ ) size = std::max<size_t>( size, off[t] + np[t] );
+        if ( size == 0 ) return;
+        std::vector<int3> ix( size );
+        gpu::device::memcpy_tohost( ix.data(), v.ix, size );
+        for( int t = 0; t < nlt; t++ )
+            for( int i = 0; i < np[t]; i++ ) {
+                int3 & c = ix[ off[t] + i ];
+                unsigned const h = 2654435761u * ( 7u * t + 13u * i + 1u );
+                c.x += int( ( h >> 7 ) % 3 ) - 1;
+                c.y += int( ( h >> 13 ) % 3 ) - 1;
+                c.z += int( ( h >> 19 ) % 3 ) - 1;
+            }
+        gpu::host::memcpy_todevice( v.ix, ix.data(), size );
+    };
+
+
+    for( auto const & cfg : configs ) {
+      if ( ! cfg.valid( P ) ) continue;
+      for( unsigned const blocks : { 1u, 2u } ) {
+        mpi::cart3d part( make_uint3( 1, 1, P ) );
+        emf_setup const s( cfg );
+
+        // Two identical particle sets
+        em3ds::species sa( "a", -1.0f, make_uint3( 2, 1, 1 ) ), sb( "b", -1.0f, make_uint3( 2, 1, 1 ) );
+        sa.initialize( s.box, cfg.ntiles, cfg.tile_dims, s.dt, 1, part );
+        sb.initialize( s.box, cfg.ntiles, cfg.tile_dims, s.dt, 1, part );
+        part3d::particles & pa = sa.get_particles();
+        part3d::particles & pb = sb.get_particles();
+        shift_cells( pa );
+        shift_cells( pb );
+
+        part3d::particles tmp( pa.get_global_ntiles(), pa.get_tile_dims(), pa.get_max_part(), pa.get_parallel(), pa.get_periodic() );
+        part3d::particle_sort sort( pa.get_local_ntiles(), pa.get_max_part(), pa.get_parallel(), pa.get_periodic() );
+
+        // Tracked in a kernel
+        auto const exit = pa.tile_exit( sort );
+        dim3 const grid( part3d::local_tiles( pa.get_local_ntiles() ), blocks );
+        tile_exit_test_kernel <<< grid, 96 >>> ( pa.view(), exit );
+        pa.tile_sort( tmp, sort, nullptr, true );
+
+        // Reference: bnd_check()
+        pb.tile_sort( tmp, sort );
+
+        int nbad = 0;
+        auto const ra = tile_particles( pa, nbad );
+        auto const rb = tile_particles( pb, nbad );
+        CHECK( ra.size() == rb.size(), "tile_exit: %zu particles, reference %zu, blocks %u", ra.size(), rb.size(), blocks );
+        CHECK( ra == rb, "tile_exit: particles differ from reference, blocks %u, dims %u,%u,%u", blocks, s.g.x, s.g.y, s.g.z );
+        CHECK( nbad == 0, "tile_exit: %d particles outside their tile", nbad );
+        nconfig++;
+      }
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
  * @brief Tests the species move and current / charge deposition
  *
  * @details A uniform cold species (2^3 particles per cell) drifting with
@@ -2129,6 +2280,14 @@ int test_weibel() {
 
         if ( mpi::root() ) printf( "  B energy %g (t = 1) -> %g (t = 8), total energy %g -> %g\n", eB1, eB8, et1, et8 );
         CHECK( eB8 > 30 * eB1, "weibel: B field energy grew from %g to %g only", eB1, eB8 );
+
+        // All particles must be in their tiles (tracking of particles leaving
+        // their tiles in the advance kernel, see part3d::tile_exit)
+        for( auto const * name : { "electrons", "positrons" } ) {
+            int nbad = 0;
+            tile_particles( sim.get_species( name ) -> get_particles(), nbad );
+            CHECK( nbad == 0, "weibel: %d %s outside their tile", nbad, name );
+        }
         CHECK( std::abs( et8 - et1 ) < 1e-3 * et1, "weibel: total energy %g -> %g", et1, et8 );
 
         nconfig++;
@@ -2301,6 +2460,7 @@ int main( int argc, char *argv[] ) {
     errors += test_deposit();
     errors += test_push();
     errors += test_push_move();
+    errors += test_tile_exit();
     errors += test_gauss_kspace();
     errors += test_plasma_osc();
     errors += test_weibel();

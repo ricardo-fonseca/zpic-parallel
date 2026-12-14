@@ -223,34 +223,23 @@ namespace kernel {
  *
  * @details Launch with grid( local tiles, blocks per tile ): blockIdx.x is the
  *          tile id, and each of the `gridDim.y` blocks of a tile processes a
- *          (warp aligned) subset of its particles. All per-tile results
- *          (`sort.npt`, `sort.nidx`, `sort.new_np`) are accumulated using
- *          global atomics, so they must be zeroed before calling this kernel
- *          (see `particle_sort::reset()`).
- *
- *          Space in the `sort.idx[]` list is reserved using a warp-aggregated
- *          reservation (ballot + popc), i.e., 1 global atomic per warp with
- *          leaving particles.
+ *          (warp aligned) subset of its particles. Uses part3d::tile_exit
+ *          (the same code used by particle advance kernels that track the
+ *          particles leaving their tiles); all per-tile results (`sort.npt`,
+ *          `sort.nidx`, `sort.new_np`) are accumulated using global atomics,
+ *          so they must be zeroed before calling this kernel (see
+ *          `particle_sort::reset()`).
  *
  * @param part      (in) Particle data
- * @param sort      (out) Sort data
- * @param local_bnd (in) Information on local node boundaries
+ * @param exit      (in/out) Tracking data (sort data, tile offsets and
+ *                  dimensions, local node boundaries)
  */
 __global__ __launch_bounds__(opt_bnd_check_block)
 void bnd_check(
     particles_view part,
-    part3d::particle_sort_view sort,
-    const part3d::bnd_type local_bnd )
+    part3d::tile_exit_view const exit )
 {
-    static_assert( opt_bnd_check_block % gpu::warp_size == 0,
-        "bnd_check block size must be a multiple of the warp size" );
-
-    // ntiles needs to be set to signed because of the comparisons below
-    const int3 ntiles = make_int3( part.local_ntiles.x, part.local_ntiles.y, part.local_ntiles.z );
-    const int3 lim    = make_int3( part.tile_dims.x, part.tile_dims.y, part.tile_dims.z );
-
     const int  tile_id  = blockIdx.x;
-    const int3 tile_idx = part3d::tile_coords( tile_id, ntiles );
 
     const int offset  = part.tile_offset[ tile_id ];
     const int np      = part.tile_np[ tile_id ];
@@ -268,74 +257,13 @@ void bnd_check(
 
     int3 const * __restrict__ ix = &part.ix[ offset ];
 
-    /// @brief Indices of particles leaving tile
-    int  * __restrict__ idx   = &sort.idx[ offset ];
+    part3d::tile_exit tracker( exit, tile_id );
 
-    /// @brief [shared] Number of particles moving in each direction (this block)
-    __shared__ int _npt[ part3d::ndir ];
-    for( int i = gpu::block::thread_rank(); i < part3d::ndir; i+= gpu::block::num_threads() ) _npt[i] = 0;
-
-    gpu::block::sync();
-
-    const int      lane        = gpu::warp::thread_rank();
-    const unsigned lanemask_lt = ( 1u << lane ) - 1;
-
-    // Count particles according to their motion and store indices of particles leaving tile
-    //
-    // Note: the loop bound is uniform across the block so that all warp lanes
-    // are always active for the gpu::warp::ballot / __shfl_sync calls
-    for( int i0 = begin; i0 < end; i0 += gpu::block::num_threads() ) {
-        const int i = i0 + gpu::block::thread_rank();
-
-        int xcross = 0, ycross = 0, zcross = 0;
-        if ( i < end ) {
-            const int3 ipos = ix[i];
-            xcross = ( ipos.x >= lim.x ) - ( ipos.x < 0 );
-            ycross = ( ipos.y >= lim.y ) - ( ipos.y < 0 );
-            zcross = ( ipos.z >= lim.z ) - ( ipos.z < 0 );
-        }
-        const bool out = xcross || ycross || zcross;
-
-        const unsigned mask = gpu::warp::ballot( out );
-        if ( mask ) {   // warp uniform
-            int base = 0;
-            if ( lane == 0 )
-                base = gpu::device::atomic_fetch_add( &sort.nidx[ tile_id ], __popc( mask ) );
-            const int l = __shfl_sync( gpu::full_mask, base, 0 ) + __popc( mask & lanemask_lt );
-
-            if ( out ) {
-                gpu::block::atomic_fetch_add( &_npt[ part3d::edge_dir_shift( xcross, ycross, zcross ) ], 1 );
-                idx[ l ] = i;
-            }
-        }
+    for( int i = begin + gpu::block::thread_rank(); i < end; i += gpu::block::num_threads() ) {
+        tracker.check( i, ix[i] );
     }
-    gpu::block::sync();
 
-    // Number of particles staying in the tile (this block)
-    if ( gpu::block::thread_rank() == 0 ) {
-        int nout = 0;
-        for( int i = 0; i < part3d::ndir; i++ ) nout += _npt[i];   // _npt[local_dir] is still 0 here
-        _npt[ part3d::local_dir ] = ( end - begin ) - nout;
-    }
-    gpu::block::sync();
-
-    for( int i = gpu::block::thread_rank(); i < part3d::ndir; i += gpu::block::num_threads() ) {
-        const int n = _npt[i];
-        if ( n > 0 ) {
-            // Add number of particles leaving tile in each direction
-            gpu::device::atomic_fetch_add( & sort.npt[ part3d::ndir * tile_id + i ], n );
-
-            // Add number of particles to target tile
-            int dx, dy, dz;
-            part3d::edge_shift_dir( i, dx, dy, dz );
-            const int3 target = make_int3( tile_idx.x + dx, tile_idx.y + dy, tile_idx.z + dz );
-            const int target_tid = part3d::tid_coords( target, ntiles, local_bnd );
-
-            if ( target_tid >= 0 ) {
-                gpu::device::atomic_fetch_add( & sort.new_np[ target_tid ], n );
-            }
-        }
-    }
+    tracker.finish( end - begin );
 }
 
 /**
@@ -428,7 +356,13 @@ void bnd_check( particles_view data, part3d::particle_sort_view sort, part3d::bn
 
     dim3 grid( ntiles, tile_blocks );
     auto block = opt_bnd_check_block;
-    kernel::bnd_check <<< grid, block >>> ( data, sort, local_bnd );
+
+    part3d::tile_exit_view const exit {
+        sort, data.tile_offset,
+        make_int3( data.tile_dims.x, data.tile_dims.y, data.tile_dims.z ),
+        local_bnd
+    };
+    kernel::bnd_check <<< grid, block >>> ( data, exit );
 }
 
 uint32_t update_tile_info( particles_view tmp, part3d::particle_sort & sort, 
@@ -1065,13 +999,16 @@ void particles::unpack_msg( part3d::particle_sort & sort, part3d::particle_messa
     }
 }
 
-void particles::tile_sort( particles & tmp, part3d::particle_sort & sort, const int * extra ) {
+void particles::tile_sort( particles & tmp, part3d::particle_sort & sort, const int * extra,
+    bool const bnd_checked ) {
 
-    // Reset sort data
-    sort.reset();
+    if ( ! bnd_checked ) {
+        // Reset sort data
+        sort.reset();
 
-    // Get new number of particles per tile
-    bnd_check( view(), sort.view(), local_bnd );
+        // Get new number of particles per tile
+        bnd_check( view(), sort.view(), local_bnd );
+    }
 
     // Exchange number of particles in edge tiles
     sort.exchange_np();

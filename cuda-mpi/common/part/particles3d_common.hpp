@@ -40,7 +40,7 @@
  *          undefined at the end of this file.
  *
  * @note    The helper files (bnd_type.hpp, comms3d.hpp, part_tiles3d.cuh,
- *          message3d.hpp, sort3d.hpp) do not depend on the particle quantities
+ *          message3d.hpp, sort3d.hpp, tile_exit3d.cuh) do not depend on the particle quantities
  *          and are shared by all particle types, in the `part3d` namespace.
  */
 
@@ -66,6 +66,7 @@
 #include "comms3d.hpp"
 #include "message3d.hpp"
 #include "sort3d.hpp"
+#include "tile_exit3d.cuh"
 
 #include <algorithm>
 #include <cstdlib>
@@ -823,8 +824,37 @@ class particles {
      * @param sort      Temporary sort data
      * @param extra     (optional) Additional space to add to each local
      *                  tile, leaving room for particles to be injected later
+     * @param bnd_checked   (optional) The particles leaving their tiles have
+     *                  already been tracked by the particle advance kernel
+     *                  (see tile_exit() and part3d::tile_exit), so the sort
+     *                  data is not reset and bnd_check() is skipped. Defaults
+     *                  to false.
      */
-    void tile_sort( particles & tmp, part3d::particle_sort & sort, const int * extra = nullptr );
+    void tile_sort( particles & tmp, part3d::particle_sort & sort, const int * extra = nullptr,
+        bool const bnd_checked = false );
+
+    /**
+     * @brief Prepares the sort data for tracking particles leaving their
+     *        tiles inside a particle advance kernel
+     *
+     * @details Resets the sort data and returns the data the kernel needs to
+     *          track the particles leaving their tiles (see
+     *          part3d::tile_exit). The following tile_sort() must then be
+     *          called with `bnd_checked = true`.
+     *
+     * @param sort      Temporary sort data (same object to be used in
+     *                  tile_sort())
+     * @return part3d::tile_exit_view   Tracking data, to be passed to the kernel
+     */
+    part3d::tile_exit_view tile_exit( part3d::particle_sort & sort ) {
+        sort.reset();
+        return part3d::tile_exit_view {
+            sort.view(),
+            tile_offset,
+            make_int3( tile_dims.x, tile_dims.y, tile_dims.z ),
+            local_bnd
+        };
+    }
 
     /**
      * @brief Moves particles to the correct tiles

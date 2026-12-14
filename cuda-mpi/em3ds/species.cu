@@ -923,6 +923,8 @@ void move_deposit(
  * @param max_np        Maximum number of particles per set (A::sets only)
  * @param d_energy      (out) Total particle energy (added)
  * @param d_nmove       (out) Number of particles pushed (for performance metrics)
+ * @param exit          (in/out) Tracking of particles leaving their tiles (see
+ *                      part3d::tile_exit)
  */
 template< species::pusher type, class A >
 __global__ __launch_bounds__(opt_fused_block<A>, opt_fused_sm_blocks<A>)
@@ -934,7 +936,8 @@ void push_move_deposit(
     grid::tiled3d_view<float> charge,
     float3 const dt_dx, float const q, int const max_np,
     double * __restrict__ d_energy,
-    unsigned long long * const __restrict__ d_nmove )
+    unsigned long long * const __restrict__ d_nmove,
+    part3d::tile_exit_view const exit )
 {
     const int tile_id   = blockIdx.x;
     const int tile_np   = part.tile_np[ tile_id ];
@@ -947,6 +950,9 @@ void push_move_deposit(
     if ( begin >= tile_np ) return;
 
     const int end   = ( begin + set_size < tile_np ) ? begin + set_size : tile_np;
+
+    // Particles leaving the tile
+    part3d::tile_exit tracker( exit, tile_id );
 
     using word = typename A::word;
 
@@ -1013,6 +1019,7 @@ void push_move_deposit(
 
             // Move particle, deposit current and charge
             move_dep_part<A>( J, rho, plane, ystride, zstride, dt_dx, qs, pu, pix, px );
+            tracker.check( i, pix );
 
             // Store result
             u[i]  = pu;
@@ -1029,6 +1036,8 @@ void push_move_deposit(
         // before they are zeroed for the next set
         gpu::block::sync();
     }
+
+    tracker.finish( end - begin );
 
     // Add up energy from all particles
     energy = gpu::warp::reduce_add( energy );
@@ -1237,7 +1246,7 @@ void launch_push_move( dim3 const grid_dim,
     grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3<float> const & B, float const alpha,
     grid::tiled3d_vec3<float> & J, grid::tiled3d<float> & rho,
     float3 const dt_dx, float const q, int const max_np,
-    double * d_energy, unsigned long long * d_nmove )
+    double * d_energy, unsigned long long * d_nmove, part3d::tile_exit_view const & exit )
 {
     // E and B (float3), current and charge accumulators
     size_t const shm_size = 2 * E.tile_vol * sizeof(float3) +
@@ -1246,7 +1255,7 @@ void launch_push_move( dim3 const grid_dim,
 
     gpu::block::set_shmem_size( kernel::push_move_deposit<type, A>, shm_size );
     kernel::push_move_deposit<type, A> <<< grid_dim, block, shm_size >>> (
-        part, E.cview(), B.cview(), alpha, J.view(), rho.view(), dt_dx, q, max_np, d_energy, d_nmove
+        part, E.cview(), B.cview(), alpha, J.view(), rho.view(), dt_dx, q, max_np, d_energy, d_nmove, exit
     );
 }
 
@@ -1290,13 +1299,16 @@ void species::push_move( grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3
     if ( tile_blocks < 1 ) tile_blocks = 1;
     dim3 grid( ntiles, tile_blocks );
 
+    // Reset sort data, the kernel tracks the particles leaving their tiles
+    auto const exit = particles -> tile_exit( *sort );
+
     // Launch the fused kernel for the pusher and accumulator types
     dispatch_pusher( push_type, [&] ( auto pc ) {
         constexpr auto type = decltype(pc)::value;
         dispatch_deposit( deposit_type, [&] ( auto ac ) {
             using A = typename decltype(ac)::type;
             launch_push_move< type, A >( grid, particles -> view(), E, B, alpha, J, rho,
-                dt_dx, q, deposit_max_np, d_energy, d_nmove );
+                dt_dx, q, deposit_max_np, d_energy, d_nmove, exit );
         });
     });
 }

@@ -59,6 +59,10 @@
     tiles), so it uses 512 thread blocks (`opt_fused_block`, 2 blocks / SM,
     64 registers). `species::move( current, charge )` (move / deposit only)
     is used by `advance( current, charge )`
+  - The push / move / deposit kernel also tracks the particles leaving their
+    tiles (`part3d::tile_exit`, `common/part/tile_exit3d.cuh`), so the
+    following `tile_sort( ..., bnd_checked = true )` skips `bnd_check()`
+    (which reads the cell index of all particles again)
 - [x] Step 5: diagnostics
   - Species: particle data, charge density, 1D / 2D phasespaces (from em3d,
     without the moving window)
