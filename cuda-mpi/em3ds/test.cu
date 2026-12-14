@@ -16,6 +16,7 @@
 #include <iostream>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 #include <string>
 #include <algorithm>
@@ -1906,6 +1907,45 @@ __global__ void tile_exit_test_kernel( part3d::particles_view const part, part3d
 }
 
 /**
+ * @brief Order independent checksum of all particles (all nodes)
+ *
+ * @details Each particle (global cell, wrapped periodically, position inside
+ *          the cell and velocity) is hashed; returns the global number of
+ *          particles and two sums of the hashes (modulo 2^64). Any particle
+ *          lost or duplicated changes the result.
+ *
+ * @param p     Particles
+ * @return      { number of particles, sum of hashes, sum of mixed hashes }
+ */
+std::array< uint64_t, 3 > particle_checksum( part3d::particles & p ) {
+    uint3 const gnt = p.get_global_ntiles();
+    uint3 const td  = p.get_tile_dims();
+    int const g[3]  = { int( gnt.x * td.x ), int( gnt.y * td.y ), int( gnt.z * td.z ) };
+
+    auto mix = []( uint64_t h ) {
+        h ^= h >> 33; h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ull;
+        h ^= h >> 33;
+        return h;
+    };
+
+    std::array< uint64_t, 3 > sum{ 0, 0, 0 };
+    visit_particles( p, [&]( host_part & h ) {
+        uint32_t w[9];
+        for( int a = 0; a < 3; a++ ) w[a] = uint32_t( ( ( h.cell[a] % g[a] ) + g[a] ) % g[a] );
+        std::memcpy( &w[3], &h.x, sizeof( float3 ) );
+        std::memcpy( &w[6], &h.u, sizeof( float3 ) );
+        uint64_t k = 0x9e3779b97f4a7c15ull;
+        for( int i = 0; i < 9; i++ ) k = mix( k ^ ( w[i] + 0x9e3779b97f4a7c15ull * ( i + 1 ) ) );
+        sum[0] += 1;
+        sum[1] += k;
+        sum[2] += mix( k ^ 0x5bd1e9955bd1e995ull );
+    });
+    MPI_Allreduce( MPI_IN_PLACE, sum.data(), 3, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD );
+    return sum;
+}
+
+/**
  * @brief Tests the tracking of particles leaving their tiles inside a kernel
  *        (part3d::tile_exit, particles::tile_exit() and
  *        tile_sort( ..., bnd_checked = true ))
@@ -1917,7 +1957,8 @@ __global__ void tile_exit_test_kernel( part3d::particles_view const part, part3d
  *          sorted with bnd_checked = true, the second is sorted normally
  *          (bnd_check()). Both must give the same particles in each tile, all
  *          inside their tile. Repeated with 1 and 2 blocks per tile (block
- *          size 96).
+ *          size 96). The global set of particles (checksum) must not change
+ *          with the sort (no particles lost / duplicated).
  */
 int test_tile_exit() {
     test_header( __func__ );
@@ -1966,6 +2007,7 @@ int test_tile_exit() {
         part3d::particles & pb = sb.get_particles();
         shift_cells( pa );
         shift_cells( pb );
+        auto const sum0 = particle_checksum( pa );
 
         part3d::particles tmp( pa.get_global_ntiles(), pa.get_tile_dims(), pa.get_max_part(), pa.get_parallel(), pa.get_periodic() );
         part3d::particle_sort sort( pa.get_local_ntiles(), pa.get_max_part(), pa.get_parallel(), pa.get_periodic() );
@@ -1985,6 +2027,12 @@ int test_tile_exit() {
         CHECK( ra.size() == rb.size(), "tile_exit: %zu particles, reference %zu, blocks %u", ra.size(), rb.size(), blocks );
         CHECK( ra == rb, "tile_exit: particles differ from reference, blocks %u, dims %u,%u,%u", blocks, s.g.x, s.g.y, s.g.z );
         CHECK( nbad == 0, "tile_exit: %d particles outside their tile", nbad );
+        auto const suma = particle_checksum( pa );
+        auto const sumb = particle_checksum( pb );
+        CHECK( suma == sum0, "tile_exit: particle set changed by sort (tracked), %llu -> %llu particles, blocks %u",
+               (unsigned long long) sum0[0], (unsigned long long) suma[0], blocks );
+        CHECK( sumb == sum0, "tile_exit: particle set changed by sort (reference), %llu -> %llu particles",
+               (unsigned long long) sum0[0], (unsigned long long) sumb[0] );
         nconfig++;
       }
     }
