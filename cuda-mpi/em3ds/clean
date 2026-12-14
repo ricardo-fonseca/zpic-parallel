@@ -5,3 +5,5 @@ echo "Removing ZPIC data output"
 rm -Rf EMF CHARGE CURRENT PHASESPACE PARTICLES
 
 rm -Rf __pycache__
+
+rm -f *.nsys-rep *.sqlite

@@ -19,6 +19,7 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <memory>
 #include <cmath>
 #include <complex>
 
@@ -1620,7 +1621,7 @@ dvec3 host_euler( double const alpha, dvec3 e, dvec3 b, dvec3 const u, double & 
 
 /**
  * @brief Tests the species push (field interpolation and Boris /
- *        Euler-Rodrigues pushers)
+ *        Euler-Rodrigues pushers), using species::push_move()
  *
  * @details E and B are set to linear functions of the (node) position, so
  *          that linear interpolation is exact. Particles (1 per cell, random
@@ -1676,7 +1677,12 @@ int test_push() {
                 hp.push_back( h );
             });
 
-            sp.push( E, B );
+            // push_move() also moves the particles (same order, momenta are
+            // not affected) and deposits current / charge in scratch grids
+            grid::tiled3d_vec3<float> J( cfg.ntiles, cfg.tile_dims, gc, part );
+            grid::tiled3d<float> R( cfg.ntiles, cfg.tile_dims, gc, part );
+            J.zero(); R.zero();
+            sp.push_move( E, B, J, R );
 
             double const alpha = 0.5 * s.dt / m_q;
             double err = 0, henergy = 0;
@@ -1706,6 +1712,130 @@ int test_push() {
         }
 
         nconfig++;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Tests the fused push / move / deposit kernel (species::push_move())
+ *
+ * @details Two identical species (random positions inside the cells and
+ *          momenta, linear E and B fields): the first is advanced with
+ *          push_move(); the second gets the new momenta of the first and is
+ *          advanced with move() (move / deposit only). Positions, cells,
+ *          current and charge must agree (to float rounding); the momentum
+ *          advance itself is checked by test_push(). For both pushers and the
+ *          float and fixed point (default and small sets) accumulators.
+ * @note Besides the FFT test grids (several blocks per tile), uses a grid with
+ *       2048 tiles (a single block per tile).
+ */
+int test_push_move() {
+    test_header( __func__ );
+    int nconfig = 0;
+    unsigned const P = mpi::size();
+
+    std::vector<fft_config> configs( std::begin( fft_configs ), std::end( fft_configs ) );
+    configs.push_back( { make_uint3( 16, 16, 8 ), make_uint3( 3, 3, 3 ) } );   // 48 x 48 x 24, 2048 tiles
+
+    struct { em3ds::species::deposit mode; int max_np; } const runs[] = {
+        { em3ds::species::deposit::fp32,    em3ds::species::deposit_fixed_max_np },
+        { em3ds::species::deposit::fixed64, em3ds::species::deposit_fixed_max_np },
+        { em3ds::species::deposit::fixed64, 7 }
+    };
+
+    for( auto const & cfg : configs ) {
+      if ( ! cfg.valid( P ) ) continue;
+      mpi::cart3d part( make_uint3( 1, 1, P ) );
+      emf_setup const s( cfg );
+      uint3 const g = s.g;
+      int const n[3] = { (int) g.x, (int) g.y, (int) g.z };
+
+      bounds_3d<unsigned int> gc;
+      gc.x = {1,2}; gc.y = {1,2}; gc.z = {1,2};
+      grid::tiled3d_vec3<float> E( cfg.ntiles, cfg.tile_dims, gc, part );
+      grid::tiled3d_vec3<float> B( cfg.ntiles, cfg.tile_dims, gc, part );
+      auto wrap = [&]( int i, int a ) { return ( i % n[a] + n[a] ) % n[a]; };
+      fill_all( E, [&]( int i, int j, int k, bool ) {
+          double const x = wrap( i, 0 ), y = wrap( j, 1 ), z = wrap( k, 2 );
+          return make_float3( 0.1 + 0.02 * x - 0.01 * y + 0.015 * z, -0.2 + 0.01 * x + 0.03 * y - 0.005 * z, 0.05 - 0.02 * x + 0.01 * y + 0.02 * z ); } );
+      fill_all( B, [&]( int i, int j, int k, bool ) {
+          double const x = wrap( i, 0 ), y = wrap( j, 1 ), z = wrap( k, 2 );
+          return make_float3( 0.4 - 0.03 * x + 0.02 * y + 0.01 * z, -0.3 + 0.02 * x - 0.01 * y + 0.04 * z, 0.6 + 0.01 * x + 0.02 * y - 0.03 * z ); } );
+
+      for( int pt = 0; pt < 2; pt++ ) {
+       for( auto const & run : runs ) {
+        bool const fixed = ( run.mode == em3ds::species::deposit::fixed64 );
+
+        grid::tiled3d_vec3<float> J1( cfg.ntiles, cfg.tile_dims, gc, part ), J2( cfg.ntiles, cfg.tile_dims, gc, part );
+        grid::tiled3d<float> R1( cfg.ntiles, cfg.tile_dims, gc, part ), R2( cfg.ntiles, cfg.tile_dims, gc, part );
+        J1.zero(); J2.zero(); R1.zero(); R2.zero();
+
+        // Two identical species
+        std::vector< std::unique_ptr<em3ds::species> > sp;
+        for( int a = 0; a < 2; a++ ) {
+            sp.push_back( std::make_unique<em3ds::species>( "test", ( pt == 0 ) ? -1.0f : 2.0f, make_uint3( 2, 1, 1 ) ) );
+            sp[a] -> push_type = ( pt == 0 ) ? em3ds::species::pusher::boris : em3ds::species::pusher::euler;
+            sp[a] -> deposit_type = run.mode;
+            sp[a] -> deposit_max_np = run.max_np;
+            sp[a] -> initialize( s.box, cfg.ntiles, cfg.tile_dims, s.dt, 1, part );
+            visit_particles( sp[a] -> get_particles(), [&]( host_part & h ) {
+                float r[6];
+                for( int c = 0; c < 6; c++ ) r[c] = test_value( h.cell[0], h.cell[1], h.cell[2], c + 6 * ( h.x.x > 0 ) + 40 );
+                h.x = make_float3( r[0], r[1], r[2] );
+                h.u = make_float3( 1.5f * r[3], 1.5f * r[4], 1.5f * r[5] );
+            });
+        }
+
+        // Species 0 is advanced with push_move(); species 1 gets the new
+        // momenta of species 0 (same particle order) and is moved with move()
+        std::vector<host_part> hp[2];
+        sp[0] -> push_move( E, B, J1, R1 );
+        visit_particles( sp[0] -> get_particles(), [&]( host_part & h ) { hp[0].push_back( h ); } );
+        {
+            size_t idx = 0;
+            visit_particles( sp[1] -> get_particles(), [&]( host_part & h ) {
+                if ( idx < hp[0].size() ) h.u = hp[0][ idx ].u;
+                idx++;
+            });
+        }
+        sp[1] -> move( J2, R2 );
+        visit_particles( sp[1] -> get_particles(), [&]( host_part & h ) { hp[1].push_back( h ); } );
+
+        double errx = 0;
+        size_t errc = 0;
+        CHECK( hp[0].size() == hp[1].size(), "push_move: different number of particles" );
+        for( size_t i = 0; i < std::min( hp[0].size(), hp[1].size() ); i++ ) {
+            host_part const & a = hp[0][i], & b = hp[1][i];
+            if ( a.cell[0] != b.cell[0] || a.cell[1] != b.cell[1] || a.cell[2] != b.cell[2] ) errc++;
+            else errx = std::max( errx, maxdiff( a.x, { b.x.x, b.x.y, b.x.z } ) );
+        }
+
+        // Current / charge (including guard cell contributions)
+        J1.add_from_gc(); J2.add_from_gc(); R1.add_from_gc(); R2.add_from_gc();
+        std::vector<float3> j1, j2; std::vector<float> r1, r2;
+        visit_inner( J1, [&]( float3 v, int, int, int ) { j1.push_back( v ); } );
+        visit_inner( J2, [&]( float3 v, int, int, int ) { j2.push_back( v ); } );
+        visit_inner( R1, [&]( float v, int, int, int ) { r1.push_back( v ); } );
+        visit_inner( R2, [&]( float v, int, int, int ) { r2.push_back( v ); } );
+        double errJ = 0, errR = 0;
+        for( size_t i = 0; i < j1.size(); i++ ) errJ = std::max( errJ, maxdiff( j1[i], { j2[i].x, j2[i].y, j2[i].z } ) );
+        for( size_t i = 0; i < r1.size(); i++ ) errR = std::max( errR, (double) std::abs( r1[i] - r2[i] ) );
+
+        double e1 = sp[0] -> get_energy();
+        MPI_Allreduce( MPI_IN_PLACE, &e1, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
+
+        // Float rounding (the same operations in a different kernel)
+        double const tol = 1e-5;
+        char const * const name = ( pt == 0 ) ? "boris" : "euler";
+        CHECK( errc == 0, "push_move (%s, %s): %zu particles in different cells", name, fixed ? "fixed64" : "float", errc );
+        CHECK( errx < 1e-6, "push_move (%s, %s): max. position difference %g", name, fixed ? "fixed64" : "float", errx );
+        CHECK( errJ < tol, "push_move (%s, %s, max_np %d): max. current difference %g, dims %u,%u,%u", name, fixed ? "fixed64" : "float", run.max_np, errJ, g.x, g.y, g.z );
+        CHECK( errR < tol, "push_move (%s, %s, max_np %d): max. charge difference %g, dims %u,%u,%u", name, fixed ? "fixed64" : "float", run.max_np, errR, g.x, g.y, g.z );
+        CHECK( std::abs( e1 ) > 0, "push_move: zero energy" );
+        nconfig++;
+       }
+      }
     }
 
     return test_result( __func__, nconfig );
@@ -2170,6 +2300,7 @@ int main( int argc, char *argv[] ) {
     errors += test_species_drift();
     errors += test_deposit();
     errors += test_push();
+    errors += test_push_move();
     errors += test_gauss_kspace();
     errors += test_plasma_osc();
     errors += test_weibel();

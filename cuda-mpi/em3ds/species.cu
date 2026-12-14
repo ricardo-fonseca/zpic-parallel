@@ -21,14 +21,6 @@ namespace em3ds {
  *
  */
 
-/// @brief Optimal block size for push kernel
-int constexpr opt_push_block = 1024;
-
-/// @brief Optimal minimum number of blocks for push kernel
-int constexpr opt_push_min_blocks = 2048;
-
-/// @brief Optimal block size for move kernel
-int constexpr opt_move_block = 256;
 
 /// @brief Optimal minimum number of blocks for move kernel
 int constexpr opt_move_min_blocks = 2048;
@@ -458,6 +450,55 @@ struct fixed64 {
 }
 
 /**
+ * @brief Optimal block size for the move / deposit kernel, per accumulator
+ *        type
+ *
+ * @note acc::fixed64 uses twice the shared memory of acc::fp32
+ *       ( 4 * tile_vol * 8 bytes, 42.6 kB for 8^3 tiles with guard cells
+ *       {1,2}), so only 3 blocks fit in an SM (164 kB): 3 x 256 = 768
+ *       threads. With 512 thread blocks (48 registers) 2 blocks fit, i.e.
+ *       1024 threads / SM (384 thread blocks would allow 3 x 384 = 1152).
+ */
+template< class A > constexpr int opt_move_block = 256;
+template<> constexpr int opt_move_block< acc::fixed64 > = 512;
+
+/**
+ * @brief Minimum number of resident blocks per SM for the move / deposit
+ *        kernel (__launch_bounds__), per accumulator type
+ *
+ * @note Limits the number of registers so that these blocks fit in an SM
+ *       (65536 registers): with 2 x 512 threads at most 64 registers. For
+ *       3 x 384 threads use 3 (at most 56 registers). 0 leaves the minimum
+ *       unspecified (an explicit value of 1 changes the register allocation
+ *       of acc::fp32 from 48 to 59 registers).
+ */
+template< class A > constexpr int opt_move_sm_blocks = 0;
+template<> constexpr int opt_move_sm_blocks< acc::fixed64 > = 2;
+
+/**
+ * @brief Block size for the fused push / move / deposit kernel, per
+ *        accumulator type
+ *
+ * @note The kernel keeps the E and B tiles (2 x 12 bytes per node) and the
+ *       current / charge accumulators (4 x 4 x A::planes bytes per node) in
+ *       shared memory: 74.5 kB (fixed64) or 53.2 kB (fp32) for 8^3 tiles with
+ *       guard cells {1,2}, so only 2 (fixed64) or 3 (fp32) blocks fit in an
+ *       SM; large blocks keep the occupancy up.
+ */
+template< class A > constexpr int opt_fused_block = 512;
+
+/**
+ * @brief Minimum number of resident blocks per SM for the fused push / move /
+ *        deposit kernel (__launch_bounds__), per accumulator type
+ *
+ * @note 2 x 512 threads: at most 64 registers
+ */
+template< class A > constexpr int opt_fused_sm_blocks = 2;
+
+/// @brief Optimal minimum number of blocks for the fused push / move / deposit kernel
+int constexpr opt_fused_min_blocks = 2048;
+
+/**
  * @brief Deposit a scalar quantity at the 8 nodes around a particle position
  *
  * @tparam A        Accumulator type (see acc::)
@@ -634,6 +675,119 @@ void move(
 }
 
 /**
+ * @brief Moves a single particle, depositing current (time centered) and
+ *        charge (new position) into the shared memory accumulators
+ *
+ * @tparam A        Accumulator type (see acc::)
+ * @param J         Current accumulator, position (0,0,0), 3 interleaved values per node
+ * @param rho       Charge accumulator, position (0,0,0)
+ * @param plane     Accumulator plane stride (words, see acc::)
+ * @param ystride   Accumulator y stride (nodes)
+ * @param zstride   Accumulator z stride (nodes)
+ * @param dt_dx     Ratio between time step and cell size (x/y/z)
+ * @param qs        Particle charge (in accumulator units)
+ * @param pu        Particle momentum (generalized velocity)
+ * @param ix        [in/out] Particle cell
+ * @param x         [in/out] Particle position inside the cell
+ */
+template< class A >
+__device__ inline void move_dep_part(
+    typename A::word * const __restrict__ J, typename A::word * const __restrict__ rho,
+    int const plane, int const ystride, int const zstride,
+    float3 const dt_dx, float const qs, float3 const pu, int3 & ix, float3 & x )
+{
+    float3 const x0  = x;
+    int3   const ix0 = ix;
+
+    // Get 1 / Lorentz gamma
+    float const rg = rgamma( pu );
+
+    // Get particle motion
+    float3 const delta = make_float3(
+        dt_dx.x * rg * pu.x,
+        dt_dx.y * rg * pu.y,
+        dt_dx.z * rg * pu.z
+    );
+
+    // Deposit current
+    dep_current<A>( J, plane, ystride, zstride, ix0, x0, pu, rg, delta, qs );
+
+    // Advance position
+    float3 x1 = make_float3(
+        x0.x + delta.x,
+        x0.y + delta.y,
+        x0.z + delta.z
+    );
+
+    // Check for cell crossings
+    int3 const deltai = make_int3(
+        ((x1.x >= 0.5f) - (x1.x < -0.5f)),
+        ((x1.y >= 0.5f) - (x1.y < -0.5f)),
+        ((x1.z >= 0.5f) - (x1.z < -0.5f))
+    );
+
+    // Correct position
+    x1.x -= deltai.x;
+    x1.y -= deltai.y;
+    x1.z -= deltai.z;
+
+    // Modify cell
+    int3 const ix1 = make_int3(
+        ix0.x + deltai.x,
+        ix0.y + deltai.y,
+        ix0.z + deltai.z
+    );
+
+    // Deposit charge
+    dep_nodes<A>( rho, plane, ystride, zstride, ix1, x1, qs );
+
+    x  = x1;
+    ix = ix1;
+}
+
+/**
+ * @brief Adds the shared memory current / charge accumulators to the global
+ *        tile buffers (all threads of the block)
+ *
+ * @note Uses atomic operations when several blocks process the same tile
+ *       (gridDim.y > 1)
+ *
+ * @tparam A                Accumulator type (see acc::)
+ * @param current_buffer    Current accumulator (full tile), followed by the
+ *                          charge accumulator
+ * @param current_vol       Current tile volume (nodes)
+ * @param charge_vol        Charge tile volume (nodes)
+ * @param dev_J             Global current tile buffer
+ * @param dev_rho           Global charge tile buffer
+ * @param unit              Accumulator unit
+ */
+template< class A >
+__device__ inline void add_acc( typename A::word const * const __restrict__ current_buffer,
+    int const current_vol, int const charge_vol,
+    float * const __restrict__ dev_J, float * const __restrict__ dev_rho, float const unit )
+{
+    int const plane = 3 * current_vol + charge_vol;
+    typename A::word const * const charge_buffer = & current_buffer[ 3 * current_vol ];
+    if ( gridDim.y > 1 ) {
+        // When using multiple blocks per tile we must add the values using atomic ops
+        for( int i = gpu::block::thread_rank(); i < 3 * current_vol; i += gpu::block::num_threads() ) {
+            gpu::device::atomic_fetch_add( & dev_J[ i ], A::get( current_buffer, i, plane, unit ) );
+        }
+        for( int i = gpu::block::thread_rank(); i < charge_vol; i += gpu::block::num_threads() ) {
+            gpu::device::atomic_fetch_add( & dev_rho[ i ], A::get( charge_buffer, i, plane, unit ) );
+        }
+    } else {
+        // only 1 block deposits to each buffer, no need for atomic ops
+        for( int i = gpu::block::thread_rank(); i < 3 * current_vol; i += gpu::block::num_threads() ) {
+            dev_J[ i ] += A::get( current_buffer, i, plane, unit );
+        }
+        for( int i = gpu::block::thread_rank(); i < charge_vol; i += gpu::block::num_threads() ) {
+            dev_rho[ i ] += A::get( charge_buffer, i, plane, unit );
+        }
+    }
+}
+
+/**
  * @brief Kernel for moving particles and depositing current and charge
  *
  * @note Launch with grid( local tiles, blocks_per_tile ): blockIdx.x is the
@@ -659,7 +813,7 @@ void move(
  * @param d_nmove           (out) Number of particles pushed (for performance metrics)
  */
 template< class A >
-__global__ __launch_bounds__(opt_move_block)
+__global__ __launch_bounds__(opt_move_block<A>, opt_move_sm_blocks<A>)
 void move_deposit(
     part3d::particles_view const part,
     grid::tiled3d_view<float3> current,
@@ -718,77 +872,20 @@ void move_deposit(
         gpu::block::sync();
 
         for( int i = set_begin + gpu::block::thread_rank(); i < set_end; i += gpu::block::num_threads() ) {
-            float3 const pu  = u[i];
-            float3 const x0  = x[i];
-            int3   const ix0 = ix[i];
+            int3   pix = ix[i];
+            float3 px  = x[i];
 
-            // Get 1 / Lorentz gamma
-            float const rg = rgamma( pu );
-
-            // Get particle motion
-            float3 const delta = make_float3(
-                dt_dx.x * rg * pu.x,
-                dt_dx.y * rg * pu.y,
-                dt_dx.z * rg * pu.z
-            );
-
-            // Deposit current
-            dep_current<A>( J, plane, ystride, zstride, ix0, x0, pu, rg, delta, qs );
-
-            // Advance position
-            float3 x1 = make_float3(
-                x0.x + delta.x,
-                x0.y + delta.y,
-                x0.z + delta.z
-            );
-
-            // Check for cell crossings
-            int3 const deltai = make_int3(
-                ((x1.x >= 0.5f) - (x1.x < -0.5f)),
-                ((x1.y >= 0.5f) - (x1.y < -0.5f)),
-                ((x1.z >= 0.5f) - (x1.z < -0.5f))
-            );
-
-            // Correct position
-            x1.x -= deltai.x;
-            x1.y -= deltai.y;
-            x1.z -= deltai.z;
-
-            // Modify cell
-            int3 const ix1 = make_int3(
-                ix0.x + deltai.x,
-                ix0.y + deltai.y,
-                ix0.z + deltai.z
-            );
-
-            // Deposit charge
-            dep_nodes<A>( rho, plane, ystride, zstride, ix1, x1, qs );
+            move_dep_part<A>( J, rho, plane, ystride, zstride, dt_dx, qs, u[i], pix, px );
 
             // Store result
-            x[i]  = x1;
-            ix[i] = ix1;
+            x[i]  = px;
+            ix[i] = pix;
         }
 
         gpu::block::sync();
 
         // Add current and charge to global buffers using coallesced access
-        if ( gridDim.y > 1 ) {
-            // When using multiple blocks per tile we must add the values using atomic ops
-            for( int i = gpu::block::thread_rank(); i < static_cast<int>( 3 * current.tile_vol ); i += gpu::block::num_threads() ) {
-                gpu::device::atomic_fetch_add( & dev_J[ i ], A::get( _current_buffer, i, plane, unit ) );
-            }
-            for( int i = gpu::block::thread_rank(); i < static_cast<int>( charge.tile_vol ); i += gpu::block::num_threads() ) {
-                gpu::device::atomic_fetch_add( & dev_rho[ i ], A::get( _charge_buffer, i, plane, unit ) );
-            }
-        } else {
-            // only 1 block deposits to each buffer, no need for atomic ops
-            for( int i = gpu::block::thread_rank(); i < static_cast<int>( 3 * current.tile_vol ); i += gpu::block::num_threads() ) {
-                dev_J[ i ] += A::get( _current_buffer, i, plane, unit );
-            }
-            for( int i = gpu::block::thread_rank(); i < static_cast<int>( charge.tile_vol ); i += gpu::block::num_threads() ) {
-                dev_rho[ i ] += A::get( _charge_buffer, i, plane, unit );
-            }
-        }
+        add_acc<A>( _current_buffer, current.tile_vol, charge.tile_vol, dev_J, dev_rho, unit );
 
         // Make sure all threads are done with the shared memory buffers
         // before they are zeroed for the next set
@@ -803,77 +900,146 @@ void move_deposit(
 }
 
 /**
- * @brief Advance particle velocities
+ * @brief Fused kernel for advancing particle momenta, moving particles and
+ *        depositing current and charge
  *
- * @note Launch with grid( local tiles, blocks_per_tile ), see move_deposit()
+ * @note Combines the momentum advance (field interpolation and pusher) with
+ *       move_deposit(), reading / writing the particle data only once. Launch with grid( local tiles,
+ *       blocks_per_tile ) (see move_deposit()) and block( opt_fused_block<A> ).
+ *       Requires 2 * E_grid.tile_vol * sizeof(float3) +
+ *       ( 3 * current.tile_vol + charge.tile_vol ) * A::planes * 4 bytes of
+ *       dynamic shared memory.
  *
  * @tparam type         Pusher type
- * @param part          Particle data view
+ * @tparam A            Shared memory accumulator type (see acc::)
+ * @param part          Particle data
  * @param E_grid        E field tiled grid view
- * @param B_grid        B fiels tiled grid view
- * @param alpha         Normalization parameter
- * @param d_energy      Total particle energy
+ * @param B_grid        B field tiled grid view
+ * @param alpha         Pusher normalization parameter
+ * @param current       Electric current density
+ * @param charge        Electric charge density
+ * @param dt_dx         Ratio between time step and cell size (x/y/z)
+ * @param q             Particle charge
+ * @param max_np        Maximum number of particles per set (A::sets only)
+ * @param d_energy      (out) Total particle energy (added)
+ * @param d_nmove       (out) Number of particles pushed (for performance metrics)
  */
-template < species::pusher type >
-__global__ __launch_bounds__(opt_push_block)
-void push (
+template< species::pusher type, class A >
+__global__ __launch_bounds__(opt_fused_block<A>, opt_fused_sm_blocks<A>)
+void push_move_deposit(
     part3d::particles_view const part,
     grid::tiled3d_view<const float3> const E_grid, grid::tiled3d_view<const float3> const B_grid,
-    float const alpha, double * __restrict__ d_energy )
+    float const alpha,
+    grid::tiled3d_view<float3> current,
+    grid::tiled3d_view<float> charge,
+    float3 const dt_dx, float const q, int const max_np,
+    double * __restrict__ d_energy,
+    unsigned long long * const __restrict__ d_nmove )
 {
     const int tile_id   = blockIdx.x;
     const int tile_np   = part.tile_np[ tile_id ];
 
-    // Select subset of particles to move
-    // We are using multiple blocks per tile (blockIdx.y)
+    // Select subset of particles to process (if gridDim.y > 1)
     const int set_size = roundup<gpu::warp_size>(( tile_np + gridDim.y - 1 ) / gridDim.y);
     const int begin = blockIdx.y * set_size;
 
-    // If the block does not have any particles to process then return
+    // If the block does not have any particles to process return
     if ( begin >= tile_np ) return;
 
-    // Copy E and B into shared memory
-    float3 * __restrict__ const local = gpu::block::shared_mem<float3>();
-    float3 * __restrict__ E_local = & local[0];
-    float3 * __restrict__ B_local = & local[ E_grid.tile_vol ];
-
-    gpu::block::memcpy(E_local, E_grid.tile_buffer(tile_id), E_grid.tile_vol);
-    gpu::block::memcpy(B_local, B_grid.tile_buffer(tile_id), B_grid.tile_vol);
-
-    gpu::block::sync();
-
-    float3 const * const __restrict__ E = & E_local[ E_grid.inner_offset ];
-    float3 const * const __restrict__ B = & B_local[ B_grid.inner_offset ];
-
-    // Push particles
     const int end   = ( begin + set_size < tile_np ) ? begin + set_size : tile_np;
-    const int part_offset = part.tile_offset[ tile_id ];
+
+    using word = typename A::word;
+
+    /// @brief [shared] Local copy of E and B
+    float3 * __restrict__ const _E_buffer = gpu::block::shared_mem<float3>();
+    float3 * __restrict__ const _B_buffer = & _E_buffer[ E_grid.tile_vol ];
+
+    /// @brief [shared] Local copy of current (3 values per node) and charge
+    /// density, A::planes planes of `plane` words
+    int const plane = 3 * current.tile_vol + charge.tile_vol;
+    word * __restrict__ const _current_buffer = reinterpret_cast<word *>( & _B_buffer[ B_grid.tile_vol ] );
+    word * __restrict__ const _charge_buffer  = & _current_buffer[ 3 * current.tile_vol ];
+
+    gpu::block::memcpy( _E_buffer, E_grid.tile_buffer(tile_id), E_grid.tile_vol );
+    gpu::block::memcpy( _B_buffer, B_grid.tile_buffer(tile_id), B_grid.tile_vol );
+
+    float3 const * const __restrict__ E = & _E_buffer[ E_grid.inner_offset ];
+    float3 const * const __restrict__ B = & _B_buffer[ B_grid.inner_offset ];
+    int const f_ystride = E_grid.tile_ystride();
+    int const f_zstride = E_grid.tile_zstride();
+
+    // Accumulator units
+    float unit, qs;
+    A::units( q, unit, qs );
+    const int set_np = A::sets ? max_np : end - begin;
+
+    word * __restrict__ J   = & _current_buffer[ 3 * current.inner_offset ];
+    word * __restrict__ rho = & _charge_buffer[ charge.inner_offset ];
+    int const ystride = current.tile_ystride();
+    int const zstride = current.tile_zstride();
+
+    const int part_offset    = part.tile_offset[ tile_id ];
     int3   * __restrict__ ix = &part.ix[ part_offset ];
     float3 * __restrict__ x  = &part.x[ part_offset ];
     float3 * __restrict__ u  = &part.u[ part_offset ];
 
+    float * dev_J   = reinterpret_cast< float * > ( current.tile_buffer(tile_id));
+    float * dev_rho = charge.tile_buffer(tile_id);
+
     double energy = 0;
 
-    const int ystride = E_grid.tile_ystride();
-    const int zstride = E_grid.tile_zstride();
+    // Process particles in sets of at most set_np particles
+    for( int set_begin = begin; set_begin < end; set_begin += set_np ) {
+        const int set_end = ( set_begin + set_np < end ) ? set_begin + set_np : end;
 
-    for( auto i = begin + gpu::block::thread_rank(); i < end; i+= gpu::block::num_threads() ) {
+        // Zero local buffers (the sync also makes the E / B copy visible)
+        gpu::block::zero( _current_buffer, 3 * current.tile_vol );
+        gpu::block::zero( _charge_buffer, charge.tile_vol );
+        if constexpr ( A::planes > 1 ) gpu::block::zero( & _current_buffer[ plane ], plane );
+        gpu::block::sync();
 
-        // Interpolate field
-        float3 e, b;
-        interpolate_fld( E, B, ystride, zstride, ix[i], x[i], e, b );
+        for( int i = set_begin + gpu::block::thread_rank(); i < set_end; i += gpu::block::num_threads() ) {
+            int3   pix = ix[i];
+            float3 px  = x[i];
 
-        // Advance momentum
-        float3 pu = u[i];
+            // Interpolate field
+            float3 e, b;
+            interpolate_fld( E, B, f_ystride, f_zstride, pix, px, e, b );
 
-        if constexpr ( type == species::pusher::boris ) u[i] = dudt_boris( alpha, e, b, pu, energy );
-        if constexpr ( type == species::pusher::euler ) u[i] = dudt_boris_euler( alpha, e, b, pu, energy );
+            // Advance momentum
+            float3 pu = u[i];
+            if constexpr ( type == species::pusher::boris ) pu = dudt_boris( alpha, e, b, pu, energy );
+            if constexpr ( type == species::pusher::euler ) pu = dudt_boris_euler( alpha, e, b, pu, energy );
+
+            // Move particle, deposit current and charge
+            move_dep_part<A>( J, rho, plane, ystride, zstride, dt_dx, qs, pu, pix, px );
+
+            // Store result
+            u[i]  = pu;
+            x[i]  = px;
+            ix[i] = pix;
+        }
+
+        gpu::block::sync();
+
+        // Add current and charge to global buffers using coallesced access
+        add_acc<A>( _current_buffer, current.tile_vol, charge.tile_vol, dev_J, dev_rho, unit );
+
+        // Make sure all threads are done with the shared memory buffers
+        // before they are zeroed for the next set
+        gpu::block::sync();
     }
 
     // Add up energy from all particles
     energy = gpu::warp::reduce_add( energy );
     if ( gpu::warp::thread_rank() == 0 ) {
         gpu::device::atomic_fetch_add( d_energy, energy );
+    }
+
+    if ( gpu::block::thread_rank() == 0 && blockIdx.y == 0 ) {
+        // Update total particle pushes counter (for performance metrics)
+        unsigned long long np64 = tile_np;
+        gpu::device::atomic_fetch_add( d_nmove, np64 );
     }
 }
 
@@ -928,10 +1094,58 @@ void dep_charge_all(
 } // namespace kernel
 
 /**
+ * @brief Type tag, used to pass a type to a generic lambda (see
+ *        dispatch_deposit())
+ */
+template< class T > struct type_tag { using type = T; };
+
+/**
+ * @brief Helper function to dispatch the pusher type as a compile time
+ *        constant
+ *
+ * @note The lambda function should be declared as [&] ( auto pc ), and start
+ *       with
+ *           constexpr auto type = decltype(pc)::value;
+ *       Templated kernels can then be called as kernel<type>(...)
+ *
+ * @tparam F    Generic lambda function type
+ * @param p     Pusher type
+ * @param f     Lambda function that launches the kernel
+ */
+template < typename F >
+inline void dispatch_pusher( species::pusher p, F && f ) {
+    switch( p ) {
+    case species::pusher::boris: f( std::integral_constant< species::pusher, species::pusher::boris >{} ); break;
+    case species::pusher::euler: f( std::integral_constant< species::pusher, species::pusher::euler >{} ); break;
+    }
+}
+
+/**
+ * @brief Helper function to dispatch the shared memory accumulator type (see
+ *        kernel::acc::) of a deposit type
+ *
+ * @note The lambda function should be declared as [&] ( auto ac ), and start
+ *       with
+ *           using A = typename decltype(ac)::type;
+ *       Templated kernels can then be called as kernel<A>(...)
+ *
+ * @tparam F    Generic lambda function type
+ * @param d     Deposit type
+ * @param f     Lambda function that launches the kernel
+ */
+template < typename F >
+inline void dispatch_deposit( species::deposit d, F && f ) {
+    switch( d ) {
+    case species::deposit::fixed64: f( type_tag< kernel::acc::fixed64 >{} ); break;
+    case species::deposit::fp32:    f( type_tag< kernel::acc::fp32 >{} ); break;
+    }
+}
+
+/**
  * @brief Launches the move / deposit kernel with accumulator type A
  */
 template< class A >
-void launch_move_deposit( dim3 const grid_dim, int const block,
+void launch_move_deposit( dim3 const grid_dim,
     part3d::particles_view const part,
     grid::tiled3d_vec3<float> & J, grid::tiled3d<float> & rho,
     float3 const dt_dx, float const q, int const max_np,
@@ -939,6 +1153,8 @@ void launch_move_deposit( dim3 const grid_dim, int const block,
 {
     // Current and charge shared memory accumulators
     size_t const shm_size = ( 3 * J.tile_vol + rho.tile_vol ) * A::planes * sizeof( typename A::word );
+
+    int const block = kernel::opt_move_block<A>;
 
     gpu::block::set_shmem_size( kernel::move_deposit<A>, shm_size );
     kernel::move_deposit<A> <<< grid_dim, block, shm_size >>> (
@@ -974,23 +1190,17 @@ void species::move( grid::tiled3d_vec3<float> & J, grid::tiled3d<float> & rho )
     if ( tile_blocks < 1 ) tile_blocks = 1;
     dim3 grid( ntiles, tile_blocks );
 
-    auto block = opt_move_block;
-
     if ( deposit_type == species::deposit::fixed64 &&
          ( deposit_max_np < 1 || deposit_max_np > deposit_fixed_max_np ) ) {
         util::fatal( "species::move(): deposit_max_np must be in the range [1, " +
             std::to_string( deposit_fixed_max_np ) + "]" );
     }
 
-    auto const p = particles -> view();
-    switch( deposit_type ) {
-    case species::deposit::fp32:
-        launch_move_deposit< kernel::acc::fp32 >( grid, block, p, J, rho, dt_dx, q, deposit_max_np, d_nmove );
-        break;
-    case species::deposit::fixed64:
-        launch_move_deposit< kernel::acc::fixed64 >( grid, block, p, J, rho, dt_dx, q, deposit_max_np, d_nmove );
-        break;
-    }
+    // Launch the move / deposit kernel for the accumulator type
+    dispatch_deposit( deposit_type, [&] ( auto ac ) {
+        using A = typename decltype(ac)::type;
+        launch_move_deposit< A >( grid, particles -> view(), J, rho, dt_dx, q, deposit_max_np, d_nmove );
+    });
 }
 
 /**
@@ -1016,44 +1226,79 @@ void species::move( )
 }
 
 /**
- * @brief       Accelerates particles using a Boris pusher
+ * @brief Launches the fused push / move / deposit kernel
  *
- * @param E     Electric field
- * @param B     Magnetic field
+ * @tparam type     Pusher type
+ * @tparam A        Shared memory accumulator type (see acc::)
  */
-void species::push( grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3<float> const & B )
+template< species::pusher type, class A >
+void launch_push_move( dim3 const grid_dim,
+    part3d::particles_view const part,
+    grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3<float> const & B, float const alpha,
+    grid::tiled3d_vec3<float> & J, grid::tiled3d<float> & rho,
+    float3 const dt_dx, float const q, int const max_np,
+    double * d_energy, unsigned long long * d_nmove )
 {
+    // E and B (float3), current and charge accumulators
+    size_t const shm_size = 2 * E.tile_vol * sizeof(float3) +
+        ( 3 * J.tile_vol + rho.tile_vol ) * A::planes * sizeof( typename A::word );
+    int const block = kernel::opt_fused_block<A>;
+
+    gpu::block::set_shmem_size( kernel::push_move_deposit<type, A>, shm_size );
+    kernel::push_move_deposit<type, A> <<< grid_dim, block, shm_size >>> (
+        part, E.cview(), B.cview(), alpha, J.view(), rho.view(), dt_dx, q, max_np, d_energy, d_nmove
+    );
+}
+
+/**
+ * @brief Advance particle velocities, move particles and deposit current /
+ *        charge in a single (fused) kernel
+ *
+ * @note Current and charge are accumulated on existing data
+ *
+ * @param E         Electric field
+ * @param B         Magnetic field
+ * @param J         Electric current density
+ * @param rho       Electric charge density
+ */
+void species::push_move( grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3<float> const & B,
+    grid::tiled3d_vec3<float> & J, grid::tiled3d<float> & rho )
+{
+    // The shared memory buffers assume the same tiling for all grids
+    if ( J.tile_vol != rho.tile_vol || J.get_local_ntiles() != rho.get_local_ntiles() ||
+         E.tile_vol != B.tile_vol || E.get_local_ntiles() != J.get_local_ntiles() ||
+         B.get_local_ntiles() != J.get_local_ntiles() ) {
+        util::fatal( "species::push_move(): field, current and charge grids must have the same tiling" );
+    }
+
+    if ( deposit_type == species::deposit::fixed64 &&
+         ( deposit_max_np < 1 || deposit_max_np > deposit_fixed_max_np ) ) {
+        util::fatal( "species::push_move(): deposit_max_np must be in the range [1, " +
+            std::to_string( deposit_fixed_max_np ) + "]" );
+    }
+
     const float alpha = 0.5 * dt / m_q;
+    const float3 dt_dx = make_float3( dt / dx.x, dt / dx.y, dt / dx.z );
 
     // Zero particle energy
     gpu::device::zero( d_energy, 1 );
 
     int const ntiles = part3d::local_tiles( particles -> get_local_ntiles() );
 
-    int tile_blocks = opt_push_min_blocks / ntiles;
+    // If number of tiles is small use multiple blocks per tile
+    int tile_blocks = kernel::opt_fused_min_blocks / ntiles;
     if ( tile_blocks < 1 ) tile_blocks = 1;
     dim3 grid( ntiles, tile_blocks );
 
-    auto block = opt_push_block;
-    size_t shm_size = 2 * ( E.tile_vol * sizeof(float3) );
-
-    switch( push_type ) {
-    case( species::pusher::euler ):
-        gpu::block::set_shmem_size( kernel::push <species::pusher::euler>, shm_size );
-        kernel::push <species::pusher::euler> <<< grid, block, shm_size >>> (
-            particles -> view(), E.cview(), B.cview(), alpha,
-            d_energy
-        );
-        break;
-
-    case( species::pusher::boris ):
-        gpu::block::set_shmem_size( kernel::push <species::pusher::boris>, shm_size );
-        kernel::push <species::pusher::boris> <<< grid, block, shm_size >>> (
-            particles -> view(), E.cview(), B.cview(), alpha,
-            d_energy
-        );
-        break;
-    }
+    // Launch the fused kernel for the pusher and accumulator types
+    dispatch_pusher( push_type, [&] ( auto pc ) {
+        constexpr auto type = decltype(pc)::value;
+        dispatch_deposit( deposit_type, [&] ( auto ac ) {
+            using A = typename decltype(ac)::type;
+            launch_push_move< type, A >( grid, particles -> view(), E, B, alpha, J, rho,
+                dt_dx, q, deposit_max_np, d_energy, d_nmove );
+        });
+    });
 }
 
 /**

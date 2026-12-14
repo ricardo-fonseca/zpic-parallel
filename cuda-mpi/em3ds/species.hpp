@@ -353,16 +353,6 @@ public:
     }
 
     /**
-     * @brief Advance particle velocities
-     *
-     * @note Fields are interpolated from the cell nodes (no staggering)
-     *
-     * @param E     Electric field
-     * @param B     Magnetic field
-     */
-    void push( grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3<float> const & B );
-
-    /**
      * @brief Move particles (advance positions) and deposit current / charge
      *
      * @note The current is deposited at the time centered position, the
@@ -373,6 +363,24 @@ public:
      * @param charge    Electric charge density
      */
     void move( grid::tiled3d_vec3<float> & current, grid::tiled3d<float> & charge );
+
+    /**
+     * @brief Advance particle velocities, move particles and deposit current /
+     *        charge in a single (fused) kernel
+     *
+     * @note Fields are interpolated from the cell nodes (no staggering).
+     *       Positions are advanced and current / charge deposited with the
+     *       new velocities, as in move( current, charge ), reading / writing
+     *       the particle data only once. Values are accumulated on existing
+     *       data.
+     *
+     * @param E         Electric field
+     * @param B         Magnetic field
+     * @param current   Electric current density
+     * @param charge    Electric charge density
+     */
+    void push_move( grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3<float> const & B,
+        grid::tiled3d_vec3<float> & current, grid::tiled3d<float> & charge );
 
     /**
      * @brief Move particles (advance positions) without depositing current
@@ -433,11 +441,8 @@ public:
      */
     virtual void advance( emf const &emf, current &current, charge &charge ){
 
-        // Advance momenta
-        push( * emf.E, * emf.B );
-
-        // Advance positions and deposit current/charge
-        move( * current.J, * charge.rho );
+        // Advance momenta and positions, deposit current/charge
+        push_move( * emf.E, * emf.B, * current.J, * charge.rho );
 
         // Sort particles according to tile
         particles -> tile_sort( *tmp, *sort );
@@ -559,8 +564,8 @@ public:
     /**
      * @brief Returns total time centered kinetic energy (local node)
      *
-     * @note The energy is computed during push(); the value refers to the
-     *       last push
+     * @note The energy is computed during push_move(); the value refers to
+     *       the last push
      *
      * @return double
      */

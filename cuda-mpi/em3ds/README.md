@@ -51,6 +51,14 @@
     accumulation is available as an option (`species::deposit::fp32`, driver
     option `-m float`), but float shared memory atomics are compare-and-swap
     loops on sm_80, so it is slower (Weibel benchmark: 3.93 vs 4.83 GPart/s)
+  - Particles are advanced with a single push / move / deposit kernel
+    (`species::push_move()`), reading / writing the particle data only once
+    (Weibel benchmark: 4.99 -> 5.26 GPart/s vs. separate push and move /
+    deposit kernels). It keeps the E / B tiles and the current / charge
+    accumulators in shared memory (74.5 kB per block for fixed64 and 8^3
+    tiles), so it uses 512 thread blocks (`opt_fused_block`, 2 blocks / SM,
+    64 registers). `species::move( current, charge )` (move / deposit only)
+    is used by `advance( current, charge )`
 - [x] Step 5: diagnostics
   - Species: particle data, charge density, 1D / 2D phasespaces (from em3d,
     without the moving window)
