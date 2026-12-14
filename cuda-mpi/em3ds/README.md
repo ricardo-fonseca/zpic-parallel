@@ -42,14 +42,15 @@
     MPI processes, energy diagnostics (`get_energy()`, `energy_info()`)
   - `main.cu`: Weibel benchmark, same parameters as em3d
   - The move / deposit kernel accumulates current and charge in shared memory
-    using float atomics (default), or optionally fixed point (integer) values
-    (`species::deposit_type = species::deposit::fixed`, driver option
-    `-m fixed`). Float shared memory atomics are compare-and-swap loops on
-    sm_80, so fixed point is faster (Weibel benchmark: 3.97 -> 5.24 GPart/s),
-    but each contribution is rounded to |q| 2^-18 (`species::deposit_fixed_bits`):
-    current contributions below ~ 1.9e-6 |q| are lost, e.g. for cold / slow
-    particles. Tiles with more than `species::deposit_fixed_max_np` particles
-    are processed in several sets to avoid overflow
+    as 64 bit fixed point values (`species::deposit::fixed64`, default), in
+    units of 2^-50 |q|, added with two native 32 bit atomics (low order word,
+    then the high order word plus the carry). Contributions >= ~1.5e-8 |q|
+    are summed exactly, and the result does not depend on the order of the
+    atomic operations. Tiles with more than `species::deposit_fixed_max_np`
+    particles are processed in several sets to avoid overflow. Float
+    accumulation is available as an option (`species::deposit::fp32`, driver
+    option `-m float`), but float shared memory atomics are compare-and-swap
+    loops on sm_80, so it is slower (Weibel benchmark: 3.93 vs 4.83 GPart/s)
 - [x] Step 5: diagnostics
   - Species: particle data, charge density, 1D / 2D phasespaces (from em3d,
     without the moving window)

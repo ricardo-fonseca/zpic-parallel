@@ -1443,11 +1443,13 @@ void visit_particles( part3d::particles & p, std::function< void( host_part & ) 
  *          of all particles: the current q v with linear weights at the time
  *          centered position x + delta / 2, and the charge q with linear
  *          weights at the new position x + delta. deposit_charge() must then
- *          give the same charge density. Repeated for float accumulators
- *          (species::deposit::fp32) and fixed point accumulators
- *          (species::deposit::fixed) with the default species::deposit_max_np
- *          and with deposit_max_np = 7 (particles accumulated in shared memory
- *          in many small sets), with 2 particles per cell.
+ *          give the same charge density. Repeated for all accumulator types
+ *          (species::deposit), with the default species::deposit_max_np and
+ *          with deposit_max_np = 7 (particles accumulated in shared memory in
+ *          many small sets), with 2 particles per cell, and for 3 velocity
+ *          distributions: random |u_i| < 0.75, random |u_i| < 7.5e-7 and a
+ *          cold beam with |u_i| ~ 1e-6 (for these the current error must be
+ *          below 1e-5 of the maximum value, as with float accumulation).
  * @note Besides the FFT test grids (several blocks per tile), uses a grid with
  *       2048 tiles, so that the move / deposit kernel uses a single block per
  *       tile (opt_move_min_blocks in species.cu), as in large simulations.
@@ -1462,14 +1464,20 @@ int test_deposit() {
 
     for( auto const & cfg : configs ) {
       if ( ! cfg.valid( P ) ) continue;
-      // Float accumulators, and fixed point with the default / small sets
-      struct { em3ds::species::deposit mode; int max_np; } const runs[] = {
-          { em3ds::species::deposit::fp32,  em3ds::species::deposit_fixed_max_np },
-          { em3ds::species::deposit::fixed, em3ds::species::deposit_fixed_max_np },
-          { em3ds::species::deposit::fixed, 7 }
+      // All accumulator types, with the default / small sets
+      using dep = em3ds::species::deposit;
+      int const fmax = em3ds::species::deposit_fixed_max_np;
+      struct { dep mode; int max_np; char const * name; } const runs[] = {
+          { dep::fp32, fmax, "float" },
+          { dep::fixed64, fmax, "fixed64" }, { dep::fixed64, 7, "fixed64" }
       };
+      // Velocity distributions: random |u_i| < 0.75, random |u_i| < 7.5e-7,
+      // cold beam
+      float3 const u_beam = make_float3( 1e-6f, -2e-6f, 3e-7f );
+      float const vmax_dist[] = { 0.75f, 7.5e-7f, 2e-6f };
+      for( int vdist = 0; vdist < 3; vdist++ )
       for( auto const & run : runs ) {
-        bool const fixed = ( run.mode == em3ds::species::deposit::fixed );
+        float const vmax = vmax_dist[ vdist ];
         int const max_np = run.max_np;
         mpi::cart3d part( make_uint3( 1, 1, P ) );
         emf_setup const s( cfg );
@@ -1508,7 +1516,7 @@ int test_deposit() {
             // Different values for the 2 particles of each cell (x = -0.25, 0.25)
             for( int a = 0; a < 6; a++ ) r[a] = test_value( c[0], c[1], c[2], a + 7 + 6 * ( h.x.x > 0 ) );   // [-0.5, 0.5)
             h.x = make_float3( r[0], r[1], r[2] );
-            h.u = make_float3( 1.5f * r[3], 1.5f * r[4], 1.5f * r[5] );
+            h.u = ( vdist == 2 ) ? u_beam : make_float3( 2 * vmax * r[3], 2 * vmax * r[4], 2 * vmax * r[5] );
             double const rg = 1.0 / std::sqrt( 1.0 + (double) h.u.x * h.u.x + (double) h.u.y * h.u.y + (double) h.u.z * h.u.z );
             double const u[3] = { h.u.x, h.u.y, h.u.z };
             double const x[3] = { h.x.x, h.x.y, h.x.z };
@@ -1530,22 +1538,33 @@ int test_deposit() {
         sp.advance( cur, chg );
         cur.advance(); chg.advance();
 
-        double errJ = 0, errR = 0;
+        double errJ = 0, errR = 0, Jmax = 0;
         visit_inner( *cur.J, [&]( float3 v, int i, int j, int k ) {
             size_t const nd = node( i, j, k );
             errJ = std::max( errJ, maxdiff( v, { hJ[ 3 * nd ], hJ[ 3 * nd + 1 ], hJ[ 3 * nd + 2 ] } ) );
+            for( int c = 0; c < 3; c++ ) Jmax = std::max( Jmax, std::abs( hJ[ 3 * nd + c ] ) );
         });
+        MPI_Allreduce( MPI_IN_PLACE, &Jmax, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
         visit_inner( *chg.rho, [&]( float v, int i, int j, int k ) {
             errR = std::max( errR, (double) std::abs( v - hR[ node( i, j, k ) ] ) );
         });
-        // Fixed point accumulation rounds each contribution to
-        // |q| 2^-deposit_fixed_bits: with up to 2 particles in each of the 8
-        // (current: up to 27) cells around a node the error is bounded by
-        // ~ 54 * 0.5 * |q| 2^-deposit_fixed_bits. Float accumulation: float32
-        // rounding only
-        double const tol = fixed ? 54 * 0.5 * std::abs( q ) / ( 1 << em3ds::species::deposit_fixed_bits ) : 1e-5;
-        CHECK( errJ < tol, "deposit: current max. error %g, dims %u,%u,%u, %s, max_np %d", errJ, g.x, g.y, g.z, fixed ? "fixed" : "float", max_np );
-        CHECK( errR < tol, "deposit: charge max. error %g, dims %u,%u,%u, %s, max_np %d", errR, g.x, g.y, g.z, fixed ? "fixed" : "float", max_np );
+        // Fixed point accumulation rounds each contribution to |q| 2^-F (F
+        // fractional bits): with up to 2 particles in each of the 8 (current:
+        // up to 27) cells around a node the error is bounded by
+        // ~ 54 * 0.5 * |q| 2^-F. Float rounding: ~ 1e-5 relative to the
+        // maximum value (vmax for the current)
+        int const F = ( run.mode == dep::fixed64 ) ? em3ds::species::deposit_fixed64_bits : 0;
+        double const tround = ( F > 0 ) ? 54 * 0.5 * std::abs( q ) * std::ldexp( 1.0, -F ) : 0;
+        double const tolR = 1e-5 + tround;
+        double const tolJ = 1e-5 * vmax / 0.75 + tround;
+        CHECK( errJ < tolJ, "deposit: current max. error %g (max. |J| %g), dims %u,%u,%u, %s, max_np %d, vdist %d", errJ, Jmax, g.x, g.y, g.z, run.name, max_np, vdist );
+        CHECK( errR < tolR, "deposit: charge max. error %g, dims %u,%u,%u, %s, max_np %d, vdist %d", errR, g.x, g.y, g.z, run.name, max_np, vdist );
+        // Slow particles: the current must be as precise as with float
+        // accumulation (float rounding, ~ 1e-5 of the maximum value)
+        if ( vdist > 0 ) {
+            CHECK( Jmax > 0, "deposit: zero host current" );
+            CHECK( errJ < 1e-5 * Jmax, "deposit: current precision, max. error %g (relative %g), %s, max_np %d, vdist %d", errJ, errJ / Jmax, run.name, max_np, vdist );
+        }
 
         // deposit_charge() at the new positions
         grid::tiled3d<float> rho( cfg.ntiles, cfg.tile_dims, chg.rho -> gc, part );

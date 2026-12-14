@@ -84,47 +84,48 @@ public:
     /**
      * @brief Current / charge accumulation in the move / deposit kernel
      *
+     * - fixed64 (default): 64 bit fixed point shared memory accumulators, in
+     *   units of |q| 2^-deposit_fixed64_bits (~ 8.9e-16 |q|), using two 32 bit
+     *   native atomics (ATOMS.ADD: low order word, then the high order word
+     *   plus the carry, if not 0). Contributions >= 2^-(deposit_fixed64_bits - 24) |q|
+     *   (~ 1.5e-8 |q|) are summed exactly (the float value is an integer
+     *   number of units), smaller ones are rounded to |q| 2^-deposit_fixed64_bits.
+     *   The result does not depend on the order of the atomic operations.
+     *   Particles are processed in sets of at most deposit_max_np particles
+     *   to avoid overflow.
      * - fp32: float shared memory accumulators. Float shared memory atomic
-     *   additions are compare-and-swap loops on sm_80 (ATOMS.CAST.SPIN)
-     * - fixed: fixed point (integer) shared memory accumulators, using
-     *   native integer atomics (ATOMS.ADD). Faster (Weibel benchmark on an
-     *   A100: 3.97 -> 5.24 GPart/s), but each contribution is rounded to
-     *   |q| 2^-deposit_fixed_bits (see below). In particular, current
-     *   contributions | q s v | < 2^-(deposit_fixed_bits+1) |q| (~ 1.9e-6 |q|),
-     *   where s is the node weight, are rounded to 0, so the current of
-     *   slow (e.g. cold) particles may be (systematically) lost.
+     *   additions are compare-and-swap loops on sm_80 (ATOMS.CAST.SPIN),
+     *   slower (Weibel benchmark on an A100: 3.93 vs 4.83 GPart/s), but uses
+     *   half the shared memory.
      */
-    enum class deposit{ fp32 = 0, fixed };
+    enum class deposit{ fixed64 = 0, fp32 };
 
     /**
-     * @brief Number of fractional bits of the fixed point (integer) shared
-     *        memory accumulators used by the move / deposit kernel
-     *        (deposit::fixed)
+     * @brief Number of fractional bits of the 64 bit fixed point shared
+     *        memory accumulators (deposit::fixed64)
      *
-     * @note Contributions are stored as int( value * 2^deposit_fixed_bits / |q| ).
+     * @note Contributions are stored as llrint( value * 2^deposit_fixed64_bits / |q| ).
      *       A single particle contributes at most |q| to any node / current
      *       component (|v| < 1, weights <= 1), i.e. at most
-     *       2^deposit_fixed_bits units, so the accumulators cannot overflow
-     *       when adding at most 2^(31 - deposit_fixed_bits) - 1 particles
-     *       (see deposit_fixed_max_np). The rounding error of each
-     *       contribution is <= 2^-(deposit_fixed_bits+1) |q| (~ 2e-6 |q|),
-     *       i.e. the error of a node value is ~ 1e-6 |q| times the number of
-     *       contributions. This is larger than the float32 rounding error for
-     *       small node values (low density), but well below the particle
-     *       noise.
+     *       2^deposit_fixed64_bits units, so the accumulators cannot overflow
+     *       when adding at most 2^(63 - deposit_fixed64_bits) - 1 particles
+     *       (see deposit_fixed_max_np). The scaled float value of a
+     *       contribution >= 2^-(deposit_fixed64_bits - 24) |q| (~ 1.5e-8 |q|)
+     *       is an integer, i.e. it is added exactly.
      */
-    static constexpr int deposit_fixed_bits = 18;
+    static constexpr int deposit_fixed64_bits = 50;
 
     /**
      * @brief Maximum number of particles accumulated in shared memory (fixed
-     *        point, deposit::fixed) before adding the values to the global grids
+     *        point, deposit::fixed64) before adding the values to the global
+     *        grids
      *
-     * @note 2^(31 - deposit_fixed_bits) - 1 = 8191 (no overflow), rounded down
-     *       to a multiple of the warp size. This is twice the number of
+     * @note 2^(63 - deposit_fixed64_bits) - 1 = 8191 (no overflow), rounded
+     *       down to a multiple of the warp size. This is twice the number of
      *       particles per tile and species in the Weibel benchmark (8^3 cells,
      *       8 particles per cell); denser tiles are processed in several sets.
      */
-    static constexpr int deposit_fixed_max_np = ( ( ( 1 << ( 31 - deposit_fixed_bits ) ) - 1 ) / 32 ) * 32;
+    static constexpr int deposit_fixed_max_np = ( ( ( 1 << ( 63 - deposit_fixed64_bits ) ) - 1 ) / 32 ) * 32;
 
 protected:
 
@@ -187,13 +188,13 @@ public:
     species::pusher push_type;
 
     /// @brief Current / charge accumulation in the move / deposit kernel
-    /// (defaults to deposit::fp32)
+    /// (defaults to deposit::fixed64)
     species::deposit deposit_type;
 
     /**
      * @brief Maximum number of particles accumulated in shared memory before
      *        adding the values to the global grids, in the move / deposit
-     *        kernel (deposit::fixed only)
+     *        kernel (deposit::fixed64 only)
      *
      * @note Defaults to (and must not be larger than) deposit_fixed_max_np.
      *       Smaller values are only useful for testing.
@@ -225,7 +226,7 @@ public:
         density   = std::make_unique<density::uniform>( 1.0 );
         udist     = std::make_unique<udist::none>();
         push_type = species::pusher::boris;
-        deposit_type = species::deposit::fp32;
+        deposit_type = species::deposit::fixed64;
         deposit_max_np = deposit_fixed_max_np;
 
         // Nullify pointers to data structures

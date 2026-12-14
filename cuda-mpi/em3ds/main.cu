@@ -33,6 +33,17 @@
 #include "grid/fft3d.cuh"
 
 /**
+ * @brief Name of a current / charge deposit mode (-m option)
+ */
+char const * deposit_name( em3ds::species::deposit const d ) {
+    switch( d ) {
+        case em3ds::species::deposit::fp32: return "float";
+        case em3ds::species::deposit::fixed64: return "fixed64";
+    }
+    return "unknown";
+}
+
+/**
  * @brief Simulation parameters from the command line
  *
  */
@@ -44,7 +55,7 @@ struct run_options {
     /// @brief Diagnostic output interval (-1 - test default, 0 - none)
     int ndump = -1;
     /// @brief Current / charge accumulation in the move / deposit kernel
-    em3ds::species::deposit deposit = em3ds::species::deposit::fp32;
+    em3ds::species::deposit deposit = em3ds::species::deposit::fixed64;
 
     /// @brief Global number of tiles, using `def` if not set
     uint3 get_ntiles( uint3 const def ) const { return ( ntiles.x > 0 ) ? ntiles : def; }
@@ -157,7 +168,7 @@ void test_weibel( run_options const & opt ) {
         std::cout << "Total particles  : " << np << '\n';
         std::cout << "dt               : " << dt << '\n';
         std::cout << "Iterations       : " << imax << '\n';
-        std::cout << "Deposit          : " << ( opt.deposit == em3ds::species::deposit::fixed ? "fixed" : "float" ) << '\n';
+        std::cout << "Deposit          : " << deposit_name( opt.deposit ) << '\n';
         if ( ndump > 0 ) std::cout << "Diagnostics every: " << ndump << " iterations\n";
     }
 
@@ -208,7 +219,7 @@ void test_weibel( run_options const & opt ) {
  */
 void cli_help( char * argv0 ) {
     std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-g nx,ny,nz] [-n iter] [-d ndump]\n";
-    std::cerr << "       [-m float|fixed]\n";
+    std::cerr << "       [-m fixed64|float]\n";
     std::cerr << '\n';
     std::cerr << "Options:\n";
     std::cerr << "  -h              Display this message and exit\n";
@@ -220,8 +231,9 @@ void cli_help( char * argv0 ) {
     std::cerr << "  -d <ndump>      Diagnostic output interval, 0 disables diagnostics.\n";
     std::cerr << "                  Defaults to 0 (weibel)\n";
     std::cerr << "  -m <mode>       Current / charge accumulation in the move / deposit kernel:\n";
-    std::cerr << "                  'float' (default) or 'fixed' (fixed point, faster but\n";
-    std::cerr << "                  contributions are rounded to ~ 4e-6 |q|, see species::deposit)\n";
+    std::cerr << "                  'fixed64' (default, 64 bit fixed point with 2 x 32 bit atomics\n";
+    std::cerr << "                  and carry, contributions >= 1.5e-8 |q| are summed exactly) or\n";
+    std::cerr << "                  'float' (float atomics, slower), see species::deposit\n";
     std::cerr << '\n';
     std::cerr << "The parallel partition is always (1, 1, P), with P the number of MPI\n";
     std::cerr << "processes.\n";
@@ -275,7 +287,7 @@ int main( int argc, char *argv[] ) {
             break;
         case 'm':
             if ( std::string( optarg ) == "float" ) opt.deposit = em3ds::species::deposit::fp32;
-            else if ( std::string( optarg ) == "fixed" ) opt.deposit = em3ds::species::deposit::fixed;
+            else if ( std::string( optarg ) == "fixed64" ) opt.deposit = em3ds::species::deposit::fixed64;
             else ok = false;
             break;
         case 's':
