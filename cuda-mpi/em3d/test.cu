@@ -3955,8 +3955,9 @@ void host_push( bool const euler, double const alpha, double const e[3], double 
  * @details E and B are set (on all cells, including guard cells) to linear
  *          functions of the position of each Yee component, which linear
  *          interpolation reproduces exactly. Particle positions are
- *          randomized by free streaming a thermal distribution. The result
- *          of a single push() is compared with a host (double precision)
+ *          randomized by free streaming a thermal distribution. The momenta
+ *          after a single push_move() (fused push / move / deposit, no tile
+ *          sort) are compared with a host (double precision)
  *          version of the pushers, using the analytic field values at the
  *          particle positions. The time centered energy is also checked.
  */
@@ -4020,7 +4021,11 @@ int test_push() {
                 return useB ? (float) field( Bf0, Bg, c, X ) : 0.0f;
             } );
 
-            s.push( * emf.E, * emf.B );
+            // Fused push / move / deposit (no tile sort, so the particle
+            // order is unchanged)
+            em3d::current cur( ntiles, tile_dims, box, dt, parallel );
+            cur.zero();
+            s.push_move( * emf.E, * emf.B, * cur.J );
             auto hp1 = host_particles( s.get_particles() );
 
             double const alpha = 0.5 * dt / s.m_q;
@@ -4363,7 +4368,9 @@ int test_species() {
  *          ±0.25) moving 0.3 cells along x and -0.3 cells along y: half of
  *          the particles cross a cell face along x, half along y (a quarter
  *          both), so after 1 iteration there are exactly 2 segments per
- *          particle push.
+ *          particle push. Checked with the move / deposit kernel
+ *          ( advance( current ) ) and with the fused push / move / deposit
+ *          kernel with zero fields ( advance( emf, current ) ).
  */
 int test_seg_count() {
     test_header( __func__ );
@@ -4382,23 +4389,35 @@ int test_seg_count() {
         for_all_partitions( [&]( uint3 const dims ) {
             if ( ntiles.x < dims.x || ntiles.y < dims.y || ntiles.z < dims.z ) return;
             mpi::cart3d parallel( dims, make_int3( 1, 1, 1 ) );
-            em3d::current cur( ntiles, tile_dims, box, dt, parallel );
-            em3d::species s( "electrons", -1.0, make_uint3( 2, 2, 1 ) );
-            s.set_udist( em3d::udist::cold( make_float3( u, -u, 0 ) ) );
-            s.count_seg = true;
-            s.initialize( box, ntiles, tile_dims, dt, 0, parallel );
 
-            cur.zero();
-            s.advance( cur );
+            // 0 - move / deposit only ( advance( current ) ), 1 - fused push /
+            // move / deposit with zero fields ( advance( emf, current ) )
+            for( int fused = 0; fused < 2; fused++ ) {
+                em3d::current cur( ntiles, tile_dims, box, dt, parallel );
+                em3d::species s( "electrons", -1.0, make_uint3( 2, 2, 1 ) );
+                s.set_udist( em3d::udist::cold( make_float3( u, -u, 0 ) ) );
+                s.count_seg = true;
+                s.initialize( box, ntiles, tile_dims, dt, 0, parallel );
 
-            uint64_t cnt[2] = { s.get_nmove(), s.get_nseg() };
-            MPI_Allreduce( MPI_IN_PLACE, cnt, 2, MPI_UINT64_T, MPI_SUM, parallel.get_comm() );
-            uint64_t const np = s.global_np( true );
-            CHECK( cnt[0] == np, "%llu particles moved, expected %llu",
-                (unsigned long long) cnt[0], (unsigned long long) np );
-            CHECK( cnt[1] == 2 * np, "%llu segments, expected %llu",
-                (unsigned long long) cnt[1], (unsigned long long) 2 * np );
-            nconfig++;
+                cur.zero();
+                if ( fused ) {
+                    em3d::emf emf( ntiles, tile_dims, box, dt, parallel );
+                    emf.E -> zero();
+                    emf.B -> zero();
+                    s.advance( emf, cur );
+                } else {
+                    s.advance( cur );
+                }
+
+                uint64_t cnt[2] = { s.get_nmove(), s.get_nseg() };
+                MPI_Allreduce( MPI_IN_PLACE, cnt, 2, MPI_UINT64_T, MPI_SUM, parallel.get_comm() );
+                uint64_t const np = s.global_np( true );
+                CHECK( cnt[0] == np, "%llu particles moved, expected %llu (fused %d)",
+                    (unsigned long long) cnt[0], (unsigned long long) np, fused );
+                CHECK( cnt[1] == 2 * np, "%llu segments, expected %llu (fused %d)",
+                    (unsigned long long) cnt[1], (unsigned long long) 2 * np, fused );
+                nconfig++;
+            }
         });
     }
 

@@ -67,6 +67,20 @@ was faster than a direct port of the OSIRIS `vsplit3D` switch based split
 splitting into a segment buffer first, or testing for no crossings first,
 did not help.
 
+Particles are advanced with a single push / move / deposit kernel
+(`species::push_move()`, used by `advance( emf, current )`,
+`advance_mov_window()` and `cathode::advance( emf, current )`), reading /
+writing the particle data only once. It keeps the E / B tiles and the current
+accumulator in shared memory (63.9 kB per block for fixed64 and 8^3 tiles),
+so only 2 blocks fit in an SM; it uses 384 thread blocks (`opt_fused_block`,
+~80 registers, no register spills), slightly faster than 512 thread blocks
+(64 registers, with spills). Weibel benchmark (24^3 tiles, 1 A100): 5.97
+GPart/s, vs. 5.66 GPart/s with separate push and move / deposit kernels
+(6.02 vs 3.91 + 2.62 ms). The pusher (`dispatch_pusher()`) and the accumulator type
+(`acc::dispatch()`) are compile time template parameters of the kernel.
+`species::move( current )` (move / deposit only) is kept for
+`advance( current )`.
+
 The move / deposit kernel accumulates the current in shared memory as 64 bit
 fixed point values (`species::deposit::fixed64`, default), in units of
 2^-50 |q|, added with two native 32 bit atomics (low order word, then the high
@@ -266,7 +280,7 @@ atomics (summation order is not deterministic on the GPU).
 `test_push()` sets E and B, on all cells including the guard cells, to linear
 functions of the position of each Yee component (reproduced exactly by the
 linear interpolation), randomizes the particle positions by free streaming a
-thermal distribution, and compares the result of one `push()` (Boris and
+thermal distribution, and compares the momenta after one `push_move()` (Boris and
 Euler-Rodrigues pushers, E only, B only, E and B) with a double precision host
 pusher using the analytic fields at the particle positions. The time centered
 kinetic energy is also checked.

@@ -544,12 +544,19 @@ public:
     }
 
     /**
-     * @brief Advance particle velocities
+     * @brief Advance particle momenta, move particles (advance positions),
+     *        deposit current and (optionally) shift particle cell indices, in
+     *        a single (fused) kernel
      *
-     * @param E     Electric field
-     * @param B     Magnetic field
+     * @note E, B and current must use the same tiling (guard cells)
+     *
+     * @param E         Electric field
+     * @param B         Magnetic field
+     * @param current   Electric current density
+     * @param shift     (optional) Cell index shift applied after the move
      */
-    void push( grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3<float> const & B );
+    void push_move( grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3<float> const & B,
+        grid::tiled3d_vec3<float> & current, int3 const shift = make_int3(0,0,0) );
 
     /**
      * @brief Move particles (advance positions) and deposit current
@@ -616,21 +623,18 @@ public:
     * @brief Advance particles 1 iteration
     *
     * This routine will:
-    * 1. Advance momenta
-    * 2. Advance positions and deposit current
-    * 3. Process boundary conditions
-    * 4. Sort particles according to tiles
+    * 1. Advance momenta, advance positions and deposit current (single
+    *    kernel, see push_move())
+    * 2. Process boundary conditions
+    * 3. Sort particles according to tiles
     *
     * @param emf       EM fields
     * @param current   Electric current density
     */
     virtual void advance( emf const &emf, current &current ){
 
-        // Advance momenta
-        push( * emf.E, * emf.B );
-
-        // Advance positions and deposit current
-        move( * current.J );
+        // Advance momenta, advance positions and deposit current
+        push_move( * emf.E, * emf.B, * current.J );
 
         // Process physical boundary conditions
         process_bc();
@@ -646,13 +650,13 @@ public:
     * @brief Advance particles 1 iteration using a moving window
     *
     * This routine will:
-    * 1. Advance momenta
-    * 2. Advance positions and deposit current, shifting particles 1 cell
-    *    left if a window move is due
-    * 3. Process boundary conditions
-    * 4. If the window moved, inject new particles in the rightmost x cell
+    * 1. Advance momenta, advance positions and deposit current (single
+    *    kernel, see push_move()), shifting particles 1 cell left if a window
+    *    move is due
+    * 2. Process boundary conditions
+    * 3. If the window moved, inject new particles in the rightmost x cell
     *    layer (upper x edge ranks only)
-    * 5. Sort particles according to tiles
+    * 4. Sort particles according to tiles
     *
     * @note The window move is checked at time (iter+1)*dt, i.e. the same
     *       time used by emf::advance() and current::advance() after their
@@ -663,12 +667,10 @@ public:
     */
     virtual void advance_mov_window( emf const &emf, current &current ){
 
-        // Advance momenta
-        push( * emf.E, * emf.B );
-
         if ( mov_window.needs_move( (iter+1) * dt ) ) {
-            // Advance positions, deposit current and shift particles
-            move( * current.J, make_int3(-1,0,0) );
+            // Advance momenta, advance positions, deposit current and shift
+            // particles
+            push_move( * emf.E, * emf.B, * current.J, make_int3(-1,0,0) );
 
             // Process boundary conditions
             process_bc();
@@ -699,8 +701,8 @@ public:
             }
 
         } else {
-            // Advance positions and deposit current
-            move( * current.J );
+            // Advance momenta, advance positions and deposit current
+            push_move( * emf.E, * emf.B, * current.J );
 
             // Process physical boundary conditions
             process_bc();
@@ -834,8 +836,8 @@ public:
     /**
      * @brief Returns total time centered kinetic energy
      *
-     * @note The energy is computed during push(); the value refers to the
-     *       last push and is not updated by advance( current & )
+     * @note The energy is computed during push_move(); the value refers to
+     *       the last push and is not updated by advance( current & )
      *
      * @return double
      */
