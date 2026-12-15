@@ -4099,7 +4099,11 @@ unsigned int host_n_move( int const niter, double const dt, double const dx ) {
  *          advance) div E must equal the charge density of the particles
  *          (with image charges on the wall nodes); nodes near open
  *          boundaries are skipped. The device charge deposit is compared
- *          with a host deposit.
+ *          with a host deposit. After every iteration all particles must be
+ *          inside the box and inside their tile (without reflecting
+ *          boundaries the tile sort uses the particles leaving their tiles
+ *          tracked by the push / move / deposit kernel, see
+ *          species::track_exit()).
  * 
  *          With a moving window (`c.mov_window`) the electrons have a small
  *          temperature and a negative x drift, so that particles injected
@@ -4215,15 +4219,23 @@ void test_species_config( uint3 const pdims, uint3 const tile_dims, uint3 const 
         cur.advance();
         emf.advance( cur );
 
-        // Particles inside the simulation box, positions inside cell
+        // Particles inside the simulation box, positions inside cell, and
+        // particles inside their tile after the tile sort
+        int const gt[3] = { (int) ntiles.x, (int) ntiles.y, (int) ntiles.z };
+        int const td[3] = { (int) tile_dims.x, (int) tile_dims.y, (int) tile_dims.z };
         for( auto * sp : { &elec, &ions } ) {
-            size_t bad = 0;
+            size_t bad = 0, bad_tile = 0;
             for( auto const & h : host_particles( sp -> get_particles() ) ) {
                 float const xv[3] = { h.x.x, h.x.y, h.x.z };
-                for( int a = 0; a < 3; a++ )
+                int const t[3] = { h.gtile % gt[0], ( h.gtile / gt[0] ) % gt[1], h.gtile / ( gt[0] * gt[1] ) };
+                for( int a = 0; a < 3; a++ ) {
                     bad += ( h.cell[a] < 0 || h.cell[a] >= n[a] || xv[a] < -0.5f || xv[a] >= 0.5f || ! std::isfinite( xv[a] ) );
+                    int const ix = h.cell[a] - t[a] * td[a];
+                    bad_tile += ( ix < 0 || ix >= td[a] );
+                }
             }
             CHECK( bad == 0, "%s: %s, %zu invalid particle positions (it %d)", c.name, sp -> name.c_str(), bad, it );
+            CHECK( bad_tile == 0, "%s: %s, %zu particles outside their tile (it %d)", c.name, sp -> name.c_str(), bad_tile, it );
         }
 
         if ( it != 2 && it != niter - 1 && ! ( c.mov_window && it % 6 == 5 ) ) continue;

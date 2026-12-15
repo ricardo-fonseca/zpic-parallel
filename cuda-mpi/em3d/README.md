@@ -81,6 +81,15 @@ GPart/s, vs. 5.66 GPart/s with separate push and move / deposit kernels
 `species::move( current )` (move / deposit only) is kept for
 `advance( current )`.
 
+The fused kernel also tracks the particles leaving their tiles
+(`part3d::tile_exit`, `common/part/tile_exit3d.cuh`, as in em3ds), so the
+following `tile_sort()` skips `bnd_check()`. This is not possible with
+reflecting boundaries (`process_bc()` changes the cells of the reflected
+particles after the kernel), so species with any reflecting boundary use the
+regular sort (`species::track_exit()`); `push_move()` returns whether the
+particles were tracked, and the moving window and cathode sorts use the same
+flag.
+
 The move / deposit kernel accumulates the current in shared memory as 64 bit
 fixed point values (`species::deposit::fixed64`, default), in units of
 2^-50 |q|, added with two native 32 bit atomics (low order word, then the high
@@ -300,7 +309,9 @@ shift, the particle shift and the current deposit are in sync, and all
 objects must have moved the window the same (host computed) number of times.
 Besides the default fixed point current accumulation, some configurations use
 float accumulation or fixed point accumulation in sets of 7 particles
-(`species::deposit_max_np`).
+(`species::deposit_max_np`). After every iteration all particles must also be
+inside their tile (the tile sort uses the particles leaving their tiles
+tracked by the advance kernel, except with reflecting boundaries).
 
 `test_mov_window_emf()` launches a Gaussian laser in a moving window box and
 in a static box extending past the final window position (open x

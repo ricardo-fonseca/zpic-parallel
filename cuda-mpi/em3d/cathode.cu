@@ -378,8 +378,11 @@ uint64_t cathode::n_crossed( double const t ) const {
  *
  * @param J     Current density to deposit the current of the injected
  *              particles to. Use nullptr to skip deposition.
+ * @param bnd_checked   The particles leaving their tiles were tracked by the
+ *              advance kernel (see species::push_move()), passed to
+ *              tile_sort()
  */
-void cathode::sort_inject( grid::tiled3d_vec3<float> * const J ) {
+void cathode::sort_inject( grid::tiled3d_vec3<float> * const J, bool const bnd_checked ) {
 
     // Particles are being advanced to t = (iter+1) * dt
     double const t1 = ( iter + 1 ) * dt;
@@ -416,7 +419,7 @@ void cathode::sort_inject( grid::tiled3d_vec3<float> * const J ) {
 
         // Sort particles according to tile, leaving room for new particles
         // (grows the particle buffers if required)
-        particles -> tile_sort( *tmp, *sort, np_inj );
+        particles -> tile_sort( *tmp, *sort, np_inj, bnd_checked );
 
         // Inject new particles
         uint2 const rnd_key = make_uint2( 12345 + id, 67890 );
@@ -458,7 +461,7 @@ void cathode::sort_inject( grid::tiled3d_vec3<float> * const J ) {
 
     } else {
         // Nothing to inject on this rank, just sort particles over tiles
-        particles -> tile_sort( *tmp, *sort );
+        particles -> tile_sort( *tmp, *sort, nullptr, bnd_checked );
     }
 }
 
@@ -518,13 +521,13 @@ void cathode::advance( emf const & emf, current & current ) {
     validate_fld_bc( &emf, current );
 
     // Advance momenta, advance positions and deposit current
-    push_move( * emf.E, * emf.B, * current.J );
+    bool const checked = push_move( * emf.E, * emf.B, * current.J );
 
     // Process physical boundary conditions
     process_bc();
 
     // Sort particles according to tile and inject new particles
-    sort_inject( current.J.get() );
+    sort_inject( current.J.get(), checked );
 
     // Increase internal iteration number
     iter++;

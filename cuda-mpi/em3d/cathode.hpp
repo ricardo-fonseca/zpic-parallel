@@ -49,8 +49,11 @@ private:
      * 
      * @param J     Current density to deposit the current of the injected
      *              particles to. Use nullptr to skip deposition.
+     * @param bnd_checked   The particles leaving their tiles were tracked by
+     *              the advance kernel (see species::push_move()), passed to
+     *              tile_sort()
      */
-    void sort_inject( grid::tiled3d_vec3<float> * const J );
+    void sort_inject( grid::tiled3d_vec3<float> * const J, bool const bnd_checked = false );
 
     /**
      * @brief Checks that the injection wall uses an open boundary
