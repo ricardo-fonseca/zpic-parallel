@@ -89,7 +89,12 @@ void gather(
 
 /**
  * @brief Scatter all field components from separate buffers into all local
- *        tiles, multiplying them by a scale factor
+ *        tiles, including guard cells, multiplying them by a scale factor
+ *
+ * @details Guard cells inside the local grid, or along the directions where
+ *          the local grid is periodic (`periodic`), are also set (see
+ *          kernel::tiled3d::ext_for()); the other guard cells (other parallel
+ *          nodes, global non-periodic edges) are not changed.
  *
  * @note Launch with grid( local_ntiles.x, local_ntiles.y, local_ntiles.z )
  */
@@ -101,20 +106,22 @@ void scatter(
     S2 const * const __restrict__ in_z,
     S3 const scale,
     uint3 const in_stride,
+    int3 const periodic,
     tiled3d_view<V> tiles )
 {
     const uint3 tile_idx = make_uint3( blockIdx.x, blockIdx.y, blockIdx.z );
-    V * const __restrict__ tdata = tiles.tile_data( tile_idx );
-    const auto tile_dims = tiles.tile_dims;
+    V * const __restrict__ tbuf = tiles.tile_buffer( tile_idx );
 
-    kernel::tiled3d::box_for( make_uint3(0,0,0), tile_dims, tiles.tile_ystride(), tiles.tile_zstride(),
-        [&]( unsigned int const off, unsigned int const idx ) {
-            const auto in_idx = out_index( tile_idx, tile_dims, idx, in_stride );
+    kernel::tiled3d::ext_for( tiles, tile_idx, periodic,
+        [&]( unsigned int const off, int const gx, int const gy, int const gz ) {
+            const size_t in_idx = gz * static_cast<size_t>( in_stride.z ) +
+                                  gy * static_cast<size_t>( in_stride.y ) +
+                                  gx * static_cast<size_t>( in_stride.x );
             V val;
             val.x = in_x[ in_idx ] * scale;
             val.y = in_y[ in_idx ] * scale;
             val.z = in_z[ in_idx ] * scale;
-            tdata[ off ] = val;
+            tbuf[ off ] = val;
         }
     );
 }
@@ -135,6 +142,7 @@ class tiled3d_vec3 : public grid::tiled3d< vec3<S> >
     using grid::tiled3d< V > :: d_buffer;
     using grid::tiled3d< V > :: initialize;
     using grid::tiled3d< V > :: local_dims;
+    using grid::tiled3d< V > :: copy_to_gc_split;
 
     /**
      * @brief Default (contiguous) stride, if stride.x == 0
@@ -256,6 +264,12 @@ class tiled3d_vec3 : public grid::tiled3d< vec3<S> >
     /**
      * @brief Scatter data into the tile grid and update guard cell values
      *
+     * @note Guard cells inside the local grid, or along directions where the
+     *       local grid is periodic, are set directly from the input buffers;
+     *       the remaining ones are set with copy_to_gc_x/y/z() along the
+     *       directions split across parallel nodes. The result is the same as
+     *       setting the local values and calling copy_to_gc().
+     *
      * @warning Collective operation (updates guard cells), must be called by
      *          all parallel nodes.
      *
@@ -283,11 +297,13 @@ class tiled3d_vec3 : public grid::tiled3d< vec3<S> >
         dim3 block( 64 );
         dim3 grid( local_ntiles.x, local_ntiles.y, local_ntiles.z );
 
+        // Set all values, including guard cells inside the local grid or
+        // along local periodic directions
         kernel::tiled3d_vec3::scatter <<< grid, block >>>
-            ( in_x, in_y, in_z, scale, stride, view() );
+            ( in_x, in_y, in_z, scale, stride, local_periodic, view() );
 
-        // Update guard cell values
-        copy_to_gc();
+        // Update guard cells along directions split across parallel nodes
+        copy_to_gc_split();
 
         return static_cast<std::size_t>( local_dims.x ) * local_dims.y * local_dims.z;
     }
