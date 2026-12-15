@@ -2198,7 +2198,11 @@ int test_gauss_kspace() {
  *          u_a = A sin( 2 pi x_a / L_a ) along x (non distributed direction)
  *          or z (distributed direction). The kinetic energy minima must be
  *          spaced by pi / omega_p, with omega_p = 1 (2% tolerance), and the
- *          total energy must be conserved.
+ *          total energy must be conserved. The energy diagnostic is computed
+ *          on every iteration (simulation::advance( true )), so the field
+ *          energy is computed before the particle advance, at the same time
+ *          as the time centered particle energy. Also checks that the energy
+ *          data is only available after advance( true ).
  */
 int test_plasma_osc() {
     test_header( __func__ );
@@ -2231,18 +2235,27 @@ int test_plasma_osc() {
             h.u = make_float3( axis == 0 ? v : 0, 0, axis == 2 ? v : 0 );
         });
 
-        // The kinetic energy is computed in the push, before the field
-        // advance: after iteration it the kinetic energy refers to time it,
-        // and the field energy to time it + 1
+        CHECK( ! sim.has_energy(), "plasma oscillation axis %d: energy data available before the first iteration", axis );
+
+        // Kinetic and field energy at time it (energy diagnostic on every
+        // iteration)
         int const niter = 110;
         std::vector<double> ke( niter ), fe( niter );
+        bool iter_ok = true;
         for( int it = 0; it < niter; it++ ) {
-            sim.advance();
+            sim.advance( true );
+            iter_ok = iter_ok && ( sim.get_energy_iter() == it );
             std::vector<double> pe; double3 eE, eB;
             sim.get_energy( pe, eE, eB );
             ke[it] = pe[0];
             fe[it] = eE.x + eE.y + eE.z + eB.x + eB.y + eB.z;
         }
+        CHECK( iter_ok, "plasma oscillation axis %d: wrong energy data iteration", axis );
+
+        // Energy data is not available after advance( false )
+        sim.advance();
+        CHECK( ! sim.has_energy() && sim.get_energy_iter() == -1,
+            "plasma oscillation axis %d: energy data available after advance( false )", axis );
 
         // Kinetic energy minima
         std::vector<double> tmin;
@@ -2263,10 +2276,11 @@ int test_plasma_osc() {
 
         // Energy conservation (kinetic and field energy at the same time)
         double emin = 1e300, emax = 0;
-        for( int it = 2; it < niter; it++ ) {
-            double const e = ke[it] + fe[it-1];
+        for( int it = 0; it < niter; it++ ) {
+            double const e = ke[it] + fe[it];
             emin = std::min( emin, e ); emax = std::max( emax, e );
         }
+        if ( mpi::root() ) printf( "  axis %d: total energy variation %.2e\n", axis, ( emax - emin ) / emax );
         CHECK( emax - emin < 0.01 * emax, "plasma oscillation axis %d: total energy varies between %g and %g", axis, emin, emax );
 
         nconfig++;
@@ -2321,7 +2335,9 @@ int test_weibel() {
         double eB1 = 0, et1 = 0, eB8 = 0, et8 = 0;
         int const n1 = 1.0 / dt, n8 = 8.0 / dt;
         while( sim.get_iter() < (unsigned) n8 ) {
-            sim.advance();
+            // Energy diagnostic on the iterations ending at n1 and n8
+            unsigned const next = sim.get_iter() + 1;
+            sim.advance( next == (unsigned) n1 || next == (unsigned) n8 );
             if ( sim.get_iter() == (unsigned) n1 ) energy( eB1, et1 );
         }
         energy( eB8, et8 );

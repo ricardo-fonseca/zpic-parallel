@@ -39,7 +39,14 @@
     only. Uses the em3d 3D particle classes (`part3d`, `common/part`), density
     profiles and velocity distributions
   - `em3ds::simulation` (`em3ds.hpp`): partition (1, 1, P) from the number of
-    MPI processes, energy diagnostics (`get_energy()`, `energy_info()`)
+    MPI processes, energy diagnostics (`get_energy()`, `energy_info()`). The
+    particle energy is computed in the push, time centered at t^n (from
+    u^- = u^(n-1/2) + q E^n dt / 2m), so the field energy must be computed
+    from E^n, B^n: `advance( true )` computes the field energy before the
+    particle advance, and `get_energy()` / `energy_info()` then report both
+    energies at n = iter - 1 (they require the last iteration to be advanced
+    with the energy flag). The field energy kernel adds up the values inside
+    each block before the global atomics
   - `main.cu`: Weibel benchmark, same parameters as em3d
   - The move / deposit kernel accumulates current and charge in shared memory
     as 64 bit fixed point values (`species::deposit::fixed64`, default), in
@@ -72,9 +79,9 @@
     monotonic (from -floor(n/2) to floor((n-1)/2) modes); since k-space is
     split along ky, the rotated ky rows are exchanged between processes
     (`grid::fft::kspace_rotate()`)
-  - `main.cu`: `-d ndump` diagnostic output for the Weibel test, and the first
-    energy output after 1 iteration (so that energy conservation can be
-    checked)
+  - `main.cu`: `-d ndump` diagnostic output for the Weibel test, and the
+    energy diagnostic on the first and last iterations (energies at n = 0 and
+    n = imax - 1)
 
 ## Data distribution
 

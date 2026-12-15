@@ -190,9 +190,9 @@ void test_weibel( run_options const & opt ) {
 
     if ( ndump > 0 ) diag();
 
-    // First iteration (not timed): the particle energy is only available
-    // after the first push
-    sim.advance();
+    // First iteration (not timed), with the energy diagnostic (energies at
+    // n = 0)
+    sim.advance( true );
     sim.energy_info();
     uint64_t const nmove0 = sim.get_nmove();
 
@@ -200,8 +200,9 @@ void test_weibel( run_options const & opt ) {
     timer::clock timer;
     timer.start();
 
+    // The energy diagnostic is also computed on the last iteration
     while ( sim.get_iter() < static_cast<unsigned int>( imax ) ) {
-        sim.advance();
+        sim.advance( sim.get_iter() + 1 == static_cast<unsigned int>( imax ) );
         if ( ndump > 0 && sim.get_iter() % ndump == 0 ) diag();
     }
 
