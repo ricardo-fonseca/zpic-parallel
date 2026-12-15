@@ -367,89 +367,6 @@ inline float3 dudt_boris_euler( const float alpha, float3 e, float3 b, float3 u,
 }
 
 /**
- * @brief Shared memory current / charge accumulators for the move / deposit
- *        kernel (see species::deposit)
- *
- * @details Each accumulator type defines:
- *          - `word`: shared memory word type (4 bytes)
- *          - `planes`: number of words per value. Values with 2 words are
- *            stored in 2 planes, `plane` words apart, so each plane has the
- *            same (bank) layout as a single word accumulator
- *          - `sets`: if true, particles must be processed in sets of at most
- *            `max_np` particles to avoid overflow (species::deposit_max_np)
- *          - `units( q, unit, qs )`: the physical value of one accumulator
- *            unit (`unit`), and the particle charge in accumulator units
- *            (`qs`)
- *          - `add( addr, plane, val )`: adds `val` (in accumulator units) to
- *            the value at `addr` (first plane)
- *          - `get( buf, i, plane, unit )`: physical value of value `i` of
- *            buffer `buf`
- */
-namespace acc {
-
-/**
- * @brief Float accumulator (species::deposit::fp32)
- *
- * @note Float atomic additions are compare-and-swap loops on sm_80
- *       (ATOMS.CAST.SPIN)
- */
-struct fp32 {
-    using word = float;
-    static constexpr int planes = 1;
-    static constexpr bool sets = false;
-
-    __device__ static void units( float const q, float & unit, float & qs ) {
-        unit = 1; qs = q;
-    }
-    __device__ static void add( word * const addr, int const, float const val ) {
-        gpu::block::atomic_fetch_add( addr, val );
-    }
-    __device__ static float get( word const * const buf, int const i, int const, float const ) {
-        return buf[i];
-    }
-};
-
-/**
- * @brief 64 bit fixed point accumulator, units of
- *        |q| 2^-deposit_fixed64_bits, using two 32 bit native atomics
- *        (species::deposit::fixed64)
- *
- * @note The low order word (unsigned) is added first; the carry is found
- *       from the value returned by the atomic operation, and added (with the
- *       high order part of the value) to the high order word (signed), only
- *       if the result is not 0. Since each wrap of the low order word is seen
- *       by exactly one thread, the final 64 bit value is exact (intermediate
- *       values may be inconsistent).
- * @note Particles are processed in sets of at most species::deposit_max_np
- *       particles to avoid overflow (see species::deposit_fixed64_bits)
- */
-struct fixed64 {
-    using word = unsigned int;
-    static constexpr int planes = 2;
-    static constexpr bool sets = true;
-
-    __device__ static void units( float const q, float & unit, float & qs ) {
-        unit = ldexpf( fabsf( q ), -species::deposit_fixed64_bits );
-        qs   = copysign( ldexpf( 1.0f, species::deposit_fixed64_bits ), q );
-    }
-    __device__ static void add( word * const addr, int const plane, float const val ) {
-        long long const v = __float2ll_rn( val );
-        unsigned int const lo = static_cast<unsigned int>( v );
-        int const hi = static_cast<int>( v >> 32 );
-        unsigned int const old = gpu::block::atomic_fetch_add( addr, lo );
-        int const h = hi + ( ( old + lo ) < old );
-        if ( h != 0 ) gpu::block::atomic_fetch_add( reinterpret_cast<int *>( & addr[ plane ] ), h );
-    }
-    __device__ static float get( word const * const buf, int const i, int const plane, float const unit ) {
-        long long const v = static_cast<long long>(
-            ( static_cast<unsigned long long>( buf[ i + plane ] ) << 32 ) | buf[i] );
-        return static_cast<float>( static_cast<double>( v ) * unit );
-    }
-};
-
-}
-
-/**
  * @brief Optimal block size for the move / deposit kernel, per accumulator
  *        type
  *
@@ -767,24 +684,8 @@ __device__ inline void add_acc( typename A::word const * const __restrict__ curr
     float * const __restrict__ dev_J, float * const __restrict__ dev_rho, float const unit )
 {
     int const plane = 3 * current_vol + charge_vol;
-    typename A::word const * const charge_buffer = & current_buffer[ 3 * current_vol ];
-    if ( gridDim.y > 1 ) {
-        // When using multiple blocks per tile we must add the values using atomic ops
-        for( int i = gpu::block::thread_rank(); i < 3 * current_vol; i += gpu::block::num_threads() ) {
-            gpu::device::atomic_fetch_add( & dev_J[ i ], A::get( current_buffer, i, plane, unit ) );
-        }
-        for( int i = gpu::block::thread_rank(); i < charge_vol; i += gpu::block::num_threads() ) {
-            gpu::device::atomic_fetch_add( & dev_rho[ i ], A::get( charge_buffer, i, plane, unit ) );
-        }
-    } else {
-        // only 1 block deposits to each buffer, no need for atomic ops
-        for( int i = gpu::block::thread_rank(); i < 3 * current_vol; i += gpu::block::num_threads() ) {
-            dev_J[ i ] += A::get( current_buffer, i, plane, unit );
-        }
-        for( int i = gpu::block::thread_rank(); i < charge_vol; i += gpu::block::num_threads() ) {
-            dev_rho[ i ] += A::get( charge_buffer, i, plane, unit );
-        }
-    }
+    acc::store<A>( current_buffer, 3 * current_vol, plane, dev_J, unit );
+    acc::store<A>( & current_buffer[ 3 * current_vol ], charge_vol, plane, dev_rho, unit );
 }
 
 /**
@@ -1103,12 +1004,6 @@ void dep_charge_all(
 } // namespace kernel
 
 /**
- * @brief Type tag, used to pass a type to a generic lambda (see
- *        dispatch_deposit())
- */
-template< class T > struct type_tag { using type = T; };
-
-/**
  * @brief Helper function to dispatch the pusher type as a compile time
  *        constant
  *
@@ -1126,27 +1021,6 @@ inline void dispatch_pusher( species::pusher p, F && f ) {
     switch( p ) {
     case species::pusher::boris: f( std::integral_constant< species::pusher, species::pusher::boris >{} ); break;
     case species::pusher::euler: f( std::integral_constant< species::pusher, species::pusher::euler >{} ); break;
-    }
-}
-
-/**
- * @brief Helper function to dispatch the shared memory accumulator type (see
- *        kernel::acc::) of a deposit type
- *
- * @note The lambda function should be declared as [&] ( auto ac ), and start
- *       with
- *           using A = typename decltype(ac)::type;
- *       Templated kernels can then be called as kernel<A>(...)
- *
- * @tparam F    Generic lambda function type
- * @param d     Deposit type
- * @param f     Lambda function that launches the kernel
- */
-template < typename F >
-inline void dispatch_deposit( species::deposit d, F && f ) {
-    switch( d ) {
-    case species::deposit::fixed64: f( type_tag< kernel::acc::fixed64 >{} ); break;
-    case species::deposit::fp32:    f( type_tag< kernel::acc::fp32 >{} ); break;
     }
 }
 
@@ -1206,7 +1080,7 @@ void species::move( grid::tiled3d_vec3<float> & J, grid::tiled3d<float> & rho )
     }
 
     // Launch the move / deposit kernel for the accumulator type
-    dispatch_deposit( deposit_type, [&] ( auto ac ) {
+    acc::dispatch( deposit_type, [&] ( auto ac ) {
         using A = typename decltype(ac)::type;
         launch_move_deposit< A >( grid, particles -> view(), J, rho, dt_dx, q, deposit_max_np, d_nmove );
     });
@@ -1305,7 +1179,7 @@ void species::push_move( grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3
     // Launch the fused kernel for the pusher and accumulator types
     dispatch_pusher( push_type, [&] ( auto pc ) {
         constexpr auto type = decltype(pc)::value;
-        dispatch_deposit( deposit_type, [&] ( auto ac ) {
+        acc::dispatch( deposit_type, [&] ( auto ac ) {
             using A = typename decltype(ac)::type;
             launch_push_move< type, A >( grid, particles -> view(), E, B, alpha, J, rho,
                 dt_dx, q, deposit_max_np, d_energy, d_nmove, exit );

@@ -26,8 +26,27 @@ int constexpr opt_push_block = 1024;
 /// @brief Optimal minimum number of blocks for push kernel
 int constexpr opt_push_min_blocks = 2048;
 
-/// @brief Optimal block size for move kernel
-int constexpr opt_move_block = 256;
+/**
+ * @brief Optimal block size for the move / deposit kernel, per accumulator
+ *        type (see acc::)
+ *
+ * @note The shared memory current accumulator uses 3 x 4 x A::planes bytes
+ *       per node: 16 kB (fp32) or 32 kB (fixed64) for 8^3 tiles with guard
+ *       cells {1,2}
+ */
+template< class A > constexpr int opt_move_block = 256;
+
+/**
+ * @brief Minimum number of resident blocks per SM for the move / deposit
+ *        kernel (__launch_bounds__), per accumulator type
+ *
+ * @note 4 blocks of 256 threads per SM limits the kernel to 64 registers,
+ *       with small register spills (12 / 20 bytes for fp32 / fixed64). This
+ *       is faster than leaving the minimum unspecified (0: 74 / 80 registers,
+ *       3 blocks per SM), Weibel benchmark on an A100 (24^3 tiles): fixed64
+ *       5.66 vs 5.56 GPart/s, fp32 5.12 vs 4.73 GPart/s.
+ */
+template< class A > constexpr int opt_move_sm_blocks = 4;
 
 /// @brief Optimal minimum number of blocks for move kernel
 int constexpr opt_move_min_blocks = 2048;
@@ -175,20 +194,24 @@ namespace dep {
  *          < S_y S_z > = W_y(m) W_z(m) + s_y s_z Δy Δz / 12
  *
  *       with W_0 = 0.5 - m, W_1 = 0.5 + m, s_0 = -1, s_1 = +1, and
- *       similarly for Jy and Jz. This uses 12 atomic operations.
+ *       similarly for Jy and Jz. This uses 12 accumulator additions.
  *
+ * @tparam A        Accumulator type (see acc::)
  * @param ix        Cell index
  * @param x0        Initial position (inside cell)
  * @param x1        Final position (inside cell)
- * @param qnx       Normalization values, q Δx_i / Δt
- * @param J         Current density grid, pointer to cell (0,0,0)
- *                  (typically in shared memory)
- * @param ystride   J grid y stride
- * @param zstride   J grid z stride
+ * @param qnx       Normalization values, q Δx_i / Δt (in accumulator units)
+ * @param J         Current density accumulator, pointer to cell (0,0,0), 3
+ *                  (x,y,z) interleaved values per node (typically in shared
+ *                  memory)
+ * @param plane     Accumulator plane stride (words, see acc::)
+ * @param ystride   J grid y stride (nodes)
+ * @param zstride   J grid z stride (nodes)
  */
+template< class A >
 __device__ inline void dep_current_seg(
     int3 const ix, float3 const x0, float3 const x1, float3 const qnx,
-    float3 * __restrict__ J, int const ystride, int const zstride )
+    typename A::word * __restrict__ J, int const plane, int const ystride, int const zstride )
 {
     // Segment displacement and midpoint
     const float dx = x1.x - x0.x;
@@ -213,30 +236,30 @@ __device__ inline void dep_current_seg(
     const float jy = qnx.y * dy;
     const float jz = qnx.z * dz;
 
-    float * __restrict__ const Js = reinterpret_cast< float * >( & J[ ix.x + ix.y * ystride + ix.z * zstride ] );
+    typename A::word * __restrict__ const Js = & J[ 3 * ( ix.x + ix.y * ystride + ix.z * zstride ) ];
     const int sy = 3 * ystride;
     const int sz = 3 * zstride;
 
     // Ordered for linear access:   z    y    x  fc
 
-    gpu::block::atomic_fetch_add( & Js[  0 +  0 + 0 + 0 ], jx * ( wy0 * wz0 + cyz ) );
-    gpu::block::atomic_fetch_add( & Js[  0 +  0 + 0 + 1 ], jy * ( wx0 * wz0 + cxz ) );
-    gpu::block::atomic_fetch_add( & Js[  0 +  0 + 0 + 2 ], jz * ( wx0 * wy0 + cxy ) );
+    A::add( & Js[  0 +  0 + 0 + 0 ], plane, jx * ( wy0 * wz0 + cyz ) );
+    A::add( & Js[  0 +  0 + 0 + 1 ], plane, jy * ( wx0 * wz0 + cxz ) );
+    A::add( & Js[  0 +  0 + 0 + 2 ], plane, jz * ( wx0 * wy0 + cxy ) );
 
-    gpu::block::atomic_fetch_add( & Js[  0 +  0 + 3 + 1 ], jy * ( wx1 * wz0 - cxz ) );
-    gpu::block::atomic_fetch_add( & Js[  0 +  0 + 3 + 2 ], jz * ( wx1 * wy0 - cxy ) );
+    A::add( & Js[  0 +  0 + 3 + 1 ], plane, jy * ( wx1 * wz0 - cxz ) );
+    A::add( & Js[  0 +  0 + 3 + 2 ], plane, jz * ( wx1 * wy0 - cxy ) );
 
-    gpu::block::atomic_fetch_add( & Js[  0 + sy + 0 + 0 ], jx * ( wy1 * wz0 - cyz ) );
-    gpu::block::atomic_fetch_add( & Js[  0 + sy + 0 + 2 ], jz * ( wx0 * wy1 - cxy ) );
+    A::add( & Js[  0 + sy + 0 + 0 ], plane, jx * ( wy1 * wz0 - cyz ) );
+    A::add( & Js[  0 + sy + 0 + 2 ], plane, jz * ( wx0 * wy1 - cxy ) );
 
-    gpu::block::atomic_fetch_add( & Js[  0 + sy + 3 + 2 ], jz * ( wx1 * wy1 + cxy ) );
+    A::add( & Js[  0 + sy + 3 + 2 ], plane, jz * ( wx1 * wy1 + cxy ) );
 
-    gpu::block::atomic_fetch_add( & Js[ sz +  0 + 0 + 0 ], jx * ( wy0 * wz1 - cyz ) );
-    gpu::block::atomic_fetch_add( & Js[ sz +  0 + 0 + 1 ], jy * ( wx0 * wz1 - cxz ) );
+    A::add( & Js[ sz +  0 + 0 + 0 ], plane, jx * ( wy0 * wz1 - cyz ) );
+    A::add( & Js[ sz +  0 + 0 + 1 ], plane, jy * ( wx0 * wz1 - cxz ) );
 
-    gpu::block::atomic_fetch_add( & Js[ sz +  0 + 3 + 1 ], jy * ( wx1 * wz1 + cxz ) );
+    A::add( & Js[ sz +  0 + 3 + 1 ], plane, jy * ( wx1 * wz1 + cxz ) );
 
-    gpu::block::atomic_fetch_add( & Js[ sz + sy + 0 + 0 ], jx * ( wy1 * wz1 + cyz ) );
+    A::add( & Js[ sz + sy + 0 + 0 ], plane, jx * ( wy1 * wz1 + cyz ) );
 }
 
 /**
@@ -266,14 +289,18 @@ __device__ inline void dep_current_seg(
  *                  crossing), with |Δ| < 1
  * @param deltai    Cell crossing, -1, 0 or +1 along each direction, i.e.
  *                  (x1 >= 0.5) - (x1 < -0.5)
- * @param qnx       Normalization values, q Δx_i / Δt
- * @param J         Current density grid, pointer to cell (0,0,0)
- * @param ystride   J grid y stride
- * @param zstride   J grid z stride
+ * @param qnx       Normalization values, q Δx_i / Δt (in accumulator units)
+ * @param J         Current density accumulator, pointer to cell (0,0,0), see
+ *                  dep_current_seg()
+ * @param plane     Accumulator plane stride (words, see acc::)
+ * @param ystride   J grid y stride (nodes)
+ * @param zstride   J grid z stride (nodes)
  */
+template< class A >
 __device__ inline void dep_current(
     int3 const ix0, float3 const x0, float3 const x1, int3 const deltai,
-    float3 const qnx, float3 * __restrict__ J, int const ystride, int const zstride )
+    float3 const qnx, typename A::word * __restrict__ J, int const plane,
+    int const ystride, int const zstride )
 {
     const float3 delta = make_float3( x1.x - x0.x, x1.y - x0.y, x1.z - x0.z );
 
@@ -317,7 +344,7 @@ __device__ inline void dep_current(
             if ( axis == 2 ) xe.z = 0.5f * deltai.z;
         }
 
-        dep_current_seg( cell, xs, xe, qnx, J, ystride, zstride );
+        dep_current_seg<A>( cell, xs, xe, qnx, J, plane, ystride, zstride );
 
         if ( axis < 0 ) break;
 
@@ -331,14 +358,32 @@ __device__ inline void dep_current(
 
 /**
  * @brief Kernel for test_deposit(), 1 block per grid
+ *
+ * @note Each grid is accumulated in shared memory (grid_stride nodes, 3
+ *       values per node, A::planes planes), and then added to the global
+ *       grid. Particle charges are given relative to `qref` (accumulator
+ *       units for a charge of `qref`), with |q| <= qref.
  */
+template< class A >
 __global__
 void test_deposit_kernel( int const ngrids, int const * __restrict__ off, int3 const * __restrict__ cell,
     float3 const * __restrict__ x0, float3 const * __restrict__ x1, float3 const * __restrict__ qnx,
-    float3 * __restrict__ J, int const grid_stride, int const offset, int const ystride, int const zstride )
+    float const qref, float3 * __restrict__ J, int const grid_stride, int const offset,
+    int const ystride, int const zstride )
 {
+    using word = typename A::word;
+    word * __restrict__ const buf = gpu::block::shared_mem<word>();
+    int const plane = 3 * grid_stride;
+
+    float unit, qs;
+    A::units( qref, unit, qs );
+    float const scale = qs / qref;
+
     for( int g = blockIdx.x; g < ngrids; g += gridDim.x ) {
-        float3 * const Jg = & J[ g * grid_stride + offset ];
+        gpu::block::zero( buf, plane * A::planes );
+        gpu::block::sync();
+
+        word * const Jg = & buf[ 3 * offset ];
         for( int p = off[g] + gpu::block::thread_rank(); p < off[g+1]; p += gpu::block::num_threads() ) {
             float3 const xn = x1[p];
             int3 const deltai = make_int3(
@@ -346,8 +391,13 @@ void test_deposit_kernel( int const ngrids, int const * __restrict__ off, int3 c
                 ( xn.y >= 0.5f ) - ( xn.y < -0.5f ),
                 ( xn.z >= 0.5f ) - ( xn.z < -0.5f )
             );
-            dep_current( cell[p], x0[p], xn, deltai, qnx[p], Jg, ystride, zstride );
+            float3 const q = make_float3( qnx[p].x * scale, qnx[p].y * scale, qnx[p].z * scale );
+            dep_current<A>( cell[p], x0[p], xn, deltai, q, Jg, plane, ystride, zstride );
         }
+        gpu::block::sync();
+
+        acc::store<A>( buf, 3 * grid_stride, plane, reinterpret_cast<float *>( & J[ g * grid_stride ] ), unit );
+        gpu::block::sync();
     }
 }
 
@@ -357,29 +407,40 @@ void test_deposit_kernel( int const ngrids, int const * __restrict__ off, int3 c
  *        in test.cu)
  * 
  * @note Grid g holds particles [ off[g], off[g+1] ), and is deposited by a
- *       single thread block (block level atomics), so the grids must not
- *       overlap. Tiled grids can be used directly, with grid_stride = tile_vol
- *       and offset = inner_offset.
+ *       single thread block, accumulating the current in shared memory with
+ *       accumulator type `type`, so the grids must not overlap. Tiled grids
+ *       can be used directly, with grid_stride = tile_vol and offset =
+ *       inner_offset. The current is added to the existing values.
+ * @note With acc::type::fixed64 at most acc::fixed64::max_np particles may
+ *       be deposited on each grid.
  * 
+ * @param type          Accumulator type
  * @param ngrids        Number of grids
  * @param off           (device) Particle offsets per grid, ngrids + 1 values
  * @param cell          (device) Initial cell of each particle
  * @param x0            (device) Initial positions
  * @param x1            (device) Final positions (not corrected for the cell crossing)
  * @param qnx           (device) Normalization values, q Δx_i / Δt
+ * @param qref          Reference charge (> 0), all particles must have |q| <= qref
  * @param J             (device) Current density grids
  * @param grid_stride   Distance between consecutive grids
  * @param offset        Position of cell (0,0,0) inside each grid
  * @param ystride       Grid y stride
  * @param zstride       Grid z stride
  */
-void test_deposit( int const ngrids, int const * const off, int3 const * const cell,
-    float3 const * const x0, float3 const * const x1, float3 const * const qnx,
+void test_deposit( acc::type const type, int const ngrids, int const * const off, int3 const * const cell,
+    float3 const * const x0, float3 const * const x1, float3 const * const qnx, float const qref,
     float3 * const J, int const grid_stride, int const offset, int const ystride, int const zstride )
 {
     if ( ngrids <= 0 ) return;
     int const nblocks = ( ngrids < 65535 ) ? ngrids : 65535;
-    test_deposit_kernel <<< nblocks, 64 >>> ( ngrids, off, cell, x0, x1, qnx, J, grid_stride, offset, ystride, zstride );
+    acc::dispatch( type, [&] ( auto ac ) {
+        using A = typename decltype(ac)::type;
+        size_t const shm_size = 3 * grid_stride * A::planes * sizeof( typename A::word );
+        gpu::block::set_shmem_size( test_deposit_kernel<A>, shm_size );
+        test_deposit_kernel<A> <<< nblocks, 64, shm_size >>> ( ngrids, off, cell, x0, x1, qnx, qref,
+            J, grid_stride, offset, ystride, zstride );
+    });
 }
 
 } // namespace dep
@@ -740,7 +801,14 @@ void move(
  * @note This version allows the use of multiple blocks per tile. It must be
  *       launched with grid( local tiles, blocks_per_tile ): blockIdx.x is the
  *       tile id and each of the `gridDim.y` blocks of a tile processes a
- *       contiguous subset of the tile particles
+ *       contiguous subset of the tile particles. Requires
+ *       3 * current.tile_vol * A::planes * 4 bytes of dynamic shared memory.
+ * 
+ * @note The current is accumulated in shared memory using the accumulator
+ *       type A (see acc:: and species::deposit). For accumulators that may
+ *       overflow (A::sets), particles are processed in sets of at most
+ *       `max_np` particles (see species::deposit_max_np), adding the shared
+ *       memory values to the global grid after each set.
  * 
  * @note Current is deposited using the unshifted cell indices; the shift is
  *       only applied to the stored cell index (used by the moving window).
@@ -748,21 +816,24 @@ void move(
  * 
  * @note The trajectory split / deposit is done by em3d::dep::dep_current()
  * 
-
+ * @tparam A                Shared memory accumulator type (see acc::)
  * @param part              Particle data
  * @param current           Electric current density
  * @param dt_dx             Ratio between time step and cell size (x/y/z)
- * @param qnx               Normalization values for current deposition, q dx_i / dt
+ * @param dx_dt             Ratio between cell size and time step (x/y/z)
+ * @param q                 Particle charge
+ * @param max_np            Maximum number of particles per set (A::sets only)
  * @param shift             Cell index shift applied after the move
  * @param d_nmove           (out) Number of particles pushed (for performance metrics)
  * @param d_nseg            (out) Number of trajectory segments deposited, ignored
  *                          if nullptr (for performance metrics)
  */
-__global__ __launch_bounds__(opt_move_block)
+template< class A >
+__global__ __launch_bounds__(opt_move_block<A>, opt_move_sm_blocks<A>)
 void move_deposit(
     part3d::particles_view const part,
     grid::tiled3d_view<float3> current,
-    float3 const dt_dx, float3 const qnx, int3 const shift,
+    float3 const dt_dx, float3 const dx_dt, float const q, int const max_np, int3 const shift,
     unsigned long long * const __restrict__ d_nmove,
     unsigned long long * const __restrict__ d_nseg )
 {
@@ -777,17 +848,23 @@ void move_deposit(
     // If the block does not have any particles to process return
     if ( begin >= tile_np ) return;
 
-    /// @brief [shared] Local copy of current density
-    float3 * __restrict__ const _current_buffer = gpu::block::shared_mem<float3>();
-
-    // Zero local current buffer
-    gpu::block::zero( _current_buffer, current.tile_vol );
-    gpu::block::sync();
-
-    // Move particles and deposit current
     const int end   = ( begin + set_size < tile_np ) ? begin + set_size : tile_np;
 
-    float3 * __restrict__ J   = & _current_buffer[ current.inner_offset ];
+    using word = typename A::word;
+
+    /// @brief [shared] Local copy of current density (3 values per node),
+    /// A::planes planes of `plane` words
+    int const plane = 3 * current.tile_vol;
+    word * __restrict__ const _current_buffer = gpu::block::shared_mem<word>();
+
+    // Accumulator units: values are stored in units of `unit`, and particles
+    // add qs * (displacement, weights)
+    float unit, qs;
+    A::units( q, unit, qs );
+    float3 const qnx = make_float3( qs * dx_dt.x, qs * dx_dt.y, qs * dx_dt.z );
+    const int set_np = A::sets ? max_np : end - begin;
+
+    word * __restrict__ J = & _current_buffer[ 3 * current.inner_offset ];
     int const ystride = current.tile_ystride();
     int const zstride = current.tile_zstride();
 
@@ -796,75 +873,77 @@ void move_deposit(
     float3 * __restrict__ x  = &part.x[ part_offset ];
     float3 * __restrict__ u  = &part.u[ part_offset ];
 
+    float * dev_J = reinterpret_cast< float * > ( current.tile_buffer(tile_id));
+
     // Number of cell crossings (segments - 1)
     int ncross = 0;
 
-    for( auto i = begin + gpu::block::thread_rank(); i < end; i+= gpu::block::num_threads() ) {
-        float3 const pu  = u[i];
-        float3 const x0  = x[i];
-        int3   const ix0 = ix[i];
+    // Process particles in sets of at most set_np particles
+    for( int set_begin = begin; set_begin < end; set_begin += set_np ) {
+        const int set_end = ( set_begin + set_np < end ) ? set_begin + set_np : end;
 
-        // Get 1 / Lorentz gamma
-        float const rg = rgamma( pu );
+        // Zero local buffer
+        gpu::block::zero( _current_buffer, plane * A::planes );
+        gpu::block::sync();
 
-        // Get particle motion
-        float3 const delta = make_float3(
-            dt_dx.x * rg * pu.x,
-            dt_dx.y * rg * pu.y,
-            dt_dx.z * rg * pu.z
-        );
+        for( int i = set_begin + gpu::block::thread_rank(); i < set_end; i += gpu::block::num_threads() ) {
+            float3 const pu  = u[i];
+            float3 const x0  = x[i];
+            int3   const ix0 = ix[i];
 
-        // Advance position
-        float3 x1 = make_float3(
-            x0.x + delta.x,
-            x0.y + delta.y,
-            x0.z + delta.z
-        );
+            // Get 1 / Lorentz gamma
+            float const rg = rgamma( pu );
 
-        // Check for cell crossings
-        int3 const deltai = make_int3(
-            ((x1.x >= 0.5f) - (x1.x < -0.5f)),
-            ((x1.y >= 0.5f) - (x1.y < -0.5f)),
-            ((x1.z >= 0.5f) - (x1.z < -0.5f))
-        );
+            // Get particle motion
+            float3 const delta = make_float3(
+                dt_dx.x * rg * pu.x,
+                dt_dx.y * rg * pu.y,
+                dt_dx.z * rg * pu.z
+            );
 
-        // Split trajectory and deposit current
-        dep::dep_current( ix0, x0, x1, deltai, qnx, J, ystride, zstride );
+            // Advance position
+            float3 x1 = make_float3(
+                x0.x + delta.x,
+                x0.y + delta.y,
+                x0.z + delta.z
+            );
 
-        ncross += abs( deltai.x ) + abs( deltai.y ) + abs( deltai.z );
+            // Check for cell crossings
+            int3 const deltai = make_int3(
+                ((x1.x >= 0.5f) - (x1.x < -0.5f)),
+                ((x1.y >= 0.5f) - (x1.y < -0.5f)),
+                ((x1.z >= 0.5f) - (x1.z < -0.5f))
+            );
 
-        // Correct position and store
-        x1.x -= deltai.x;
-        x1.y -= deltai.y;
-        x1.z -= deltai.z;
-                
-        x[i] = x1;
+            // Split trajectory and deposit current
+            dep::dep_current<A>( ix0, x0, x1, deltai, qnx, J, plane, ystride, zstride );
 
-        // Modify cell and store
-        int3 ix1 = make_int3(
-            ix0.x + deltai.x + shift.x,
-            ix0.y + deltai.y + shift.y,
-            ix0.z + deltai.z + shift.z
-        );
-        ix[i] = ix1;
-    }
+            ncross += abs( deltai.x ) + abs( deltai.y ) + abs( deltai.z );
 
-    gpu::block::sync();
+            // Correct position and store
+            x1.x -= deltai.x;
+            x1.y -= deltai.y;
+            x1.z -= deltai.z;
+                    
+            x[i] = x1;
 
-    // Add current to global buffers using coallesced access
-    float * dev_J = reinterpret_cast< float * > ( current.tile_buffer(tile_id));
-    float * shm_J = reinterpret_cast< float * > ( _current_buffer );
-
-    if ( gridDim.y > 1 ) {
-        // When using multiple blocks per tile we must add the current using atomic ops
-        for( auto i =  gpu::block::thread_rank(); i < 3 * current.tile_vol; i+= gpu::block::num_threads() ) {
-            gpu::device::atomic_fetch_add( & dev_J[ i ], shm_J[ i ] );
+            // Modify cell and store
+            int3 ix1 = make_int3(
+                ix0.x + deltai.x + shift.x,
+                ix0.y + deltai.y + shift.y,
+                ix0.z + deltai.z + shift.z
+            );
+            ix[i] = ix1;
         }
-    } else {
-        // only 1 block deposits to each buffer, no need for atomic ops
-        for( auto i =  gpu::block::thread_rank(); i < 3 * current.tile_vol; i+= gpu::block::num_threads() ) {
-            dev_J[ i ] += shm_J[ i ]; 
-        }
+
+        gpu::block::sync();
+
+        // Add current to global buffer using coallesced access
+        acc::store<A>( _current_buffer, 3 * current.tile_vol, plane, dev_J, unit );
+
+        // Make sure all threads are done with the shared memory buffer
+        // before it is zeroed for the next set
+        gpu::block::sync();
     }
 
     if ( gpu::block::thread_rank() == 0 && blockIdx.y == 0 ) {
@@ -1147,16 +1226,22 @@ void species::process_bc() {
  */
 void species::move( grid::tiled3d_vec3<float> & J, const int3 shift )
 {
+    if ( deposit_type == species::deposit::fixed64 &&
+         ( deposit_max_np < 1 || deposit_max_np > deposit_fixed_max_np ) ) {
+        util::fatal( "species::move(): deposit_max_np must be in the range [1, " +
+            std::to_string( deposit_fixed_max_np ) + "]" );
+    }
+
     const float3 dt_dx = make_float3(
         dt / dx.x,
         dt / dx.y,
         dt / dx.z
     );
 
-    const float3 qnx = make_float3(
-        q * dx.x / dt,
-        q * dx.y / dt,
-        q * dx.z / dt
+    const float3 dx_dt = make_float3(
+        dx.x / dt,
+        dx.y / dt,
+        dx.z / dt
     );
 
     int const ntiles = part3d::local_tiles( particles -> get_local_ntiles() );
@@ -1166,15 +1251,18 @@ void species::move( grid::tiled3d_vec3<float> & J, const int3 shift )
     if ( tile_blocks < 1 ) tile_blocks = 1;
     dim3 grid( ntiles, tile_blocks );
 
-    size_t shm_size = J.tile_vol * sizeof(float3);
-
-    auto block = opt_move_block;
     unsigned long long * const nseg = ( count_seg ) ? d_nseg : nullptr;
 
-    gpu::block::set_shmem_size( kernel::move_deposit, shm_size );
-    kernel::move_deposit <<< grid, block, shm_size >>> ( 
-        particles -> view(), J.view(), dt_dx, qnx, shift, d_nmove, nseg
-    );
+    // Launch the move / deposit kernel for the accumulator type
+    acc::dispatch( deposit_type, [&] ( auto ac ) {
+        using A = typename decltype(ac)::type;
+        int const block = opt_move_block<A>;
+        size_t const shm_size = 3 * J.tile_vol * A::planes * sizeof( typename A::word );
+        gpu::block::set_shmem_size( kernel::move_deposit<A>, shm_size );
+        kernel::move_deposit<A> <<< grid, block, shm_size >>> ( 
+            particles -> view(), J.view(), dt_dx, dx_dt, q, deposit_max_np, shift, d_nmove, nseg
+        );
+    });
 }
 
 /**

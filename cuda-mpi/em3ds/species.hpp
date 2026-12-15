@@ -6,6 +6,7 @@
 
 #include "parallel/partition.hpp"
 #include "part3d/particles.hpp"
+#include "part/deposit_acc.cuh"
 
 #include "emf.hpp"
 #include "current.hpp"
@@ -86,19 +87,14 @@ public:
      *
      * - fixed64 (default): 64 bit fixed point shared memory accumulators, in
      *   units of |q| 2^-deposit_fixed64_bits (~ 8.9e-16 |q|), using two 32 bit
-     *   native atomics (ATOMS.ADD: low order word, then the high order word
-     *   plus the carry, if not 0). Contributions >= 2^-(deposit_fixed64_bits - 24) |q|
-     *   (~ 1.5e-8 |q|) are summed exactly (the float value is an integer
-     *   number of units), smaller ones are rounded to |q| 2^-deposit_fixed64_bits.
-     *   The result does not depend on the order of the atomic operations.
-     *   Particles are processed in sets of at most deposit_max_np particles
-     *   to avoid overflow.
-     * - fp32: float shared memory accumulators. Float shared memory atomic
-     *   additions are compare-and-swap loops on sm_80 (ATOMS.CAST.SPIN),
-     *   slower (Weibel benchmark on an A100: 3.93 vs 4.83 GPart/s), but uses
-     *   half the shared memory.
+     *   native atomics (see acc::fixed64). The result does not depend on the
+     *   order of the atomic operations. Particles are processed in sets of at
+     *   most deposit_max_np particles to avoid overflow.
+     * - fp32: float shared memory accumulators (see acc::fp32), slower
+     *   (Weibel benchmark on an A100: 3.93 vs 4.83 GPart/s), but uses half
+     *   the shared memory.
      */
-    enum class deposit{ fixed64 = 0, fp32 };
+    using deposit = acc::type;
 
     /**
      * @brief Number of fractional bits of the 64 bit fixed point shared
@@ -113,7 +109,7 @@ public:
      *       contribution >= 2^-(deposit_fixed64_bits - 24) |q| (~ 1.5e-8 |q|)
      *       is an integer, i.e. it is added exactly.
      */
-    static constexpr int deposit_fixed64_bits = 50;
+    static constexpr int deposit_fixed64_bits = acc::fixed64::bits;
 
     /**
      * @brief Maximum number of particles accumulated in shared memory (fixed
@@ -121,11 +117,11 @@ public:
      *        grids
      *
      * @note 2^(63 - deposit_fixed64_bits) - 1 = 8191 (no overflow), rounded
-     *       down to a multiple of the warp size. This is twice the number of
+     *       down to a multiple of the warp size (acc::fixed64::max_np). This is twice the number of
      *       particles per tile and species in the Weibel benchmark (8^3 cells,
      *       8 particles per cell); denser tiles are processed in several sets.
      */
-    static constexpr int deposit_fixed_max_np = ( ( ( 1 << ( 63 - deposit_fixed64_bits ) ) - 1 ) / 32 ) * 32;
+    static constexpr int deposit_fixed_max_np = acc::fixed64::max_np;
 
 protected:
 

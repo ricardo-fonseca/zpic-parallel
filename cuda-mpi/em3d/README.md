@@ -53,7 +53,9 @@ LAUNCH="mpirun -np 8" ./benchmark -p 2,2,2  # same, with MPI
 the global number of tiles and `-n` the number of iterations (the defaults
 depend on the test). `-d` sets the diagnostic output interval (`lwfa`, 0
 disables diagnostics). `-c` prints the average number of trajectory segments
-per particle push (1 + number of cell crossings).
+per particle push (1 + number of cell crossings). `-m` sets the current
+accumulation in the move / deposit kernel (`fixed64`, default, or `float`, see
+below).
 
 Current deposition (`em3d::dep::dep_current()` in `species.cu`): the
 trajectory is split at the cell crossing times, in increasing order, and
@@ -64,6 +66,23 @@ was faster than a direct port of the OSIRIS `vsplit3D` switch based split
 (4.93 ms) and than the same time ordered split without unrolling (6.02 ms);
 splitting into a segment buffer first, or testing for no crossings first,
 did not help.
+
+The move / deposit kernel accumulates the current in shared memory as 64 bit
+fixed point values (`species::deposit::fixed64`, default), in units of
+2^-50 |q|, added with two native 32 bit atomics (low order word, then the high
+order word plus the carry), using the accumulators shared with em3ds
+(`common/part/deposit_acc.cuh`). Contributions >= ~1.5e-8 |q| are summed
+exactly, and the result does not depend on the order of the atomic
+operations. A particle adds less than |q| to any node / component (the
+segment currents are q Δx_i / Δt times time averaged weights <= 1, and the
+segment displacements add up to the particle displacement), so tiles with
+more than `species::deposit_fixed_max_np` (8160) particles are processed in
+several sets to avoid overflow. Float accumulation is available as an option
+(`species::deposit::fp32`, driver option `-m float`). Weibel benchmark (24^3
+tiles, 1 A100): 5.22 GPart/s with the previous (float only) kernel, 5.66
+GPart/s with fixed64 (`move_deposit` 4.86 -> 3.91 ms) and 5.12 GPart/s with
+float accumulation, using 256 thread blocks limited to 64 registers
+(`opt_move_sm_blocks` = 4, small register spills).
 
 - `weibel`: 3D version of the em2d Weibel instability test, counter-streaming
   electron / positron beams (u_fl = ±0.6 along z, u_th = 0.1, `thermal_corr`),
@@ -227,7 +246,9 @@ the discrete continuity equation on every node (real plus image charges, with
 the final positions reflected / removed / wrapped), the image currents in the
 guard cells beyond the walls, Gauss's law (div E = Δρ) after one
 `emf::advance( current )` from zero fields, and the filtered current against
-a host model of the filter passes with image refresh.
+a host model of the filter passes with image refresh. The current is
+deposited with fixed point accumulation; a final float accumulation deposit
+must give the same current up to roundoff.
 
 `test_inject()` injects all density profiles (uniform, step / slab along x,
 y and z, sphere) in the full box, in a partial range and in a single cell
@@ -263,6 +284,9 @@ cannot leave through the upper x edge before the next move): Gauss's law must
 hold everywhere except the open edge margins, which checks that the field
 shift, the particle shift and the current deposit are in sync, and all
 objects must have moved the window the same (host computed) number of times.
+Besides the default fixed point current accumulation, some configurations use
+float accumulation or fixed point accumulation in sets of 7 particles
+(`species::deposit_max_np`).
 
 `test_mov_window_emf()` launches a Gaussian laser in a moving window box and
 in a static box extending past the final window position (open x
@@ -335,7 +359,8 @@ trajectories starting / ending on cell faces), each on its own local grid,
 and checks the discrete continuity equation on every node against the linear
 (CIC) charge density of the initial and final positions, and the deposited
 current against a double precision host reference using the OSIRIS
-`vsplit3D` trajectory split (through `em3d::dep::test_deposit()`).
+`vsplit3D` trajectory split (through `em3d::dep::test_deposit()`), for both
+shared memory accumulator types (fixed64 and float).
 
 `test_gaussian()` adds a Gaussian laser and compares the fields with a host
 model of `laser::gaussian::add()` in double precision (fields from the vector

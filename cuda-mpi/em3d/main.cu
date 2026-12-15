@@ -32,6 +32,17 @@
 #include "grid/tiled3d_vec3.cuh"
 
 /**
+ * @brief Name of a current deposit mode (-m option)
+ */
+char const * deposit_name( em3d::species::deposit const d ) {
+    switch( d ) {
+        case em3d::species::deposit::fp32: return "float";
+        case em3d::species::deposit::fixed64: return "fixed64";
+    }
+    return "unknown";
+}
+
+/**
  * @brief Simulation parameters from the command line
  *
  */
@@ -46,6 +57,8 @@ struct run_options {
     int ndump = -1;
     /// @brief Count trajectory segments
     bool count_seg = false;
+    /// @brief Current accumulation in the move / deposit kernel
+    em3d::species::deposit deposit = em3d::species::deposit::fixed64;
 
     /// @brief Global number of tiles, using `def` if not set
     uint3 get_ntiles( uint3 const def ) const { return ( ntiles.x > 0 ) ? ntiles : def; }
@@ -113,6 +126,7 @@ void test_weibel( run_options const & opt ) {
     );
     electrons.push_type = em3d::species::pusher::euler;
     electrons.count_seg = opt.count_seg;
+    electrons.deposit_type = opt.deposit;
 
     sim.add_species( electrons );
 
@@ -125,6 +139,7 @@ void test_weibel( run_options const & opt ) {
     );
     positrons.push_type = em3d::species::pusher::euler;
     positrons.count_seg = opt.count_seg;
+    positrons.deposit_type = opt.deposit;
 
     sim.add_species( positrons );
 
@@ -142,6 +157,7 @@ void test_weibel( run_options const & opt ) {
         std::cout << "Total particles  : " << np << '\n';
         std::cout << "dt               : " << dt << '\n';
         std::cout << "Iterations       : " << imax << '\n';
+        std::cout << "Deposit          : " << deposit_name( opt.deposit ) << '\n';
     }
 
     sim.energy_info();
@@ -209,6 +225,7 @@ void test_lwfa( run_options const & opt ) {
     em3d::species electrons( "electrons", -1.0f, ppc );
     electrons.set_density( em3d::density::step( coord::cart3d::x, 1.0, box.x - 0.25 ) );
     electrons.count_seg = opt.count_seg;
+    electrons.deposit_type = opt.deposit;
     sim.add_species( electrons );
 
     // Laser pulse
@@ -238,6 +255,7 @@ void test_lwfa( run_options const & opt ) {
         std::cout << "Particles / cell : " << ppc << '\n';
         std::cout << "dt               : " << dt << '\n';
         std::cout << "Iterations       : " << imax << '\n';
+        std::cout << "Deposit          : " << deposit_name( opt.deposit ) << '\n';
         std::cout << "Diagnostics      : ";
         if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
         else std::cout << "none\n";
@@ -350,7 +368,7 @@ void test_gc( run_options const & opt ) {
  */
 void cli_help( char * argv0 ) {
     std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-p px,py,pz] [-g nx,ny,nz] [-n iter]\n";
-    std::cerr << "       [-d ndump] [-c]\n";
+    std::cerr << "       [-d ndump] [-c] [-m mode]\n";
     std::cerr << '\n';
     std::cerr << "Options:\n";
     std::cerr << "  -h              Display this message and exit\n";
@@ -366,6 +384,10 @@ void cli_help( char * argv0 ) {
     std::cerr << "                  diagnostics. Defaults to 200\n";
     std::cerr << "  -c              Count trajectory segments (prints the average number\n";
     std::cerr << "                  of segments per particle push)\n";
+    std::cerr << "  -m <mode>       Current accumulation in the move / deposit kernel:\n";
+    std::cerr << "                  'fixed64' (default, 64 bit fixed point with 2 x 32 bit atomics\n";
+    std::cerr << "                  and carry, contributions >= 1.5e-8 |q| are summed exactly) or\n";
+    std::cerr << "                  'float' (float atomics), see species::deposit\n";
     std::cerr << '\n';
     std::cerr << "Available tests: weibel, lwfa, gc\n";
 }
@@ -397,7 +419,7 @@ int main( int argc, char *argv[] ) {
     std::string test = "weibel";
     int silent = 0;
     int c;
-    while ( ( c = getopt( argc, argv, "hst:p:g:n:d:c" ) ) != -1 ) {
+    while ( ( c = getopt( argc, argv, "hst:p:g:n:d:cm:" ) ) != -1 ) {
         bool ok = true;
         switch ( c ) {
         case 't':
@@ -416,6 +438,11 @@ int main( int argc, char *argv[] ) {
         case 'd':
             opt.ndump = std::atoi( optarg );
             ok = opt.ndump >= 0;
+            break;
+        case 'm':
+            if ( std::string( optarg ) == "float" ) opt.deposit = em3d::species::deposit::fp32;
+            else if ( std::string( optarg ) == "fixed64" ) opt.deposit = em3d::species::deposit::fixed64;
+            else ok = false;
             break;
         case 'c':
             opt.count_seg = true;

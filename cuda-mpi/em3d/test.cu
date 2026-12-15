@@ -2877,10 +2877,15 @@ __host__ __device__ inline int dep_idx( int i, int j, int k ) { return ( ( k + 1
 
 /// @brief Deposits the current of particle trajectories on a set of grids (species.cu)
 namespace em3d { namespace dep {
-void test_deposit( int ngrids, int const * off, int3 const * cell,
-    float3 const * x0, float3 const * x1, float3 const * qnx,
+void test_deposit( acc::type type, int ngrids, int const * off, int3 const * cell,
+    float3 const * x0, float3 const * x1, float3 const * qnx, float qref,
     float3 * J, int grid_stride, int offset, int ystride, int zstride );
 } }
+
+/// @brief Accumulator types tested by test_dep_current() / test_current()
+struct { acc::type type; char const * name; } const dep_acc_types[] = {
+    { acc::type::fixed64, "fixed64" }, { acc::type::fp32, "float" }
+};
 
 /**
  * @brief Tests the 3D charge conserving current deposition
@@ -2897,6 +2902,8 @@ void test_deposit( int ngrids, int const * off, int3 const * cell,
  *          - the deposited current against a double precision host
  *            reference: the OSIRIS vsplit3D trajectory split (x, then y,
  *            then z) followed by the same segment deposit
+ *
+ *          Repeated for all shared memory accumulator types (acc::type).
  */
 int test_dep_current() {
     test_header( __func__ );
@@ -2958,8 +2965,14 @@ int test_dep_current() {
     gpu::device::memcpy_todevice( d_x0, x0.data(), np );
     gpu::device::memcpy_todevice( d_x1, x1.data(), np );
     gpu::device::memcpy_todevice( d_qnx, qnx.data(), np );
-    gpu::device::zero( d_J, np * nloc );
 
+    float qref = 0;
+    for( float const qp : q ) qref = std::max( qref, std::abs( qp ) );
+
+    int nseg[5] = {0};
+
+    for( auto const & at : dep_acc_types ) {
+    gpu::device::zero( d_J, np * nloc );
     {
         // 1 particle per grid, starting in cell (0,0,0)
         std::vector<int> off( np + 1 );
@@ -2969,7 +2982,7 @@ int test_dep_current() {
         int3 * d_cell = gpu::device::malloc<int3>( np );
         gpu::device::memcpy_todevice( d_off, off.data(), np + 1 );
         gpu::device::memcpy_todevice( d_cell, cell.data(), np );
-        em3d::dep::test_deposit( np, d_off, d_cell, d_x0, d_x1, d_qnx, d_J, nloc, dep_idx( 0, 0, 0 ), dep_n, dep_n * dep_n );
+        em3d::dep::test_deposit( at.type, np, d_off, d_cell, d_x0, d_x1, d_qnx, qref, d_J, nloc, dep_idx( 0, 0, 0 ), dep_n, dep_n * dep_n );
         gpu::device::free( d_off );
         gpu::device::free( d_cell );
     }
@@ -2977,10 +2990,8 @@ int test_dep_current() {
     std::vector<float3> J( np * nloc );
     gpu::device::memcpy_tohost( J.data(), d_J, J.size() );
 
-    gpu::device::free( d_J ); gpu::device::free( d_qnx ); gpu::device::free( d_x1 ); gpu::device::free( d_x0 );
-
     double max_cont = 0, max_ref = 0;
-    int nseg[5] = {0};
+    bool const count = ( &at == &dep_acc_types[0] );
 
     for( int p = 0; p < np; p++ ) {
         double const xo[3] = { x0[p].x, x0[p].y, x0[p].z };
@@ -3015,7 +3026,7 @@ int test_dep_current() {
 
         // Host reference (OSIRIS split, double precision)
         auto seg = ref_split( xo, xn );
-        nseg[ seg.size() ]++;
+        if ( count ) nseg[ seg.size() ]++;
         double Jr[ 3 * dep_n * dep_n * dep_n ] = {0};
         for( auto & s : seg ) {
             double d[3], m[3], w[3][2];
@@ -3041,12 +3052,18 @@ int test_dep_current() {
         }
     }
 
-    if ( mpi::root() ) printf( "  %d trajectories (%d / %d / %d / %d with 1 / 2 / 3 / 4 segments)\n"
-                               "  max. continuity residual %.2e, max. difference vs. reference %.2e\n",
-                               np, nseg[1], nseg[2], nseg[3], nseg[4], max_cont, max_ref );
+    if ( mpi::root() ) {
+        if ( count ) printf( "  %d trajectories (%d / %d / %d / %d with 1 / 2 / 3 / 4 segments)\n",
+                             np, nseg[1], nseg[2], nseg[3], nseg[4] );
+        printf( "  %-8s max. continuity residual %.2e, max. difference vs. reference %.2e\n",
+                at.name, max_cont, max_ref );
+    }
 
-    CHECK( max_cont < 1e-6, "continuity equation residual %g", max_cont );
-    CHECK( max_ref  < 1e-6, "difference vs. reference deposit %g", max_ref );
+    CHECK( max_cont < 1e-6, "%s: continuity equation residual %g", at.name, max_cont );
+    CHECK( max_ref  < 1e-6, "%s: difference vs. reference deposit %g", at.name, max_ref );
+    }
+
+    gpu::device::free( d_J ); gpu::device::free( d_qnx ); gpu::device::free( d_x1 ); gpu::device::free( d_x0 );
 
     return test_result( __func__, np );
 }
@@ -3171,6 +3188,9 @@ void host_current_images( global3 & G, em3d::current::bc_type const bc ) {
  *            emf::advance( current ): div E = Δρ
  *          - (walls / periodic only) that the filtered current matches a
  *            host model of the filter passes with image refresh
+ *          The current is deposited with fixed point accumulation
+ *          (acc::type::fixed64); a final float accumulation deposit
+ *          (acc::type::fp32) must give the same current up to roundoff.
  */
 void test_current_config( uint3 const pdims, uint3 const tile_dims, uint3 const gdims,
     current_config const & c, double & max_cont, double & max_img, double & max_gauss, double & max_filt ) {
@@ -3273,16 +3293,20 @@ void test_current_config( uint3 const pdims, uint3 const tile_dims, uint3 const 
         gpu::device::memcpy_todevice( d_qnx, qnx.data(), cell.size() );
     }
 
-    auto deposit = [&]() {
+    // Particle charges are in [-1, 1)
+    auto deposit = [&]( acc::type const type = acc::type::fixed64 ) {
         cur.zero();
         auto const Jv = cur.J -> view();
-        em3d::dep::test_deposit( nlt, d_off, d_cell, d_x0, d_x1, d_qnx, Jv.tile_buffer( 0 ), Jv.tile_vol, Jv.inner_offset,
+        em3d::dep::test_deposit( type, nlt, d_off, d_cell, d_x0, d_x1, d_qnx, 1.0f, Jv.tile_buffer( 0 ), Jv.tile_vol, Jv.inner_offset,
             Jv.tile_ystride(), Jv.tile_zstride() );
         cur.advance();
     };
 
     deposit();
     global3 G = gather_global( * cur.J, parallel.get_comm() );
+
+    // Last fixed64 deposit (compared with the float deposit below)
+    global3 Glast = G;
 
     // Charge density (real + image charges) of the initial and final positions
     auto wall = []( cbc::type t ) { return t == cbc::pec || t == cbc::pmc || t == cbc::pec_absorbing; };
@@ -3394,6 +3418,7 @@ void test_current_config( uint3 const pdims, uint3 const tile_dims, uint3 const 
         cur.set_filter( em3d::filter::compensated( em3d::filter::axis::xyz, 1 ) );
         deposit();
         global3 Gf = gather_global( * cur.J, parallel.get_comm() );
+        Glast = Gf;
 
         // Host model: passes along x, y and z (interior and first upper guard
         // cell), then guard cell update (periodic) and image currents
@@ -3435,6 +3460,16 @@ void test_current_config( uint3 const pdims, uint3 const tile_dims, uint3 const 
         filt /= jmax;
     }
 
+    // Float accumulation (acc::fp32) must give the same current, up to
+    // float roundoff
+    double facc = 0;
+    {
+        deposit( acc::type::fp32 );
+        global3 const G32 = gather_global( * cur.J, parallel.get_comm() );
+        for( size_t i = 0; i < G32.v.size(); i++ ) facc = std::max( facc, std::abs( G32.v[i] - Glast.v[i] ) );
+        facc /= jmax;
+    }
+
     gpu::device::free( d_qnx ); gpu::device::free( d_x1 ); gpu::device::free( d_x0 );
     gpu::device::free( d_cell ); gpu::device::free( d_off );
 
@@ -3444,6 +3479,7 @@ void test_current_config( uint3 const pdims, uint3 const tile_dims, uint3 const 
     CHECK( img < 1e-6, "%s: image currents error %g (pdims %u,%u,%u tile %u,%u,%u)", c.name, img, pdims.x, pdims.y, pdims.z, tile_dims.x, tile_dims.y, tile_dims.z );
     CHECK( gauss < 1e-5, "%s: Gauss's law residual %g (pdims %u,%u,%u tile %u,%u,%u)", c.name, gauss, pdims.x, pdims.y, pdims.z, tile_dims.x, tile_dims.y, tile_dims.z );
     CHECK( filt < 1e-5, "%s: filtered current error %g (pdims %u,%u,%u tile %u,%u,%u)", c.name, filt, pdims.x, pdims.y, pdims.z, tile_dims.x, tile_dims.y, tile_dims.z );
+    CHECK( facc < 1e-5, "%s: float vs fixed64 deposit difference %g (pdims %u,%u,%u tile %u,%u,%u)", c.name, facc, pdims.x, pdims.y, pdims.z, tile_dims.x, tile_dims.y, tile_dims.z );
 
     max_cont = std::max( max_cont, cont ); max_img = std::max( max_img, img );
     max_gauss = std::max( max_gauss, gauss ); max_filt = std::max( max_filt, filt );
@@ -4032,6 +4068,10 @@ struct species_config {
     int bnd[3][2];
     // Use a moving window (requires open x boundaries)
     bool mov_window = false;
+    // Current accumulation in the move / deposit kernel
+    em3d::species::deposit deposit = em3d::species::deposit::fixed64;
+    // Maximum number of particles per accumulation set (0 - default)
+    int deposit_max_np = 0;
 };
 
 /**
@@ -4116,11 +4156,15 @@ void test_species_config( uint3 const pdims, uint3 const tile_dims, uint3 const 
         elec.set_udist( em3d::udist::thermal( make_float3( 0.3, 0.25, 0.35 ), make_float3( 0.1, -0.05, 0.08 ) ) );
     }
     elec.set_bc( sb );
+    elec.deposit_type = c.deposit;
+    if ( c.deposit_max_np > 0 ) elec.deposit_max_np = c.deposit_max_np;
     elec.initialize( box, ntiles, tile_dims, dt, 0, parallel );
 
     em3d::species ions( "ions", 4.0, make_uint3( 1, 2, 1 ) );
     ions.set_udist( em3d::udist::thermal( make_float3( 0.1, 0.1, 0.1 ) ) );
     ions.set_bc( sb );
+    ions.deposit_type = c.deposit;
+    if ( c.deposit_max_np > 0 ) ions.deposit_max_np = c.deposit_max_np;
     ions.initialize( box, ntiles, tile_dims, dt, 1, parallel );
 
     if ( c.mov_window ) {
@@ -4270,6 +4314,10 @@ void test_species_config( uint3 const pdims, uint3 const tile_dims, uint3 const 
 /**
  * @brief Tests species advance with several boundary conditions, see
  *        test_species_config()
+ *
+ * @note Uses the default current accumulation (species::deposit::fixed64),
+ *       and also float accumulation and fixed point accumulation in small
+ *       sets (species::deposit_max_np = 7) for some boundary conditions.
  */
 int test_species() {
     test_header( __func__ );
@@ -4285,6 +4333,10 @@ int test_species() {
         { "x open, y per, z pec",             { { 3, 3 }, { 0, 0 }, { 1, 1 } } },
         { "x per, y pmc/open, z open/pec",    { { 0, 0 }, { 2, 3 }, { 3, 1 } } },
         { "x mov. window, y per, z pec",      { { 3, 3 }, { 0, 0 }, { 1, 1 } }, true },
+        // Float accumulation, fixed point accumulation in small sets
+        { "periodic, float deposit",          { { 0, 0 }, { 0, 0 }, { 0, 0 } }, false, em3d::species::deposit::fp32 },
+        { "x pec, y pmc, z per, fixed64 sets of 7", { { 1, 1 }, { 2, 2 }, { 0, 0 } }, false, em3d::species::deposit::fixed64, 7 },
+        { "x mov. window, y per, z pec, sets of 7", { { 3, 3 }, { 0, 0 }, { 1, 1 } }, true, em3d::species::deposit::fixed64, 7 },
     };
 
     for( auto const & c : configs ) {
@@ -4297,7 +4349,7 @@ int test_species() {
                 n++;
             }
         });
-        if ( mpi::rank() == 0 ) printf( "  %-34s %3d configs, Gauss %.1e, charge %.1e\n", c.name, n, gauss, rho );
+        if ( mpi::rank() == 0 ) printf( "  %-40s %3d configs, Gauss %.1e, charge %.1e\n", c.name, n, gauss, rho );
         nconfig += n;
     }
 

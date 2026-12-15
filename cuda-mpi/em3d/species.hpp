@@ -6,6 +6,7 @@
 
 #include "parallel/partition.hpp"
 #include "part3d/particles.hpp"
+#include "part/deposit_acc.cuh"
 
 #include "emf.hpp"
 #include "current.hpp"
@@ -76,6 +77,48 @@ class species {
 public:
 
     enum class pusher{ boris = 0, euler };
+
+    /**
+     * @brief Current accumulation in the move / deposit kernel
+     *
+     * - fixed64 (default): 64 bit fixed point shared memory accumulators, in
+     *   units of |q| 2^-deposit_fixed64_bits (~ 8.9e-16 |q|), using two 32 bit
+     *   native atomics (see acc::fixed64). The result does not depend on the
+     *   order of the atomic operations. Particles are processed in sets of at
+     *   most deposit_max_np particles to avoid overflow.
+     * - fp32: float shared memory accumulators (see acc::fp32), using float
+     *   atomics (compare-and-swap loops on sm_80), and half the shared
+     *   memory.
+     */
+    using deposit = acc::type;
+
+    /**
+     * @brief Number of fractional bits of the 64 bit fixed point shared
+     *        memory accumulators (deposit::fixed64)
+     *
+     * @note A single particle contributes less than |q| to any node / current
+     *       component, i.e. less than 2^deposit_fixed64_bits units: the
+     *       current of each trajectory segment is q Δx_i / Δt (the segment
+     *       displacement times q / Δt) times a time averaged weight
+     *       < S_j S_k > <= 1, the segments of a particle move in the same
+     *       direction along each axis, and their displacements add up to the
+     *       particle displacement, so the contributions of a particle to a
+     *       node add up to less than |q v_i| < |q| (|v| < 1). The
+     *       accumulators therefore cannot overflow when adding at most
+     *       2^(63 - deposit_fixed64_bits) - 1 particles (see
+     *       deposit_fixed_max_np).
+     */
+    static constexpr int deposit_fixed64_bits = acc::fixed64::bits;
+
+    /**
+     * @brief Maximum number of particles accumulated in shared memory (fixed
+     *        point, deposit::fixed64) before adding the values to the global
+     *        grids
+     *
+     * @note 2^(63 - deposit_fixed64_bits) - 1 = 8191 (no overflow), rounded
+     *       down to a multiple of the warp size (acc::fixed64::max_np)
+     */
+    static constexpr int deposit_fixed_max_np = acc::fixed64::max_np;
 
     /**
      * @brief Boundary condition types
@@ -269,6 +312,20 @@ public:
     /// @brief Count the number of trajectory segments deposited (see get_nseg())
     bool count_seg;
 
+    /// @brief Current accumulation in the move / deposit kernel (defaults to
+    /// deposit::fixed64)
+    species::deposit deposit_type;
+
+    /**
+     * @brief Maximum number of particles accumulated in shared memory before
+     *        adding the values to the global grids, in the move / deposit
+     *        kernel (deposit::fixed64 only)
+     *
+     * @note Defaults to (and must not be larger than) deposit_fixed_max_np.
+     *       Smaller values are only useful for testing.
+     */
+    int deposit_max_np;
+
     /**
      * @brief Construct a new Species object
      *
@@ -297,6 +354,8 @@ public:
         global_bc = species::bc_type (species::bc::open);
         local_bc  = global_bc;
         push_type = species::pusher::boris;
+        deposit_type = species::deposit::fixed64;
+        deposit_max_np = deposit_fixed_max_np;
         count_seg  = false;
 
         // Nullify pointers to data structures
