@@ -4636,6 +4636,99 @@ int test_plasma_osc() {
 }
 
 /**
+ * @brief Tests the energy diagnostic (simulation::advance( true ),
+ *        simulation::get_energy())
+ *
+ * @details Cold plasma (Langmuir) oscillation along x, as in
+ *          test_plasma_osc(), advanced with the energy diagnostic on every
+ *          iteration. The field energy is computed before the particle
+ *          advance, at the same time as the time centered particle energy,
+ *          so the total energy is conserved to second order in ω_p Δt; the
+ *          variation of the total energy must be much smaller than if the
+ *          field energy is taken after the field advance (1 time step after
+ *          the particle energy). Also checks that the energy data is only
+ *          available after advance( true ).
+ */
+int test_energy() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    int count = 0;
+    for_all_partitions( [&]( uint3 const dims ) {
+        if ( count >= 2 ) return;
+        uint3 const tile_dims = make_uint3( 4, 4, 4 );
+        uint3 const gdims = make_uint3( 32, 8, 8 );
+        uint3 const ntiles = make_uint3( gdims.x / tile_dims.x, gdims.y / tile_dims.y, gdims.z / tile_dims.z );
+        if ( ntiles.x < dims.x || ntiles.y < dims.y || ntiles.z < dims.z ) return;
+        count++;
+
+        double const dxv[3] = { 0.3, 0.25, 0.2 };
+        float3 const box = make_float3( dxv[0] * gdims.x, dxv[1] * gdims.y, dxv[2] * gdims.z );
+        double const dt = 0.05;
+
+        em3d::simulation sim( ntiles, tile_dims, box, dt, dims );
+
+        em3d::species elec( "electrons", -1.0, make_uint3( 1, 1, 2 ) );
+        sim.add_species( elec );
+        em3d::species ions( "ions", 1000.0, make_uint3( 1, 1, 2 ) );
+        sim.add_species( ions );
+
+        float const A = 1e-2;
+        set_u( elec.get_particles(), [&]( host_part const & h ) {
+            return make_float3( A * std::sin( 2 * M_PI * h.X( 0 ) / gdims.x ), 0, 0 );
+        } );
+
+        CHECK( ! sim.has_energy(), "energy data available before the first iteration" );
+
+        // About 1 plasma period (energy exchanged twice between the
+        // particles and the field)
+        int const niter = 130;
+        std::vector<double> tot( niter ), lag( niter );
+        bool iter_ok = true;
+        for( int it = 0; it < niter; it++ ) {
+            sim.advance( true );
+            iter_ok = iter_ok && ( sim.get_energy_iter() == it );
+
+            std::vector<double> pe; double3 eE, eB;
+            sim.get_energy( pe, eE, eB );
+            double const kin = pe[0] + pe[1];
+            tot[it] = kin + eE.x + eE.y + eE.z + eB.x + eB.y + eB.z;
+
+            // Field energy after the field advance (1 time step later)
+            double3 fE, fB;
+            sim.emf.get_energy( fE, fB );
+            double f[6] = { fE.x, fE.y, fE.z, fB.x, fB.y, fB.z };
+            MPI_Allreduce( MPI_IN_PLACE, f, 6, MPI_DOUBLE, MPI_SUM, sim.parallel.get_comm() );
+            lag[it] = kin + f[0] + f[1] + f[2] + f[3] + f[4] + f[5];
+        }
+        CHECK( iter_ok, "wrong energy data iteration" );
+
+        // Energy data is not available after advance( false )
+        sim.advance();
+        CHECK( ! sim.has_energy() && sim.get_energy_iter() == -1, "energy data available after advance( false )" );
+
+        auto variation = []( std::vector<double> const & v ) {
+            double const vmin = *std::min_element( v.begin(), v.end() );
+            double const vmax = *std::max_element( v.begin(), v.end() );
+            double mean = 0; for( double x : v ) mean += x;
+            mean /= v.size();
+            return ( vmax - vmin ) / mean;
+        };
+        double const var = variation( tot ), var_lag = variation( lag );
+        if ( mpi::root() ) printf( "  pdims %u,%u,%u: total energy variation %.2e (field energy 1 step later: %.2e)\n",
+                                   dims.x, dims.y, dims.z, var, var_lag );
+
+        // Leapfrog: second order variation, ~ ( ω_p Δt )^2 = 2.5e-3 (1e-3
+        // measured); with the lagged field energy, first order, ~ ω_p Δt
+        CHECK( var < 3e-3, "total energy variation %g (pdims %u,%u,%u)", var, dims.x, dims.y, dims.z );
+        CHECK( var_lag > 10 * var, "energy variation %g not much smaller than with the lagged field energy %g", var, var_lag );
+        nconfig++;
+    });
+
+    return test_result( __func__, nconfig );
+}
+
+/**
  * @brief Tests the EM field moving window
  * 
  * @details A gaussian laser pulse is launched in a moving window box and in a
@@ -5582,6 +5675,7 @@ int main( int argc, char *argv[] ) {
     errors += test_reflect();
     errors += test_seg_count();
     errors += test_plasma_osc();
+    errors += test_energy();
     errors += test_mov_window_emf();
     errors += test_mov_window_inj();
     errors += test_cathode_inj();

@@ -90,6 +90,15 @@ regular sort (`species::track_exit()`); `push_move()` returns whether the
 particles were tracked, and the moving window and cathode sorts use the same
 flag.
 
+Energy diagnostic: the particle energy is computed in the push, time centered
+at t^n (from u^- = u^(n-1/2) + q E^n dt / 2m), so the field energy must be
+computed from E^n, B^n, i.e. before the field advance. `simulation::advance(
+true )` (and `advance_mov_window( true )`) computes the field energy before
+the particle advance; `simulation::get_energy()` / `energy_info()` then report
+both energies at n = iter - 1 (they require the last iteration to be advanced
+with the energy flag). The field energy kernel (`emf::get_energy()`) adds up
+the values inside each block before the global atomics.
+
 The move / deposit kernel accumulates the current in shared memory as 64 bit
 fixed point values (`species::deposit::fixed64`, default), in units of
 2^-50 |q|, added with two native 32 bit atomics (low order word, then the high
@@ -113,8 +122,8 @@ float accumulation, using 256 thread blocks limited to 64 registers
   each side, 2^3 particles per cell per species (16^3 tiles: 128^3 cells,
   2^24 particles per species). Uses dt = 0.05, since the 2D value (0.07) is
   above the 3D Courant limit (0.1 / sqrt(3) ~ 0.0577). Prints the energies
-  at the start and end of the run and the performance (particle pushes per
-  second).
+  at the first and last iterations (energy diagnostic, see below) and the
+  performance (particle pushes per second).
 - `lwfa`: 3D version of the em2d laser wakefield test, using a moving window.
   Gaussian laser (a0 = 2, omega0 = 10, W0 = 4, fwhm = 2, z polarization)
   focused at the right edge of the box, entering a cold electron plasma
@@ -377,6 +386,12 @@ on every reflection).
 `test_plasma_osc()` runs a cold plasma (Langmuir) oscillation along x, y and
 z (anisotropic cells, heavy ions) and checks the plasma frequency measured
 from the kinetic energy.
+
+`test_energy()` runs the same oscillation (along x) with the energy diagnostic
+on every iteration: the total energy must be conserved to second order in
+ω_p Δt (variation ~1e-3 over a plasma period), ~100 times better than with the
+field energy taken after the field advance (1 time step after the particle
+energy).
 
 `test_dep_current()` deposits the current of ~20000 random and special case
 trajectories (all cell crossing combinations, simultaneous crossings,
