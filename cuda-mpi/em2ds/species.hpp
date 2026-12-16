@@ -283,13 +283,19 @@ public:
      *
      * @note Shared memory use (E, B, current and charge tiles) limits the
      *       kernel to 2 (fixed64) or 3 (fp32) blocks per SM, see species.cu.
-     *       Initial values from em2d, not yet tuned for em2ds.
+     *       Weibel benchmark on an A100 (16 x 16 tiles of 32 x 32), block
+     *       size 256 / 384 / 512:
+     *       - fixed64: 9.26 / 10.42 / 11.01 GPart/s (512: 64 registers, no
+     *         spills)
+     *       - fp32:    7.16 /  8.18 /  8.39 GPart/s (512: 40 registers, 44 /
+     *         48 bytes of spills)
+     *       512 is the best for both (em2d: 384 for fp32).
      *
      * @param d     Current / charge deposit accumulator
      * @return      Block size
      */
-    static constexpr int opt_push_block( deposit const d ) {
-        return ( d == deposit::fixed64 ) ? 512 : 384;
+    static constexpr int opt_push_block( [[maybe_unused]] deposit const d ) {
+        return 512;
     }
 
     /**

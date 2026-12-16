@@ -251,8 +251,8 @@ void cli_help( char * argv0 ) {
     std::cerr << "                  and carry, contributions >= 1.5e-8 |q| are summed exactly) or\n";
     std::cerr << "                  'float' (float atomics), see species::deposit\n";
     std::cerr << "  -k <threads>    Block size of the fused push / move / deposit kernel:\n";
-    std::cerr << "                  256, 384 or 512. Defaults to 512 (fixed64) or 384\n";
-    std::cerr << "                  (float), see species::opt_push_block()\n";
+    std::cerr << "                  256, 384 or 512. Defaults to 512, see\n";
+    std::cerr << "                  species::opt_push_block()\n";
     std::cerr << '\n';
     std::cerr << "The parallel partition is always (1, P), with P the number of MPI\n";
     std::cerr << "processes.\n";
