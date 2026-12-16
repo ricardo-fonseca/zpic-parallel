@@ -600,14 +600,37 @@ public:
      * @note The current is deposited using the unshifted cell indices. The
      *       particle energy (time centered) is computed in the push, see
      *       get_energy()
+     * @note E, B and current must use the same tiling (guard cells)
+     * @note If track_exit() is true the kernel also tracks the particles
+     *       leaving their tiles (part2d::tile_exit), and the following
+     *       tile_sort() must be called with `bnd_checked = true`, i.e. with
+     *       the return value of this function
      *
      * @param E         Electric field
      * @param B         Magnetic field
      * @param current   Electric current density (accumulated on existing data)
      * @param shift     (optional) Cell index shift applied after the move
+     * @return          `true` if the particles leaving their tiles were tracked
      */
-    void push_move( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3<float> const & B,
+    bool push_move( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3<float> const & B,
         grid::tiled2d_vec3<float> & current, int2 const shift = make_int2(0,0) );
+
+    /**
+     * @brief Checks if push_move() can track the particles leaving their
+     *        tiles (part2d::tile_exit), so that tile_sort() can skip
+     *        bnd_check()
+     *
+     * @note Not possible with reflecting boundaries: process_bc() changes the
+     *       cell of the reflected particles after the kernel. Uses the global
+     *       boundary conditions, so the result is the same on all nodes.
+     *
+     * @return  `true` if no boundary is species::bc::reflecting
+     */
+    bool track_exit() const {
+        auto const refl = []( bc::type const t ) { return t == bc::reflecting; };
+        return ! ( refl( global_bc.x.lower ) || refl( global_bc.x.upper ) ||
+                   refl( global_bc.y.lower ) || refl( global_bc.y.upper ) );
+    }
 
     /**
      * @brief Move particles (advance positions) and deposit current/charge
@@ -685,13 +708,13 @@ public:
     virtual void advance( emf const &emf, current &current ){
 
         // Advance momenta, advance positions and deposit current
-        push_move( * emf.E, * emf.B, * current.J );
+        bool const checked = push_move( * emf.E, * emf.B, * current.J );
 
         // Process physical boundary conditions
         process_bc();
 
         // Sort particles according to tile
-        particles -> tile_sort( *tmp, *sort );
+        particles -> tile_sort( *tmp, *sort, nullptr, checked );
 
         // Increase internal iteration number
         iter++;
@@ -720,7 +743,7 @@ public:
         if ( mov_window.needs_move((iter+1) * dt ) ) {
             // Advance momenta, advance positions, deposit current and shift
             // particles
-            push_move( * emf.E, * emf.B, * current.J, make_int2(-1,0) );
+            bool const checked = push_move( * emf.E, * emf.B, * current.J, make_int2(-1,0) );
 
             // Process boundary conditions
             process_bc();
@@ -741,23 +764,23 @@ public:
                 np_inject( range, np_inj );
 
                 // Sort particles over tiles, leaving room for new particles to be injected
-                particles -> tile_sort( *tmp, *sort, np_inj );
+                particles -> tile_sort( *tmp, *sort, np_inj, checked );
 
                 // Inject new particles
                 inject( range );
             } else {
-                particles -> tile_sort( *tmp, *sort );
+                particles -> tile_sort( *tmp, *sort, nullptr, checked );
             }
 
         } else {
             // Advance momenta, advance positions and deposit current
-            push_move( * emf.E, * emf.B, * current.J );
+            bool const checked = push_move( * emf.E, * emf.B, * current.J );
 
             // Process physical boundary conditions
             process_bc();
 
             // Sort particles according to tile
-            particles -> tile_sort( *tmp, *sort );
+            particles -> tile_sort( *tmp, *sort, nullptr, checked );
         }
 
         // Increase internal iteration number

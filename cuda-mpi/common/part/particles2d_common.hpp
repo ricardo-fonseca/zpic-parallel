@@ -42,7 +42,7 @@
  *          undefined at the end of this file.
  *
  * @note    The helper files (bnd_type.hpp, comms2d.hpp, part_tiles2d.cuh,
- *          message2d.hpp, sort2d.hpp) do not depend on the particle quantities
+ *          message2d.hpp, sort2d.hpp, tile_exit2d.cuh) do not depend on the particle quantities
  *          and are shared by all particle types, in the `part2d` namespace.
  */
 
@@ -68,6 +68,7 @@
 #include "part_tiles2d.cuh"
 #include "message2d.hpp"
 #include "sort2d.hpp"
+#include "tile_exit2d.cuh"
 
 #include <cstdlib>
 #include <cstdint>
@@ -879,9 +880,38 @@ class particles {
      * @param sort      Temporary sort index 
      * @param extra     (optional) Additional space to add to each tile. Leaves
      *                  room for particles to be injected later.
+     * @param bnd_checked   (optional) The particles leaving their tiles have
+     *                  already been tracked by the particle advance kernel
+     *                  (see tile_exit() and part2d::tile_exit), so the sort
+     *                  data is not reset and bnd_check() is skipped. Defaults
+     *                  to false.
      */
     void tile_sort( particles &tmp, part2d::particle_sort &sort, 
-                    const int * __restrict__ extra = nullptr ); 
+                    const int * __restrict__ extra = nullptr,
+                    bool const bnd_checked = false );
+
+    /**
+     * @brief Prepares the sort data for tracking particles leaving their
+     *        tiles inside a particle advance kernel
+     *
+     * @details Resets the sort data and returns the data the kernel needs to
+     *          track the particles leaving their tiles (see
+     *          part2d::tile_exit). The following tile_sort() must then be
+     *          called with `bnd_checked = true`.
+     *
+     * @param sort      Temporary sort data (same object to be used in
+     *                  tile_sort())
+     * @return part2d::tile_exit_view   Tracking data, to be passed to the kernel
+     */
+    part2d::tile_exit_view tile_exit( part2d::particle_sort & sort ) {
+        sort.reset();
+        return part2d::tile_exit_view {
+            sort.view(),
+            tile_offset,
+            make_int2( tile_dims.x, tile_dims.y ),
+            local_bnd
+        };
+    }
 
     /**
      * @brief Size (in bytes) of a single particle

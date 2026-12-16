@@ -4185,7 +4185,10 @@ unsigned int host_n_move( int const niter, double const dt, double const dx ) {
  *          (with image charges on the wall nodes); nodes near open
  *          boundaries are skipped. The device charge deposit is compared
  *          with a host deposit. After every iteration all particles must be
- *          inside the box and inside their tile.
+ *          inside the box and inside their tile (without reflecting
+ *          boundaries the tile sort uses the particles leaving their tiles
+ *          tracked by the push / move / deposit kernel, see
+ *          species::track_exit()).
  * 
  *          With a moving window (`c.mov_window`) the electrons have a small
  *          temperature and a negative x drift, so that particles injected
@@ -5795,6 +5798,161 @@ int test_count_seg() {
 }
 
 /**
+ * @brief Test kernel: tracks all particles with part2d::tile_exit, as a
+ *        particle advance kernel would (without moving them)
+ *
+ * @note Launch with grid( local tiles, blocks per tile )
+ */
+__global__ void tile_exit_test_kernel( part2d::particles_view const part, part2d::tile_exit_view const exit ) {
+    const int tile_id  = blockIdx.x;
+    const int np       = part.tile_np[ tile_id ];
+    const int set_size = ( ( ( np + gridDim.y - 1 ) / gridDim.y + 31 ) / 32 ) * 32;
+    const int begin    = blockIdx.y * set_size;
+    if ( begin >= np ) return;
+    const int end      = ( begin + set_size < np ) ? begin + set_size : np;
+
+    int2 const * __restrict__ ix = & part.ix[ part.tile_offset[ tile_id ] ];
+
+    part2d::tile_exit tracker( exit, tile_id );
+    for( int i = begin + gpu::block::thread_rank(); i < end; i += gpu::block::num_threads() )
+        tracker.check( i, ix[i] );
+    tracker.finish( end - begin );
+}
+
+/**
+ * @brief Particles of each local tile (all quantities, bit patterns), sorted,
+ *        for comparing two particle buffers independently of the order
+ *        inside each tile
+ *
+ * @param p         Particles
+ * @param nbad      (in/out) Incremented for each particle outside its tile
+ * @return          One sorted list per local tile, {ix.x, ix.y, x (2), u (3)}
+ */
+std::vector< std::vector< std::array< uint32_t, 7 > > > tile_particles( part2d::particles & p, int & nbad ) {
+    auto v = p.view();
+    uint2 const nt = p.get_local_ntiles();
+    int const nlt  = nt.x * nt.y;
+    uint2 const td = p.get_tile_dims();
+    std::vector<int> np( nlt ), off( nlt );
+    gpu::device::memcpy_tohost( np.data(), v.tile_np, nlt );
+    gpu::device::memcpy_tohost( off.data(), v.tile_offset, nlt );
+    std::vector< std::vector< std::array< uint32_t, 7 > > > out( nlt );
+    for( int t = 0; t < nlt; t++ ) {
+        if ( np[t] == 0 ) continue;
+        std::vector<int2> ix( np[t] ); std::vector<float2> x( np[t] ); std::vector<float3> u( np[t] );
+        gpu::device::memcpy_tohost( ix.data(), &v.ix[ off[t] ], np[t] );
+        gpu::device::memcpy_tohost( x.data(),  &v.x[ off[t] ],  np[t] );
+        gpu::device::memcpy_tohost( u.data(),  &v.u[ off[t] ],  np[t] );
+        for( int i = 0; i < np[t]; i++ ) {
+            nbad += ( ix[i].x < 0 || ix[i].x >= (int) td.x || ix[i].y < 0 || ix[i].y >= (int) td.y );
+            std::array< uint32_t, 7 > k;
+            k[0] = ix[i].x; k[1] = ix[i].y;
+            std::memcpy( &k[2], &x[i], sizeof( float2 ) );
+            std::memcpy( &k[4], &u[i], sizeof( float3 ) );
+            out[t].push_back( k );
+        }
+        std::sort( out[t].begin(), out[t].end() );
+    }
+    return out;
+}
+
+/**
+ * @brief Tests the tracking of particles leaving their tiles inside a kernel
+ *        (part2d::tile_exit, particles::tile_exit() and
+ *        tile_sort( ..., bnd_checked = true ))
+ *
+ * @details Two identical particle sets; the cell of every particle is shifted
+ *          by -1, 0 or +1 along each direction (deterministic pattern), so
+ *          that particles leave their tile in all directions (and node, for
+ *          P > 1), or the box through open boundaries. The first set is
+ *          tracked with tile_exit_test_kernel() and sorted with bnd_checked
+ *          = true, the second is sorted normally (bnd_check()). Both must
+ *          give the same particles in each tile, all inside their tile, and
+ *          the same global number of particles. Repeated for all partitions,
+ *          the 4 combinations of x / y periodic boundaries and 1 and 2
+ *          blocks per tile (block size 96).
+ */
+int test_tile_exit() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint2  const tile_dims = make_uint2( 3, 4 );
+    uint2  const ntiles    = make_uint2( 4, 4 );
+    float2 const box       = make_float2( 0.5f * ntiles.x * tile_dims.x, 0.4f * ntiles.y * tile_dims.y );
+    double const dt        = 0.1;
+
+    // Shift the cell of all particles by -1, 0, +1 (pattern from the tile and index)
+    auto shift_cells = []( part2d::particles & p ) {
+        auto v = p.view();
+        uint2 const nt = p.get_local_ntiles();
+        int const nlt  = nt.x * nt.y;
+        std::vector<int> np( nlt ), off( nlt );
+        gpu::device::memcpy_tohost( np.data(), v.tile_np, nlt );
+        gpu::device::memcpy_tohost( off.data(), v.tile_offset, nlt );
+        size_t size = 0;
+        for( int t = 0; t < nlt; t++ ) size = std::max<size_t>( size, off[t] + np[t] );
+        if ( size == 0 ) return;
+        std::vector<int2> ix( size );
+        gpu::device::memcpy_tohost( ix.data(), v.ix, size );
+        for( int t = 0; t < nlt; t++ )
+            for( int i = 0; i < np[t]; i++ ) {
+                int2 & c = ix[ off[t] + i ];
+                unsigned const h = 2654435761u * ( 7u * t + 13u * i + 1u );
+                c.x += int( ( h >> 7 ) % 3 ) - 1;
+                c.y += int( ( h >> 13 ) % 3 ) - 1;
+            }
+        gpu::host::memcpy_todevice( v.ix, ix.data(), size );
+    };
+
+    for_all_partitions( [&]( uint2 const dims ) {
+        if ( ntiles.x < dims.x || ntiles.y < dims.y ) return;
+        for( int per = 0; per < 4; per++ )
+        for( unsigned const blocks : { 1u, 2u } ) {
+            mpi::cart2d parallel( dims, make_int2( per & 1, ( per >> 1 ) & 1 ) );
+
+            // Two identical particle sets
+            em2d::species sa( "a", -1.0f, make_uint2( 2, 3 ) ), sb( "b", -1.0f, make_uint2( 2, 3 ) );
+            sa.set_udist( em2d::udist::thermal( make_float3( 0.1, 0.2, 0.3 ) ) );
+            sb.set_udist( em2d::udist::thermal( make_float3( 0.1, 0.2, 0.3 ) ) );
+            sa.initialize( box, ntiles, tile_dims, dt, 1, parallel );
+            sb.initialize( box, ntiles, tile_dims, dt, 1, parallel );
+            part2d::particles & pa = sa.get_particles();
+            part2d::particles & pb = sb.get_particles();
+            shift_cells( pa );
+            shift_cells( pb );
+
+            part2d::particles tmp( pa.get_global_ntiles(), pa.get_tile_dims(), pa.get_max_part(), parallel, pa.get_periodic() );
+            part2d::particle_sort sort( pa.get_local_ntiles(), pa.get_max_part(), parallel, pa.get_periodic() );
+
+            // Tracked in a kernel
+            auto const exit = pa.tile_exit( sort );
+            dim3 const grid( pa.get_local_ntiles().x * pa.get_local_ntiles().y, blocks );
+            tile_exit_test_kernel <<< grid, 96 >>> ( pa.view(), exit );
+            pa.tile_sort( tmp, sort, nullptr, true );
+
+            // Reference: bnd_check()
+            pb.tile_sort( tmp, sort );
+
+            int nbad = 0;
+            auto const ra = tile_particles( pa, nbad );
+            auto const rb = tile_particles( pb, nbad );
+            uint64_t np[2] = { pa.local_np(), pb.local_np() };
+            MPI_Allreduce( MPI_IN_PLACE, np, 2, MPI_UINT64_T, MPI_SUM, parallel.get_comm() );
+
+            CHECK( ra == rb, "particles differ from reference (per %d, blocks %u, pdims %u,%u)", per, blocks, dims.x, dims.y );
+            CHECK( nbad == 0, "%d particles outside their tile (per %d, blocks %u, pdims %u,%u)", nbad, per, blocks, dims.x, dims.y );
+            CHECK( np[0] == np[1], "%llu particles, reference %llu (per %d, blocks %u, pdims %u,%u)",
+                (unsigned long long) np[0], (unsigned long long) np[1], per, blocks, dims.x, dims.y );
+            if ( mpi::rank() == 0 && nconfig == 0 )
+                printf( "  %llu particles after the sort\n", (unsigned long long) np[0] );
+            nconfig++;
+        }
+    });
+
+    return test_result( __func__, nconfig );
+}
+
+/**
  * @brief Tests the energy diagnostic (simulation::advance( true ),
  *        simulation::get_energy())
  *
@@ -5916,6 +6074,7 @@ int main( int argc, char *argv[] ) {
     errors += test_species();
     errors += test_reflect();
     errors += test_count_seg();
+    errors += test_tile_exit();
     errors += test_plasma_osc();
     errors += test_energy();
     errors += test_mov_window_emf();
