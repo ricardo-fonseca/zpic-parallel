@@ -624,6 +624,69 @@ int test_tiled2d() {
     return test_result( __func__, nconfig );
 }
 
+/**
+ * @brief Saves a tiled2d grid and one component of a tiled2d_vec3 grid
+ *
+ * @note Writes "test2d.zdf" and "vec2d-y-000000.zdf", on a partition split
+ *       along x and y (MPI_Dims_create()) with an uneven number of tiles per
+ *       node. Both hold 1 + i + nx * j (the vec3 file with a minus sign),
+ *       see check_save.py
+ */
+void test_save() {
+    test_header( __func__ );
+
+    int pd[2] = { 0, 0 };
+    MPI_Dims_create( mpi::size(), 2, pd );
+    uint2 const pdims = make_uint2( pd[0], pd[1] );
+
+    mpi::cart2d part( pdims );
+    bounds_2d<unsigned int> gc; gc.x = {1,2}; gc.y = {1,2};
+    uint2 const ntiles    = make_uint2( pdims.x + 1, pdims.y + 2 );
+    uint2 const tile_dims = make_uint2( 4, 3 );
+
+    grid::tiled2d<float> g( ntiles, tile_dims, gc, part );
+    uint2 const L  = g.get_local_dims(), G = g.get_global_dims();
+    uint2 const l0 = make_uint2( g.get_local_tile_start().x * tile_dims.x, g.get_local_tile_start().y * tile_dims.y );
+
+    size_t const ncells = (size_t) L.x * L.y;
+    std::vector<float> h_in( ncells );
+    for( unsigned j = 0; j < L.y; j++ ) for( unsigned i = 0; i < L.x; i++ )
+        h_in[ j * L.x + i ] = 1 + ( l0.x + i ) + G.x * ( l0.y + j );
+    float * d_in = gpu::device::malloc<float>( ncells );
+    gpu::host::memcpy_todevice( d_in, h_in.data(), ncells );
+
+    g.scatter( d_in );
+    g.name = "test2d";
+    g.save( "test2d.zdf" );
+
+    grid::tiled2d_vec3<float> v( ntiles, tile_dims, gc, part );
+    v.scatter( d_in, d_in, d_in, -1.0f );
+
+    zdf::grid_axis axis[2];
+    char const * names[] = { "x", "y" };
+    for( int i = 0; i < 2; i++ ) {
+        axis[i] = zdf::grid_axis {
+            .name  = (char *) names[i],
+            .min   = 0.0,
+            .max   = 1.0 * ( i == 0 ? G.x : G.y ),
+            .label = (char *) names[i],
+            .units = (char *) "c/\\omega_n"
+        };
+    }
+    zdf::grid_info info = {
+        .name  = (char *) "vec2d-y",
+        .label = (char *) "V_y",
+        .units = (char *) "a.u.",
+        .axis  = axis
+    };
+    zdf::iteration iter = { .n = 0, .t = 0, .time_units = (char *) "1/\\omega_n" };
+    v.save( fcomp::y, info, iter, "." );
+
+    gpu::device::free( d_in );
+
+    if ( mpi::root() ) std::cout << "  partition " << pdims << ", wrote test2d.zdf and vec2d-y-000000.zdf\n";
+}
+
 // -----------------------------------------------------------------------------
 // Particles: tile counts and tile sort
 // -----------------------------------------------------------------------------
@@ -5317,11 +5380,9 @@ int test_phasespace() {
  *        phasespaces) after the moving window has moved, and checks that
  *        the files exist
  * 
- * @note Run on the largest partition that fits. The file contents can be
- *       checked with the zdf Python module, e.g. the total charge (sum of
- *       electrons-charge * dx.x dx.y) must equal -box.x box.y, and the
- *       particle x positions must lie inside the window (axis min / max of
- *       the charge file).
+ * @note Run on the largest partition that fits. The file contents are
+ *       checked by check_save.py (charge density and phasespaces against
+ *       the particle file, axis ranges including the window motion).
  */
 int test_diag_save() {
     test_header( __func__ );
@@ -5657,6 +5718,9 @@ int main( int argc, char *argv[] ) {
     errors += test_gather();
     errors += test_phasespace();
     errors += test_diag_save();
+
+    // Writes files checked by check_save.py
+    test_save();
 
     if ( mpi::root() ) {
         std::cout << ansi::bold << ( errors ? ansi::red + "Some tests failed" : ansi::green + "All tests passed" )
