@@ -271,6 +271,28 @@ public:
     int deposit_max_np;
 
     /**
+     * @brief Block size for the fused push / move / deposit kernel (see
+     *        push_move()): 256, 384 or 512, or 0 (default) to use
+     *        opt_push_block( deposit_type )
+     */
+    int push_block;
+
+    /**
+     * @brief Default block size for the fused push / move / deposit kernel,
+     *        per accumulator type
+     *
+     * @note Shared memory use (E, B, current and charge tiles) limits the
+     *       kernel to 2 (fixed64) or 3 (fp32) blocks per SM, see species.cu.
+     *       Initial values from em2d, not yet tuned for em2ds.
+     *
+     * @param d     Current / charge deposit accumulator
+     * @return      Block size
+     */
+    static constexpr int opt_push_block( deposit const d ) {
+        return ( d == deposit::fixed64 ) ? 512 : 384;
+    }
+
+    /**
      * @brief Construct a new Species object
      * 
      * @param name  Name for the species object (used for diagnostics)
@@ -298,6 +320,7 @@ public:
         push_type = species::pusher::boris;
         deposit_type   = species::deposit::fixed64;
         deposit_max_np = acc::fixed64::max_np;
+        push_block     = 0;
 
         // Nullify pointers to data structures
         particles = nullptr;
@@ -466,12 +489,20 @@ public:
     }
 
     /**
-     * @brief Advance particle velocities
-     * 
-     * @param E     Electric field
-     * @param B     Magnetic field
+     * @brief Advance particle momenta, move particles (advance positions) and
+     *        deposit current / charge in a single (fused) kernel
+     *
+     * @note Current and charge are accumulated on existing data. The particle
+     *       energy (time centered) is computed in the push, see get_energy().
+     *       E, B, current and charge must use the same tiling (guard cells).
+     *
+     * @param E         Electric field
+     * @param B         Magnetic field
+     * @param current   Electric current density
+     * @param charge    Electric charge density
      */
-    void push( grid::tiled2d_vec3<float> & E, grid::tiled2d_vec3<float> & B );
+    void push_move( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3<float> const & B,
+        grid::tiled2d_vec3<float> & current, grid::tiled2d<float> & charge );
 
     /**
      * @brief Move particles (advance positions) and deposit current/charge
@@ -538,10 +569,10 @@ public:
     * @brief Advance particles 1 iteration
     * 
     * This routine will:
-    * 1. Advance momenta
-    * 2. Advance positions and deposit current
-    * 3. Process boundary conditions
-    * 4. Sort particles according to tiles
+    * 1. Advance momenta, advance positions and deposit current / charge
+    *    (fused kernel, see push_move())
+    * 2. Process boundary conditions
+    * 3. Sort particles according to tiles
     * 
     * @param emf        EM fields
     * @param current    Electric durrent density
@@ -549,11 +580,8 @@ public:
     */
     virtual void advance( emf const &emf, current &current, charge &charge ){
 
-        // Advance momenta
-        push( * emf.E, * emf.B );
-
-        // Advance positions and deposit current/charge
-        move( * current.J, * charge.rho );
+        // Advance momenta, advance positions and deposit current / charge
+        push_move( * emf.E, * emf.B, * current.J, * charge.rho );
 
         // Process physical boundary conditions
         process_bc();

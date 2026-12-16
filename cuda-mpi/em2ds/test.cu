@@ -202,26 +202,63 @@ std::vector<double> gather_global( grid::tiled2d<float> & g, MPI_Comm comm ) {
 // -----------------------------------------------------------------------------
 
 /**
- * @brief Tests the current / charge deposit of the move / deposit kernel,
- *        for all accumulator types and different numbers of blocks per tile
+ * @brief Sets all values of a tiled vector grid, including guard cells
+ *
+ * @param g     Tiled grid
+ * @param f     Function f( c, i, j ) returning component c at global node
+ *              (i,j)
+ */
+template< class F >
+void fill_all( grid::tiled2d_vec3<float> & g, F f ) {
+    auto v = g.view();
+    std::vector<float3> h( v.buffer_size(), make_float3( 0, 0, 0 ) );
+    uint2 const ext = v.tile_ext_dims;
+    for( unsigned ty = 0; ty < v.local_ntiles.y; ty++ )
+    for( unsigned tx = 0; tx < v.local_ntiles.x; tx++ ) {
+        size_t const t0 = ( static_cast<size_t>( ty ) * v.local_ntiles.x + tx ) * v.tile_vol;
+        int const ox = ( v.local_tile_start.x + tx ) * v.tile_dims.x - v.gc.x.lower;
+        int const oy = ( v.local_tile_start.y + ty ) * v.tile_dims.y - v.gc.y.lower;
+        for( unsigned j = 0; j < ext.y; j++ ) for( unsigned i = 0; i < ext.x; i++ ) {
+            float3 & val = h[ t0 + j * ext.x + i ];
+            int const gi = ox + (int) i, gj = oy + (int) j;
+            val.x = f( 0, gi, gj );
+            val.y = f( 1, gi, gj );
+            val.z = f( 2, gi, gj );
+        }
+    }
+    gpu::host::memcpy_todevice( v.d_buffer, h.data(), h.size() );
+}
+
+/**
+ * @brief Tests the current / charge deposit of the move / deposit kernel and
+ *        of the fused push / move / deposit kernel, for all accumulator types
+ *        and different numbers of blocks per tile
  *
  * @details The same particles (1 per cell, velocities set from the particle
  *          position, with cell crossings along x and y) are moved and
- *          deposited (species::advance( current, charge )) on the same global
- *          grid with 2 tile layouts: 4 x 4 tiles, with at least 2048 tiles per
- *          rank, so that the kernel uses a single block per tile (non-atomic
- *          store of the shared memory buffers), and 32 x 32 tiles (several
- *          blocks per tile, atomic store). Each layout is run with the fixed64
- *          accumulators (also in sets of 7 particles, see
- *          species::deposit_max_np) and the float accumulators. After adding
- *          the guard cell values:
+ *          deposited on the same global grid with 2 tile layouts: 4 x 4
+ *          tiles, with at least 2048 tiles per rank, so that the kernels use
+ *          a single block per tile (non-atomic store of the shared memory
+ *          buffers), and 32 x 32 tiles (several blocks per tile, atomic
+ *          store). Each layout is run with:
+ *          - the move / deposit kernel (species::advance( current, charge )),
+ *            with the fixed64 accumulators (also in sets of 7 particles, see
+ *            species::deposit_max_np) and the float accumulators
+ *          - the fused push / move / deposit kernel (species::push_move(),
+ *            no sort, uniform E and B fields), with fixed64 for all block
+ *            sizes (species::push_block), fixed64 in sets of 7 and float
+ *
+ *          After adding the guard cell values:
  *          - the current and the charge density must match a host reference
- *            deposit (double precision): the current q v at the time
- *            centered position, the charge at the new position, with linear
- *            node weights
- *          - fixed64 and float must agree to float round-off
+ *            deposit (double precision) of the particles: the current q v at
+ *            the time centered position, the charge at the new position,
+ *            with linear node weights, using the momenta after the push
+ *          - the move / deposit results with fixed64 and float must agree to
+ *            float round-off
  *          - the total current must match the sum of q v over all particles
  *            (the weights add up to 1)
+ *          - the particle push counter (species::get_nmove()) must equal the
+ *            number of particles
  *
  * @note With the single block store limited to the first third of the
  *       current buffer (float view of the float3 grid), most of Jy / Jz and
@@ -241,16 +278,23 @@ int test_deposit() {
 
     struct layout { uint2 tile_dims; char const * name; };
     layout const layouts[] = {
-        { make_uint2( 4, 4 ),   "4 x 4 tiles (1 block / tile)" },
-        { make_uint2( 32, 32 ), "32 x 32 tiles (multiple blocks / tile)" },
+        { make_uint2( 4, 4 ),   "4 x 4 tiles" },
+        { make_uint2( 32, 32 ), "32 x 32 tiles" },
     };
 
-    struct mode { em2ds::species::deposit d; int max_np; char const * name; };
+    // kernel: 0 - move / deposit, 1 - fused push / move / deposit
+    struct mode { int kernel; em2ds::species::deposit d; int max_np; int block; char const * name; };
     mode const modes[] = {
-        { em2ds::species::deposit::fixed64, 0, "fixed64" },
-        { em2ds::species::deposit::fixed64, 7, "fixed64, sets of 7" },
-        { em2ds::species::deposit::fp32,    0, "float" },
+        { 0, em2ds::species::deposit::fixed64, 0, 0,   "move, fixed64" },
+        { 0, em2ds::species::deposit::fixed64, 7, 0,   "move, fixed64, sets of 7" },
+        { 0, em2ds::species::deposit::fp32,    0, 0,   "move, float" },
+        { 1, em2ds::species::deposit::fixed64, 0, 256, "fused, fixed64, 256 threads" },
+        { 1, em2ds::species::deposit::fixed64, 0, 384, "fused, fixed64, 384 threads" },
+        { 1, em2ds::species::deposit::fixed64, 0, 512, "fused, fixed64, 512 threads" },
+        { 1, em2ds::species::deposit::fixed64, 7, 0,   "fused, fixed64, sets of 7" },
+        { 1, em2ds::species::deposit::fp32,    0, 0,   "fused, float" },
     };
+    int constexpr nmodes = sizeof( modes ) / sizeof( modes[0] );
 
     // Velocities depending only on the particle position (same particles for
     // all layouts), with cell crossings along x and y
@@ -261,13 +305,23 @@ int test_deposit() {
             -0.7f * std::sin( 2 * M_PI * ( X / gdims.x + Y / gdims.y ) ) );
     };
 
-    // Results [layout][mode]
-    std::vector<double> J[2][3], rho[2][3];
-    std::vector<double> Jref( 3 * (size_t) n[0] * n[1], 0. ), rref( (size_t) n[0] * n[1], 0. );
-    double qv[3] = { 0, 0, 0 };
-    double q_part = 0;
+    // Linear node deposit of nc values at global position P (periodic)
+    auto deposit = [&]( double const P[2], double const * val, int nc, std::vector<double> & g ) {
+        int i0[2]; double w[2];
+        for( int a = 0; a < 2; a++ ) { i0[a] = (int) std::floor( P[a] ); w[a] = P[a] - i0[a]; }
+        for( int jj = 0; jj < 2; jj++ ) for( int ii = 0; ii < 2; ii++ ) {
+            double const wt = ( ii ? w[0] : 1 - w[0] ) * ( jj ? w[1] : 1 - w[1] );
+            int const gi = ( ( i0[0] + ii ) % n[0] + n[0] ) % n[0];
+            int const gj = ( ( i0[1] + jj ) % n[1] + n[1] ) % n[1];
+            for( int c = 0; c < nc; c++ ) g[ nc * ( (size_t) gj * n[0] + gi ) + c ] += wt * val[c];
+        }
+    };
 
-    for( int l = 0; l < 2; l++ ) for( int m = 0; m < 3; m++ ) {
+    // move / deposit results (fixed64 vs float comparison) [layout][mode]
+    std::vector<double> Jm[2][3], rm[2][3];
+    double max_ref = 0, max_fd = 0, max_sum = 0;
+
+    for( int l = 0; l < 2; l++ ) for( int m = 0; m < nmodes; m++ ) {
         uint2 const td = layouts[l].tile_dims;
         uint2 const ntiles = make_uint2( gdims.x / td.x, gdims.y / td.y );
         mpi::cart2d parallel( pdims );
@@ -280,34 +334,56 @@ int test_deposit() {
         em2ds::species s( "electrons", -1.0f, make_uint2( 1, 1 ) );
         s.deposit_type = modes[m].d;
         if ( modes[m].max_np > 0 ) s.deposit_max_np = modes[m].max_np;
+        s.push_block = modes[m].block;
         s.initialize( box, ntiles, td, dt, 0, parallel );
         set_u( s.get_particles(), [&]( host_part const & h ) { return uf( h.X(0), h.X(1) ); } );
 
-        if ( l == 0 && m == 0 ) {
-            // Host reference deposit and total q v (only depend on the particles)
-            double const q = s.get_q();
-            q_part = q;
+        auto const before = host_particles( s.get_particles() );
+        std::vector<host_part> after;
+
+        if ( modes[m].kernel == 0 ) {
+            s.advance( cur, chr );
+        } else {
+            // Uniform fields (pushed momenta differ from the initial ones)
+            em2ds::emf emf( ntiles, td, box, dt, parallel );
+            fill_all( * emf.E, []( int c, int, int ) { return 0.2f - 0.1f * c; } );
+            fill_all( * emf.B, []( int c, int, int ) { return 0.3f + 0.2f * c; } );
+            s.push_move( * emf.E, * emf.B, * cur.J, * chr.rho );
+            after = host_particles( s.get_particles() );
+            CHECK( after.size() == before.size(), "%s, %s: number of particles changed", layouts[l].name, modes[m].name );
+        }
+        bool const fused = modes[m].kernel == 1 && after.size() == before.size();
+
+        // Particle push counter (species::get_nmove()) vs. number of particles
+        {
+            unsigned long long cnt[2] = { before.size(), s.get_nmove() };
+            MPI_Allreduce( MPI_IN_PLACE, cnt, 2, MPI_UNSIGNED_LONG_LONG, MPI_SUM, parallel.get_comm() );
+            CHECK( cnt[1] == cnt[0], "%s, %s: %llu particle pushes counted, expected %llu",
+                layouts[l].name, modes[m].name, cnt[1], cnt[0] );
+        }
+
+        cur.J -> add_from_gc();
+        chr.rho -> add_from_gc();
+        auto const J   = gather_global( * cur.J, parallel.get_comm() );
+        auto const rho = gather_global( * chr.rho, parallel.get_comm() );
+
+        // Host reference deposit (momenta after the push) and total q v
+        std::vector<double> Jref( 3 * (size_t) n[0] * n[1], 0. ), rref( (size_t) n[0] * n[1], 0. );
+        double qv[3] = { 0, 0, 0 };
+        double const q = s.get_q();
+        {
             double const dt_dx[2] = { dt / dx.x, dt / dx.y };
-            auto deposit = [&]( double const P[2], double const * val, int nc, std::vector<double> & g ) {
-                int i0[2]; double w[2];
-                for( int a = 0; a < 2; a++ ) { i0[a] = (int) std::floor( P[a] ); w[a] = P[a] - i0[a]; }
-                for( int jj = 0; jj < 2; jj++ ) for( int ii = 0; ii < 2; ii++ ) {
-                    double const wt = ( ii ? w[0] : 1 - w[0] ) * ( jj ? w[1] : 1 - w[1] );
-                    int const gi = ( ( i0[0] + ii ) % n[0] + n[0] ) % n[0];
-                    int const gj = ( ( i0[1] + jj ) % n[1] + n[1] ) % n[1];
-                    for( int c = 0; c < nc; c++ ) g[ nc * ( (size_t) gj * n[0] + gi ) + c ] += wt * val[c];
-                }
-            };
-            for( auto const & h : host_particles( s.get_particles() ) ) {
-                double const u[3] = { h.u.x, h.u.y, h.u.z };
+            for( size_t i = 0; i < before.size(); i++ ) {
+                float3 const pu = fused ? after[i].u : before[i].u;
+                double const u[3] = { pu.x, pu.y, pu.z };
                 double const rg = 1 / std::sqrt( 1 + u[0]*u[0] + u[1]*u[1] + u[2]*u[2] );
                 for( int c = 0; c < 3; c++ ) qv[c] += u[c] * rg;
                 double Ph[2], P1[2];
                 for( int a = 0; a < 2; a++ ) {
                     // Float precision displacement, as the kernel
                     float const delta = (float) dt_dx[a] * (float) rg * (float) u[a];
-                    Ph[a] = h.X(a) + 0.5 * delta;
-                    P1[a] = h.X(a) + delta;
+                    Ph[a] = before[i].X(a) + 0.5 * delta;
+                    P1[a] = before[i].X(a) + delta;
                 }
                 double const j[3] = { q * u[0] * rg, q * u[1] * rg, q * u[2] * rg };
                 deposit( Ph, j, 3, Jref );
@@ -318,57 +394,211 @@ int test_deposit() {
             MPI_Allreduce( MPI_IN_PLACE, rref.data(), rref.size(), MPI_DOUBLE, MPI_SUM, parallel.get_comm() );
         }
 
-        s.advance( cur, chr );
-        cur.J -> add_from_gc();
-        chr.rho -> add_from_gc();
-
-        J[l][m]   = gather_global( * cur.J, parallel.get_comm() );
-        rho[l][m] = gather_global( * chr.rho, parallel.get_comm() );
-        nconfig++;
-    }
-
-    double jmax = 1e-30, rmax = 1e-30;
-    for( double v : Jref ) jmax = std::max( jmax, std::abs( v ) );
-    for( double v : rref ) rmax = std::max( rmax, std::abs( v ) );
-
-    // Total current (per component, normalized to |q| N)
-    double const np = (double) n[0] * n[1];
-
-    double max_ref = 0, max_fd = 0, max_sum = 0;
-    for( int l = 0; l < 2; l++ ) for( int m = 0; m < 3; m++ ) {
-        double dj = 0, dr = 0, fd = 0;
+        double jmax = 1e-30, rmax = 1e-30, dj = 0, dr = 0;
         for( size_t i = 0; i < Jref.size(); i++ ) {
-            dj = std::max( dj, std::abs( J[l][m][i] - Jref[i] ) );
-            fd = std::max( fd, std::abs( J[l][m][i] - J[l][0][i] ) / jmax );
+            jmax = std::max( jmax, std::abs( Jref[i] ) );
+            dj = std::max( dj, std::abs( J[i] - Jref[i] ) );
         }
         for( size_t i = 0; i < rref.size(); i++ ) {
-            dr = std::max( dr, std::abs( rho[l][m][i] - rref[i] ) );
-            fd = std::max( fd, std::abs( rho[l][m][i] - rho[l][0][i] ) / rmax );
+            rmax = std::max( rmax, std::abs( rref[i] ) );
+            dr = std::max( dr, std::abs( rho[i] - rref[i] ) );
         }
+
+        // Total current (per component, normalized to |q| N)
+        double const np = (double) n[0] * n[1];
         double jsum[3] = { 0, 0, 0 };
-        for( size_t i = 0; i < J[l][m].size(); i++ ) jsum[ i % 3 ] += J[l][m][i];
+        for( size_t i = 0; i < J.size(); i++ ) jsum[ i % 3 ] += J[i];
         double sum_err = 0;
         for( int c = 0; c < 3; c++ )
-            sum_err = std::max( sum_err, std::abs( jsum[c] - q_part * qv[c] ) / ( std::abs( q_part ) * np ) );
+            sum_err = std::max( sum_err, std::abs( jsum[c] - q * qv[c] ) / ( std::abs( q ) * np ) );
 
         CHECK( dj / jmax < 1e-5, "%s, %s: current differs from the host reference by %g (relative)",
             layouts[l].name, modes[m].name, dj / jmax );
         CHECK( dr / rmax < 1e-5, "%s, %s: charge density differs from the host reference by %g (relative)",
             layouts[l].name, modes[m].name, dr / rmax );
-        CHECK( fd < 1e-6, "%s, %s: differs from fixed64 by %g (relative)", layouts[l].name, modes[m].name, fd );
         CHECK( sum_err < 1e-5, "%s, %s: total current differs from the sum of q v by %g",
             layouts[l].name, modes[m].name, sum_err );
 
         max_ref = std::max( max_ref, std::max( dj / jmax, dr / rmax ) );
-        max_fd  = std::max( max_fd, fd );
         max_sum = std::max( max_sum, sum_err );
+
+        if ( m < 3 ) {
+            Jm[l][m] = J; rm[l][m] = rho;
+            if ( m > 0 ) {
+                double fd = 0;
+                for( size_t i = 0; i < J.size(); i++ )   fd = std::max( fd, std::abs( J[i] - Jm[l][0][i] ) / jmax );
+                for( size_t i = 0; i < rho.size(); i++ ) fd = std::max( fd, std::abs( rho[i] - rm[l][0][i] ) / rmax );
+                CHECK( fd < 1e-6, "%s, %s: differs from fixed64 by %g (relative)", layouts[l].name, modes[m].name, fd );
+                max_fd = std::max( max_fd, fd );
+            }
+        }
+        nconfig++;
     }
 
     if ( mpi::root() ) {
-        printf( "  %s / %s, fixed64 / sets of 7 / float:\n", layouts[0].name, layouts[1].name );
-        printf( "  max. difference vs. host reference %.2e, vs. fixed64 %.2e (relative)\n", max_ref, max_fd );
+        printf( "  max. difference vs. host reference %.2e, float / sets of 7 vs. fixed64 %.2e (relative)\n", max_ref, max_fd );
         printf( "  total current vs. sum of q v: max. difference %.2e (relative to |q| N)\n", max_sum );
     }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Host version of the Boris / Euler-Rodrigues pushers (double precision)
+ */
+void host_push( bool const euler, double const alpha, double const e[3], double const b[3], double u[3], double & energy ) {
+    double ut[3] = { u[0] + alpha * e[0], u[1] + alpha * e[1], u[2] + alpha * e[2] };
+    double const utsq = ut[0]*ut[0] + ut[1]*ut[1] + ut[2]*ut[2];
+    double const gamma = std::sqrt( 1 + utsq );
+    energy += utsq / ( gamma + 1 );
+    if ( ! euler ) {
+        double bb[3] = { b[0] * alpha / gamma, b[1] * alpha / gamma, b[2] * alpha / gamma };
+        double const v[3] = {
+            ut[0] + ut[1] * bb[2] - ut[2] * bb[1],
+            ut[1] + ut[2] * bb[0] - ut[0] * bb[2],
+            ut[2] + ut[0] * bb[1] - ut[1] * bb[0] };
+        double const otsq = 2 / ( 1 + bb[0]*bb[0] + bb[1]*bb[1] + bb[2]*bb[2] );
+        for( int a = 0; a < 3; a++ ) bb[a] *= otsq;
+        double const w[3] = {
+            ut[0] + v[1] * bb[2] - v[2] * bb[1],
+            ut[1] + v[2] * bb[0] - v[0] * bb[2],
+            ut[2] + v[0] * bb[1] - v[1] * bb[0] };
+        for( int a = 0; a < 3; a++ ) u[a] = w[a] + alpha * e[a];
+    } else {
+        // Rotation of ut about b by angle phi = 2 alpha |b| / gamma
+        double const bb[3] = { 2 * b[0] * alpha / gamma, 2 * b[1] * alpha / gamma, 2 * b[2] * alpha / gamma };
+        double const phi = std::sqrt( bb[0]*bb[0] + bb[1]*bb[1] + bb[2]*bb[2] );
+        double nn[3] = { 0, 0, 0 };
+        if ( phi > 0 ) for( int a = 0; a < 3; a++ ) nn[a] = bb[a] / phi;
+        double const c = std::cos( phi ), sn = std::sin( phi );
+        double const ndu = nn[0]*ut[0] + nn[1]*ut[1] + nn[2]*ut[2];
+        double const uxn[3] = { ut[1]*nn[2] - ut[2]*nn[1], ut[2]*nn[0] - ut[0]*nn[2], ut[0]*nn[1] - ut[1]*nn[0] };
+        for( int a = 0; a < 3; a++ ) u[a] = ut[a] * c + uxn[a] * sn + nn[a] * ndu * ( 1 - c ) + alpha * e[a];
+    }
+}
+
+/**
+ * @brief Tests field interpolation and the particle pushers
+ *
+ * @details E and B are set (on all nodes, including guard cells) to linear
+ *          functions of the node position (all field components are defined
+ *          at the grid nodes, as produced by the spectral solver), which
+ *          bilinear interpolation reproduces exactly. Particle positions are
+ *          randomized by free streaming a thermal distribution. The momenta
+ *          after a single push_move() (fused push / move / deposit, no tile
+ *          sort, so the particle order is unchanged) are compared with a host
+ *          (double precision) version of the pushers, using the analytic
+ *          field values at the particle positions. The time centered energy
+ *          is also checked, and the particles must have moved with the new
+ *          momenta.
+ */
+int test_push() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint2 const pdims     = test_partition();
+    uint2 const tile_dims = make_uint2( 4, 4 );
+    uint2 const ntiles    = make_uint2( 4, 3 * pdims.y );
+    uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const box      = make_float2( 0.5 * gdims.x, 0.4 * gdims.y );
+    float const dt        = 0.1;
+
+    // Linear fields F_c = f0 + sum_a g[a] X_a (node positions)
+    double const Ef0[3] = { 0.3, -0.2, 0.15 };
+    double const Eg[3][2] = { { 0.11, -0.07 }, { -0.04, 0.09 }, { 0.06, 0.03 } };
+    double const Bf0[3] = { -0.5, 0.8, 0.35 };
+    double const Bg[3][2] = { { 0.08, 0.05 }, { -0.03, 0.07 }, { 0.10, -0.09 } };
+    auto field = []( double const f0[3], double const g[3][2], int c, double const X[2] ) {
+        return f0[c] + g[c][0] * X[0] + g[c][1] * X[1];
+    };
+
+    double max_err = 0, max_eerr = 0, max_xerr = 0;
+    mpi::cart2d parallel( pdims );
+
+    // case: 0 - E only (boris), 1 - B only (boris), 2 - E and B (boris), 3 - E and B (euler)
+    for( int cs = 0; cs < 4; cs++ ) {
+        bool const useE = ( cs != 1 ), useB = ( cs != 0 );
+        bool const euler = ( cs == 3 );
+
+        em2ds::species s( "electrons", -1.0, make_uint2( 2, 2 ) );
+        s.set_udist( em2ds::udist::thermal( make_float3( 0.4, 0.4, 0.4 ) ) );
+        s.push_type = euler ? em2ds::species::pusher::euler : em2ds::species::pusher::boris;
+        s.initialize( box, ntiles, tile_dims, dt, 0, parallel );
+
+        // Randomize positions
+        for( int i = 0; i < 3; i++ ) s.advance();
+
+        // Set initial velocity
+        float3 const u0 = make_float3( 0.3, -0.5, 0.7 );
+        set_u( s.get_particles(), [&]( host_part const & h ) {
+            // Small variation with position
+            return make_float3( u0.x + 0.01f * ( h.cell[0] % 3 ), u0.y, u0.z - 0.02f * ( h.cell[1] % 2 ) );
+        } );
+        auto hp0 = host_particles( s.get_particles() );
+
+        em2ds::emf emf( ntiles, tile_dims, box, dt, parallel );
+        fill_all( * emf.E, [&]( int c, int i, int j ) {
+            double const X[2] = { (double) i, (double) j };
+            return useE ? (float) field( Ef0, Eg, c, X ) : 0.0f;
+        } );
+        fill_all( * emf.B, [&]( int c, int i, int j ) {
+            double const X[2] = { (double) i, (double) j };
+            return useB ? (float) field( Bf0, Bg, c, X ) : 0.0f;
+        } );
+
+        // Fused push / move / deposit (no tile sort, so the particle order
+        // is unchanged)
+        em2ds::current cur( ntiles, tile_dims, box, dt, parallel );
+        em2ds::charge  chr( ntiles, tile_dims, box, dt, parallel );
+        cur.zero();
+        chr.zero();
+        s.push_move( * emf.E, * emf.B, * cur.J, * chr.rho );
+        auto hp1 = host_particles( s.get_particles() );
+
+        double const alpha = 0.5 * dt / s.m_q;
+        double const dt_dx[2] = { dt * gdims.x / box.x, dt * gdims.y / box.y };
+        double err = 0, xerr = 0, energy = 0;
+        CHECK( hp0.size() == hp1.size(), "push changed the number of particles" );
+        for( size_t i = 0; i < hp0.size() && i < hp1.size(); i++ ) {
+            // Move with the new momenta (global position, cell units)
+            {
+                double const u1[3] = { hp1[i].u.x, hp1[i].u.y, hp1[i].u.z };
+                double const rg = 1 / std::sqrt( 1 + u1[0]*u1[0] + u1[1]*u1[1] + u1[2]*u1[2] );
+                for( int a = 0; a < 2; a++ ) {
+                    double const X1 = hp0[i].X(a) + dt_dx[a] * rg * u1[a];
+                    xerr = std::max( xerr, std::abs( hp1[i].X(a) - X1 ) );
+                }
+            }
+            double X[2] = { hp0[i].X(0), hp0[i].X(1) };
+            double e[3], b[3];
+            for( int c = 0; c < 3; c++ ) {
+                e[c] = useE ? field( Ef0, Eg, c, X ) : 0;
+                b[c] = useB ? field( Bf0, Bg, c, X ) : 0;
+            }
+            double u[3] = { hp0[i].u.x, hp0[i].u.y, hp0[i].u.z };
+            host_push( euler, alpha, e, b, u, energy );
+            double const d = std::abs( u[0] - hp1[i].u.x ) + std::abs( u[1] - hp1[i].u.y ) + std::abs( u[2] - hp1[i].u.z );
+            err = std::max( err, d );
+        }
+
+        // Energy: device value is normalized by q m_q dA
+        double ene[2] = { s.get_energy(), energy };
+        MPI_Allreduce( MPI_IN_PLACE, ene, 2, MPI_DOUBLE, MPI_SUM, parallel.get_comm() );
+        float2 const dxv = make_float2( box.x / gdims.x, box.y / gdims.y );
+        double const norm = s.get_q() * s.m_q * dxv.x * dxv.y;
+        double const eerr = std::abs( ene[0] / ( norm * ene[1] ) - 1 );
+
+        CHECK( err < 1e-5, "case %d: max velocity error %g", cs, err );
+        CHECK( eerr < 1e-5, "case %d: energy relative error %g", cs, eerr );
+        CHECK( xerr < 1e-5, "case %d: max position error %g", cs, xerr );
+        max_err = std::max( max_err, err );
+        max_eerr = std::max( max_eerr, eerr );
+        max_xerr = std::max( max_xerr, xerr );
+        nconfig++;
+    }
+
+    if ( mpi::rank() == 0 ) printf( "  max velocity error %.1e, max energy error %.1e, max position error %.1e\n",
+        max_err, max_eerr, max_xerr );
 
     return test_result( __func__, nconfig );
 }
@@ -503,6 +733,7 @@ int main( int argc, char *argv[] ) {
 
     int errors = 0;
     errors += test_deposit();
+    errors += test_push();
     errors += test_energy();
 
     if ( mpi::root() ) {

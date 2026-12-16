@@ -44,6 +44,14 @@ char const * deposit_name( em2ds::species::deposit const d ) {
 }
 
 /**
+ * @brief Description of the fused push / move / deposit block size (-k option)
+ */
+std::string push_block_name( int const push_block, em2ds::species::deposit const d ) {
+    if ( push_block <= 0 ) return std::to_string( em2ds::species::opt_push_block( d ) ) + " (default)";
+    return std::to_string( push_block );
+}
+
+/**
  * @brief Simulation parameters from the command line
  *
  */
@@ -58,10 +66,13 @@ struct run_options {
     int ndump = -1;
     /// @brief Current / charge accumulation in the move / deposit kernel
     em2ds::species::deposit deposit = em2ds::species::deposit::fixed64;
+    /// @brief Block size of the fused push / move / deposit kernel (0 - species default)
+    int push_block = 0;
 
     /// @brief Sets the current / charge deposit options of a species
     void set_deposit( em2ds::species & sp ) const {
         sp.deposit_type = deposit;
+        if ( push_block > 0 ) sp.push_block = push_block;
     }
 
     /// @brief Global number of tiles, using `def` if not set
@@ -176,6 +187,7 @@ void test_weibel( run_options const & opt ) {
         std::cout << "dt               : " << dt << '\n';
         std::cout << "Iterations       : " << imax << '\n';
         std::cout << "Deposit          : " << deposit_name( opt.deposit ) << '\n';
+        std::cout << "Push block size  : " << push_block_name( opt.push_block, opt.deposit ) << '\n';
         std::cout << "Diagnostics      : ";
         if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
         else std::cout << "none\n";
@@ -222,7 +234,7 @@ void test_weibel( run_options const & opt ) {
  */
 void cli_help( char * argv0 ) {
     std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-g nx,ny] [-T tx,ty] [-n iter]\n";
-    std::cerr << "       [-d ndump] [-m fixed64|float]\n";
+    std::cerr << "       [-d ndump] [-m fixed64|float] [-k threads]\n";
     std::cerr << '\n';
     std::cerr << "Options:\n";
     std::cerr << "  -h              Display this message and exit\n";
@@ -234,10 +246,13 @@ void cli_help( char * argv0 ) {
     std::cerr << "  -n <iter>       Number of iterations. Defaults to 500 (weibel)\n";
     std::cerr << "  -d <ndump>      Diagnostic output interval, 0 disables diagnostics.\n";
     std::cerr << "                  Defaults to 0 (weibel)\n";
-    std::cerr << "  -m <mode>       Current / charge accumulation in the move / deposit kernel:\n";
+    std::cerr << "  -m <mode>       Current / charge accumulation in the push / move / deposit kernels:\n";
     std::cerr << "                  'fixed64' (default, 64 bit fixed point with 2 x 32 bit atomics\n";
     std::cerr << "                  and carry, contributions >= 1.5e-8 |q| are summed exactly) or\n";
     std::cerr << "                  'float' (float atomics), see species::deposit\n";
+    std::cerr << "  -k <threads>    Block size of the fused push / move / deposit kernel:\n";
+    std::cerr << "                  256, 384 or 512. Defaults to 512 (fixed64) or 384\n";
+    std::cerr << "                  (float), see species::opt_push_block()\n";
     std::cerr << '\n';
     std::cerr << "The parallel partition is always (1, P), with P the number of MPI\n";
     std::cerr << "processes.\n";
@@ -272,7 +287,7 @@ int main( int argc, char *argv[] ) {
     std::string test = "weibel";
     int silent = 0;
     int c;
-    while ( ( c = getopt( argc, argv, "hst:g:T:n:d:m:" ) ) != -1 ) {
+    while ( ( c = getopt( argc, argv, "hst:g:T:n:d:m:k:" ) ) != -1 ) {
         bool ok = true;
         switch ( c ) {
         case 't':
@@ -296,6 +311,10 @@ int main( int argc, char *argv[] ) {
             if ( std::string( optarg ) == "float" ) opt.deposit = em2ds::species::deposit::fp32;
             else if ( std::string( optarg ) == "fixed64" ) opt.deposit = em2ds::species::deposit::fixed64;
             else ok = false;
+            break;
+        case 'k':
+            opt.push_block = std::atoi( optarg );
+            ok = opt.push_block == 256 || opt.push_block == 384 || opt.push_block == 512;
             break;
         case 's':
             silent = 1;
