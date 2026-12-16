@@ -235,111 +235,134 @@ void gather(
     }
 }
 
-template< class T2, class T1 >
-__global__
-void scatter( 
-    tiled2d_view<T1> tiles, 
-    T2 const * const __restrict__ d_in, const unsigned int in_stride_y
-){
-    unsigned const tx = blockIdx.x;
-    unsigned const ty = blockIdx.y;
-
-    T1 * const __restrict__ tdata = tiles.tile_data( tx, ty );
-
-    const auto tile_dims  = tiles.tile_dims;
-
-    const auto gix0 = tx * tile_dims.x;
-    const auto giy0 = ty * tile_dims.y;
-
-    const auto tile_stride_y = tiles.tile_ystride();
-
-    for( int i = gpu::block::thread_rank(); i < tile_dims.x * tile_dims.y; i+= gpu::block::num_threads() ) {
-        const auto ix = i % tile_dims.x;
-        const auto iy = i / tile_dims.x;
-        tdata[ iy * tile_stride_y + ix ] = 
-            d_in[ (giy0 + iy) * in_stride_y + (gix0 + ix) ];
-    }
-}
-
-template< class T2, class T1 >
-__global__
-void scatter( 
-    tiled2d_view<T1> tiles, 
-    T2 const * const __restrict__ d_in, const uint2 in_stride
-){
-    unsigned const tx = blockIdx.x;
-    unsigned const ty = blockIdx.y;
-
-    T1 * const __restrict__ tdata = tiles.tile_data( tx, ty );
-
-    const auto tile_dims  = tiles.tile_dims;
-
-    const auto gix0 = tx * tile_dims.x;
-    const auto giy0 = ty * tile_dims.y;
-
-    const auto tile_stride_y = tiles.tile_ystride();
-
-    for( int i = gpu::block::thread_rank(); i < tile_dims.x * tile_dims.y; i+= gpu::block::num_threads() ) {
-        const auto ix = i % tile_dims.x;
-        const auto iy = i / tile_dims.x;
-        tdata[ iy * tile_stride_y + ix ] = 
-            d_in[ (giy0 + iy) * in_stride.y + (gix0 + ix) * in_stride.x ];
-    }
-}
-
-template< class T3, class T2, class T1 >
-__global__
-void scatter( 
-    tiled2d_view<T1> tiles, 
-    T2 const * const __restrict__ d_in, unsigned int const in_stride_y, T3 const scale
-){
-    unsigned const tx = blockIdx.x;
-    unsigned const ty = blockIdx.y;
-
-    T1 * const __restrict__ tdata = tiles.tile_data( tx, ty );
-
-    const auto tile_dims  = tiles.tile_dims;
-
-    const auto gix0 = tx * tile_dims.x;
-    const auto giy0 = ty * tile_dims.y;
-
-    const auto tile_stride_y = tiles.tile_ystride();
-
-    for( int i = gpu::block::thread_rank(); i < tile_dims.x * tile_dims.y; i+= gpu::block::num_threads() ) {
-        const auto ix = i % tile_dims.x;
-        const auto iy = i / tile_dims.x;
-        tdata[ iy * tile_stride_y + ix ] = 
-            d_in[ (giy0 + iy) * in_stride_y + (gix0 + ix) ] * scale;
-    }
-}
-
-template< class T3, class T2, class T1 >
-__global__
-void scatter( 
-    tiled2d_view<T1> tiles, 
-    T2 const * const __restrict__ d_in, uint2 const in_stride, T3 const scale
-){
-    unsigned const tx = blockIdx.x;
-    unsigned const ty = blockIdx.y;
-
-    T1 * const __restrict__ tdata = tiles.tile_data( tx, ty );
-
-    const auto tile_dims  = tiles.tile_dims;
-
-    const auto gix0 = tx * tile_dims.x;
-    const auto giy0 = ty * tile_dims.y;
-
-    const auto tile_stride_y = tiles.tile_ystride();
-
-    for( int i = gpu::block::thread_rank(); i < tile_dims.x * tile_dims.y; i+= gpu::block::num_threads() ) {
-        const auto ix = i % tile_dims.x;
-        const auto iy = i / tile_dims.x;
-        tdata[ iy * tile_stride_y + ix ] = 
-            d_in[ (giy0 + iy) * in_stride.y + (gix0 + ix) * in_stride.x ] * scale;
-    }
-}
-
 namespace tiled2d {
+
+/**
+ * @brief Wraps a local grid coordinate along a direction
+ *
+ * @param c         (in/out) Coordinate
+ * @param n         Local grid size along the direction
+ * @param periodic  Local grid periodic along the direction
+ * @return          `true` if the (wrapped) coordinate is inside the local
+ *                  grid
+ */
+__device__ inline bool wrap_coord( int & c, int const n, int const periodic ) {
+    if ( c < 0 ) {
+        if ( ! periodic ) return false;
+        c += n;
+    } else if ( c >= n ) {
+        if ( ! periodic ) return false;
+        c -= n;
+    }
+    return true;
+}
+
+/**
+ * @brief Loops over all the cells of a tile buffer (guard cells included)
+ *        that map to a position inside the local grid, x varying fastest
+ *
+ * @details Calls f( offset, gx, gy ) for every cell of the tile buffer whose
+ *          local grid position (gx, gy) is inside the local grid. Along the
+ *          directions where the local grid is periodic (`periodic`),
+ *          positions outside the local grid are wrapped around; along the
+ *          other directions they are skipped. `offset` is the position of
+ *          the cell in the tile buffer. Must be called by all threads in the
+ *          block. 2D version of kernel::tiled3d::ext_for().
+ *
+ * @note Requires guard cells not larger than the local grid
+ *
+ * @param tiles     Tiled grid
+ * @param tile_idx  Tile index (x,y)
+ * @param periodic  Local grid periodic along x, y
+ * @param f         Function to call
+ */
+template< class T, class F >
+__device__ inline void ext_for( tiled2d_view<T> const & tiles, uint2 const tile_idx,
+    int2 const periodic, F f ) {
+
+    const uint2 ext = tiles.tile_ext_dims;
+    const int2 local_dims = make_int2(
+        tiles.local_ntiles.x * tiles.tile_dims.x,
+        tiles.local_ntiles.y * tiles.tile_dims.y );
+
+    // Local grid position of the first cell of the tile buffer (first guard cell)
+    const int2 start = make_int2(
+        static_cast<int>( tile_idx.x * tiles.tile_dims.x ) - static_cast<int>( tiles.gc.x.lower ),
+        static_cast<int>( tile_idx.y * tiles.tile_dims.y ) - static_cast<int>( tiles.gc.y.lower ) );
+
+    const unsigned int ystride = tiles.tile_ystride();
+    const unsigned int n = ext.x * ext.y;
+
+    for( unsigned int idx = gpu::block::thread_rank(); idx < n; idx += gpu::block::num_threads() ) {
+        const unsigned int j = idx / ext.x;
+        const unsigned int i = idx - j * ext.x;
+
+        int gx = start.x + static_cast<int>( i );
+        int gy = start.y + static_cast<int>( j );
+
+        if ( wrap_coord( gx, local_dims.x, periodic.x ) &&
+             wrap_coord( gy, local_dims.y, periodic.y ) ) {
+            f( j * ystride + i, gx, gy );
+        }
+    }
+}
+
+/**
+ * @brief Scatter values from a (strided) buffer into all local tiles,
+ *        including guard cells
+ *
+ * @details Guard cells inside the local grid, or along the directions where
+ *          the local grid is periodic (`periodic`), are also set (see
+ *          ext_for()); the other guard cells are not changed.
+ *
+ * @note Launch with grid( local_ntiles.x, local_ntiles.y )
+ */
+template< class T2, class T1 >
+__global__
+void scatter(
+    tiled2d_view<T1> tiles,
+    T2 const * const __restrict__ d_in, const uint2 in_stride, int2 const periodic
+){
+    const uint2 tile_idx = make_uint2( blockIdx.x, blockIdx.y );
+    T1 * const __restrict__ tbuf = tiles.tile_buffer( tile_idx );
+
+    ext_for( tiles, tile_idx, periodic,
+        [&]( unsigned int const off, int const gx, int const gy ) {
+            const size_t in_idx = gy * static_cast<size_t>( in_stride.y ) +
+                                  gx * static_cast<size_t>( in_stride.x );
+            tbuf[ off ] = d_in[ in_idx ];
+        }
+    );
+}
+
+/**
+ * @brief Scatter values from a (strided) buffer into all local tiles,
+ *        including guard cells, multiplying them by a scale factor
+ *
+ * @details Guard cells inside the local grid, or along the directions where
+ *          the local grid is periodic (`periodic`), are also set (see
+ *          ext_for()); the other guard cells are not changed.
+ *
+ * @note Launch with grid( local_ntiles.x, local_ntiles.y )
+ */
+template< class T3, class T2, class T1 >
+__global__
+void scatter(
+    tiled2d_view<T1> tiles,
+    T2 const * const __restrict__ d_in, const uint2 in_stride, int2 const periodic, T3 const scale
+){
+    const uint2 tile_idx = make_uint2( blockIdx.x, blockIdx.y );
+    T1 * const __restrict__ tbuf = tiles.tile_buffer( tile_idx );
+
+    ext_for( tiles, tile_idx, periodic,
+        [&]( unsigned int const off, int const gx, int const gy ) {
+            const size_t in_idx = gy * static_cast<size_t>( in_stride.y ) +
+                                  gx * static_cast<size_t>( in_stride.x );
+            tbuf[ off ] = d_in[ in_idx ] * scale;
+        }
+    );
+}
+
 
 /**
  * @brief Loops over the scalar components of the values in a box of a tile
@@ -1420,6 +1443,15 @@ class tiled2d {
      * The default behavior is consider that the input data is a contiguous
      * array of dimensions local_dims.y * local_dims.x. The stride parameter
      * can be used to specify different memory layouts.
+     *
+     * @note Guard cells inside the local grid, or along directions where the
+     *       local grid is periodic, are set directly from the input buffer
+     *       (kernel::tiled2d::scatter); the remaining ones are set by
+     *       scatter_gc(). The result is the same as setting the local values
+     *       and calling copy_to_gc().
+     *
+     * @warning Collective operation (updates guard cells), must be called by
+     *          all parallel nodes.
      * 
      * @tparam T2               Input buffer datatype
      * @param d_in              Input buffer
@@ -1441,21 +1473,10 @@ class tiled2d {
         dim3 block( 64 );
         dim3 grid( local_ntiles.x, local_ntiles.y );
 
-        if ( stride.x == 1 ) {
-            // Optimized version for x stride == 1
-            kernel::scatter <<< grid, block >>> (
-                view(), d_in, stride.y
-            );
-        } else {
-            // Arbitrary x stride
-            kernel::scatter <<< grid, block >>> (
-                view(), d_in, stride
-            );
+        kernel::tiled2d::scatter <<< grid, block >>> ( view(), d_in, stride, local_periodic );
 
-        }
-
-        // Update guard cell values
-        copy_to_gc();
+        // Update the remaining guard cells
+        scatter_gc();
 
         return local_dims.x * local_dims.y;
     }
@@ -1469,6 +1490,11 @@ class tiled2d {
      * can be used to specify different memory layouts.
      *
      * The operation T2 = T3 * T must be supported.
+     *
+     * @note Guard cells are set as in scatter( d_in, stride ).
+     *
+     * @warning Collective operation (updates guard cells), must be called by
+     *          all parallel nodes.
      * 
      * @tparam T2               Input buffer datatype
      * @tparam T3               Scale factor datatype
@@ -1493,20 +1519,10 @@ class tiled2d {
         dim3 block( 64 );
         dim3 grid( local_ntiles.x, local_ntiles.y );
 
-        if ( stride.x == 1 ) {
-            // Optimized version for x stride == 1
-            kernel::scatter <<< grid, block >>> (
-                view(), d_in, stride.y, scale
-            );
-        } else {
-            // Arbitrary x stride
-            kernel::scatter <<< grid, block >>> (
-                view(), d_in, stride, scale
-            );
-        }
+        kernel::tiled2d::scatter <<< grid, block >>> ( view(), d_in, stride, local_periodic, scale );
 
-        // Update guard cell values
-        copy_to_gc();
+        // Update the remaining guard cells
+        scatter_gc();
 
         return local_dims.x * local_dims.y;
     }
@@ -1739,6 +1755,47 @@ class tiled2d {
     };
 
     protected:
+
+    /**
+     * @brief Copies edge values to neighboring guard cells along the
+     *        directions split across parallel nodes only
+     *
+     * @note Used after setting all values inside the local grid, including
+     *       the guard cells inside the local grid or along local periodic
+     *       directions (e.g. kernel::tiled2d::scatter). Each pass covers the
+     *       full extent of the tile buffer along the other direction
+     *       (including guard cells set by the previous pass), so corner
+     *       guard cells are also set.
+     *
+     * @warning Collective operation, must be called by all parallel nodes.
+     */
+    void copy_to_gc_split() {
+        if ( part.dims.x > 1 ) copy_to_gc_dir<0>();
+        if ( part.dims.y > 1 ) copy_to_gc_dir<1>();
+    }
+
+    /**
+     * @brief Sets the guard cells not set by kernel::tiled2d::scatter, after
+     *        a scatter
+     *
+     * @note With global periodic boundaries along x and y, only the guard
+     *       cells along the directions split across parallel nodes are
+     *       missing (copy_to_gc_split()). Otherwise copy_to_gc() is used:
+     *       its local passes also copy the guard cells beyond a global
+     *       non-periodic edge (e.g. the y guard rows into the x guard cells
+     *       of the corners) from the neighboring tiles, which the scatter
+     *       kernel leaves unchanged (it only writes positions inside the
+     *       local grid).
+     *
+     * @warning Collective operation, must be called by all parallel nodes.
+     */
+    void scatter_gc() {
+        if ( part.periodic.x && part.periodic.y ) {
+            copy_to_gc_split();
+        } else {
+            copy_to_gc();
+        }
+    }
 
     // add_from_gc_x() / add_from_gc_y() are kept internal: a partial guard
     // cell reduction along a single direction leaves the tile corners

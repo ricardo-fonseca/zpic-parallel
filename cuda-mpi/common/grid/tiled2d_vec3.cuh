@@ -126,66 +126,43 @@ void gather(
     }
 }
 
+/**
+ * @brief Scatter the x, y, z components from (strided) buffers into all
+ *        local tiles, including guard cells, multiplying them by a scale
+ *        factor
+ *
+ * @details Guard cells inside the local grid, or along the directions where
+ *          the local grid is periodic (`periodic`), are also set (see
+ *          kernel::tiled2d::ext_for()); the other guard cells are not
+ *          changed.
+ *
+ * @note Launch with grid( local_ntiles.x, local_ntiles.y )
+ */
 template< typename S, typename T, typename V >
 __global__
-void scatter( 
-    const S * const __restrict__ in_x, 
-    const S * const __restrict__ in_y, 
-    const S * const __restrict__ in_z,
-    const T scale,
-    const unsigned int in_stride_y,
-    tiled2d_view<V> tiles) {
-
-    unsigned const tx = blockIdx.x;
-    unsigned const ty = blockIdx.y;
-    V * const __restrict__ tdata = tiles.tile_data( tx, ty );
-
-    const auto tile_dims  =tiles.tile_dims;
-    const auto gix0 = tx * tile_dims.x;
-    const auto giy0 = ty * tile_dims.y;
-    const auto tile_stride_y = tiles.tile_ystride();
-
-    for( int i = gpu::block::thread_rank(); i < tile_dims.x * tile_dims.y; i+= gpu::block::num_threads() ) {
-        const auto ix = i % tile_dims.x;
-        const auto iy = i / tile_dims.x;
-
-        V val;
-        val.x = in_x[ (giy0 + iy) * in_stride_y + (gix0 + ix) ] * scale;
-        val.y = in_y[ (giy0 + iy) * in_stride_y + (gix0 + ix) ] * scale;
-        val.z = in_z[ (giy0 + iy) * in_stride_y + (gix0 + ix) ] * scale;
-        tdata[ iy * tile_stride_y + ix ] = val;
-    }
-}
-
-template< typename S, typename T, typename V >
-__global__
-void scatter( 
-    const S * const __restrict__ in_x, 
-    const S * const __restrict__ in_y, 
+void scatter(
+    const S * const __restrict__ in_x,
+    const S * const __restrict__ in_y,
     const S * const __restrict__ in_z,
     const T scale,
     const uint2 in_stride,
+    int2 const periodic,
     tiled2d_view<V> tiles) {
 
-    unsigned const tx = blockIdx.x;
-    unsigned const ty = blockIdx.y;
-    V * const __restrict__ tdata = tiles.tile_data( tx, ty );
+    const uint2 tile_idx = make_uint2( blockIdx.x, blockIdx.y );
+    V * const __restrict__ tbuf = tiles.tile_buffer( tile_idx );
 
-    const auto tile_dims  =tiles.tile_dims;
-    const auto gix0 = tx * tile_dims.x;
-    const auto giy0 = ty * tile_dims.y;
-    const auto tile_stride_y = tiles.tile_ystride();
-
-    for( int i = gpu::block::thread_rank(); i < tile_dims.x * tile_dims.y; i+= gpu::block::num_threads() ) {
-        const auto ix = i % tile_dims.x;
-        const auto iy = i / tile_dims.x;
-
-        V val;
-        val.x = in_x[ (giy0 + iy) * in_stride.y + (gix0 + ix) * in_stride.x ] * scale;
-        val.y = in_y[ (giy0 + iy) * in_stride.y + (gix0 + ix) * in_stride.x ] * scale;
-        val.z = in_z[ (giy0 + iy) * in_stride.y + (gix0 + ix) * in_stride.x ] * scale;
-        tdata[ iy * tile_stride_y + ix ] = val;
-    }
+    kernel::tiled2d::ext_for( tiles, tile_idx, periodic,
+        [&]( unsigned int const off, int const gx, int const gy ) {
+            const size_t in_idx = gy * static_cast<size_t>( in_stride.y ) +
+                                  gx * static_cast<size_t>( in_stride.x );
+            V val;
+            val.x = in_x[ in_idx ] * scale;
+            val.y = in_y[ in_idx ] * scale;
+            val.z = in_z[ in_idx ] * scale;
+            tbuf[ off ] = val;
+        }
+    );
 }
 
 } // tiled2d_vec3 namespace
@@ -204,6 +181,7 @@ class tiled2d_vec3 : public grid::tiled2d< vec3<S> >
     using grid::tiled2d< V > :: d_buffer;
 
     using grid::tiled2d< V > :: initialize;
+    using grid::tiled2d< V > :: scatter_gc;
 
     public:
 
@@ -352,6 +330,12 @@ class tiled2d_vec3 : public grid::tiled2d< vec3<S> >
 
     /**
      * @brief Scatter data into the tile grid and update guard cell values
+     *
+     * @note Guard cells are set as in tiled2d::scatter(): directly from the
+     *       input buffers where possible, then tiled2d::scatter_gc()
+     *
+     * @warning Collective operation (updates guard cells), must be called by
+     *          all parallel nodes.
      * 
      * @tparam S2               Input buffer datatype
      * @tparam S3               Scale factor datatype
@@ -382,17 +366,11 @@ class tiled2d_vec3 : public grid::tiled2d< vec3<S> >
         dim3 block( 64 );
         dim3 grid( local_ntiles.x, local_ntiles.y );
 
-        if ( stride.x == 1 ) {
-            kernel::tiled2d_vec3::scatter <<< grid, block >>> 
-                ( in_x, in_y, in_z, scale, stride.y, view() );
-        } else {
-            // Arbitrary x stride
-            kernel::tiled2d_vec3::scatter <<< grid, block >>> 
-                ( in_x, in_y, in_z, scale, stride, view() );
-        }
+        kernel::tiled2d_vec3::scatter <<< grid, block >>>
+            ( in_x, in_y, in_z, scale, stride, local_periodic, view() );
 
-        // Update guard cell values
-        copy_to_gc();
+        // Update the remaining guard cells
+        scatter_gc();
 
         return local_dims.x * local_dims.y;
     }

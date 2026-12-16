@@ -861,6 +861,77 @@ int test_species_tiles() {
 }
 
 /**
+ * @brief Checks that every cell of every tile buffer of a vector grid (guard
+ *        cells included) holds the value of the (periodic) global cell it
+ *        maps to
+ *
+ * @return Number of mismatched values (local)
+ */
+size_t check_gc( grid::tiled2d_vec3<float> & g, MPI_Comm comm ) {
+    auto const glob = gather_global( g, comm );
+    uint2 const G = g.get_global_dims();
+    auto v = g.view();
+    std::vector<float3> h( v.buffer_size() );
+    gpu::device::memcpy_tohost( h.data(), v.d_buffer, h.size() );
+    uint2 const ext = v.tile_ext_dims;
+    size_t bad = 0;
+    for( unsigned ty = 0; ty < v.local_ntiles.y; ty++ )
+    for( unsigned tx = 0; tx < v.local_ntiles.x; tx++ ) {
+        size_t const t0 = ( static_cast<size_t>( ty ) * v.local_ntiles.x + tx ) * v.tile_vol;
+        int const ox = ( v.local_tile_start.x + tx ) * v.tile_dims.x - v.gc.x.lower;
+        int const oy = ( v.local_tile_start.y + ty ) * v.tile_dims.y - v.gc.y.lower;
+        for( unsigned j = 0; j < ext.y; j++ ) for( unsigned i = 0; i < ext.x; i++ ) {
+            int const gi = ( ( ox + (int) i ) % (int) G.x + (int) G.x ) % (int) G.x;
+            int const gj = ( ( oy + (int) j ) % (int) G.y + (int) G.y ) % (int) G.y;
+            float3 const val = h[ t0 + j * ext.x + i ];
+            size_t const k = 3 * ( (size_t) gj * G.x + gi );
+            bad += ( val.x != (float) glob[k] ) + ( val.y != (float) glob[k+1] ) + ( val.z != (float) glob[k+2] );
+        }
+    }
+    return bad;
+}
+
+/**
+ * @brief Tests the guard cells of the E and B fields after the field advance
+ *
+ * @details The fields are set by the inverse FFT, which scatters the values
+ *          into the tile buffers, guard cells included (tiled2d_vec3::
+ *          scatter(), guard cells along y set with messages for P > 1). After
+ *          each of a few iterations of a thermal plasma (non-zero fields
+ *          everywhere), every cell of every tile buffer of E and B must hold
+ *          the value of the (periodic) global cell it maps to.
+ */
+int test_field_gc() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint2  const pdims     = test_partition();
+    uint2  const tile_dims = make_uint2( 4, 4 );
+    uint2  const ntiles    = make_uint2( 4, 2 * pdims.y );
+    uint2  const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const dx        = make_float2( 0.2f, 0.25f );
+    float2 const box       = make_float2( gdims.x * dx.x, gdims.y * dx.y );
+    float  const dt        = 0.9f * em2ds::courant( dx );
+
+    em2ds::simulation sim( ntiles, tile_dims, box, dt, pdims );
+    em2ds::species elec( "electrons", -1.0f, make_uint2( 2, 2 ) );
+    elec.set_udist( em2ds::udist::thermal( make_float3( 0.3, 0.3, 0.3 ) ) );
+    sim.add_species( elec );
+
+    size_t bad[2] = { 0, 0 };
+    for( int it = 0; it < 4; it++ ) {
+        sim.advance();
+        bad[0] += check_gc( * sim.emf.E, sim.parallel.get_comm() );
+        bad[1] += check_gc( * sim.emf.B, sim.parallel.get_comm() );
+        nconfig++;
+    }
+    CHECK( bad[0] == 0, "%zu E values in the tile buffers differ from the global field", bad[0] );
+    CHECK( bad[1] == 0, "%zu B values in the tile buffers differ from the global field", bad[1] );
+
+    return test_result( __func__, nconfig );
+}
+
+/**
  * @brief Tests the energy diagnostic (simulation::advance( true ),
  *        simulation::get_energy())
  *
@@ -997,6 +1068,7 @@ int main( int argc, char *argv[] ) {
     errors += test_push();
     errors += test_tile_exit();
     errors += test_species_tiles();
+    errors += test_field_gc();
     errors += test_energy();
 
     if ( mpi::root() ) {
