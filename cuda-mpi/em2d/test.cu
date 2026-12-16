@@ -38,6 +38,7 @@
 #include "filter.hpp"
 #include "laser.hpp"
 #include "current.hpp"
+#include "part2d/particles.hpp"
 #include "species.hpp"
 #include "em2d.hpp"
 
@@ -613,6 +614,725 @@ int test_tiled2d() {
             c.tile_dims = l.dims;
             c.gc        = l.gc;
             test_tiled2d_config( c );
+            nconfig++;
+        }
+    });
+
+    return test_result( __func__, nconfig );
+}
+
+// -----------------------------------------------------------------------------
+// Particles: tile counts and tile sort
+// -----------------------------------------------------------------------------
+
+/**
+ * @brief Integer hash (lowbias32), used to generate test particle data
+ */
+__host__ __device__
+uint32_t hash32( uint32_t x ) {
+    x ^= x >> 16; x *= 0x7feb352dU;
+    x ^= x >> 15; x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return x;
+}
+
+/**
+ * @brief Number of test particles in global tile `gtid`
+ *
+ * @note Some tiles are empty and some have more particles than a warp
+ */
+int test_tile_np( int const gtid ) {
+    uint32_t const h = hash32( 2 * gtid + 1 );
+    if ( h % 5 == 0 ) return 0;
+    if ( ( h >> 4 ) % 6 == 0 ) return 40 + ( h >> 8 ) % 100;
+    return 1 + ( h >> 8 ) % 24;
+}
+
+/**
+ * @brief Test particle `j` of global tile `gtid`
+ *
+ * @note About 7/16 of the particles have moved out of the tile (cell index
+ *       -1 or tile_dims along some direction), so that all 9 directions
+ *       occur. u holds a unique particle id (u.x), the global tile id (u.y)
+ *       and `j` (u.z)
+ */
+part2d::particle_t test_particle( int const gtid, int const j, uint2 const tile_dims ) {
+    uint32_t const h0 = hash32( 0x9e3779b9U * ( gtid + 1 ) + 3 * j );
+    uint32_t const h1 = hash32( h0 ^ 0x5bd1e995U );
+    auto coord = [&]( uint32_t h, unsigned n ) -> int {
+        // ~ 1/4 of the particles leave the tile along each direction
+        if ( h & 3 ) return h % n;
+        return ( h & 4 ) ? int(n) : -1;
+    };
+    part2d::particle_t p;
+    p.ix = make_int2( coord( h0, tile_dims.x ), coord( h1, tile_dims.y ) );
+    p.x  = make_float2( ( ( h0 >> 20 ) & 0xff ) / 256.f - 0.5f,
+                        ( ( h1 >> 20 ) & 0xff ) / 256.f - 0.5f );
+    p.u  = make_float3( float( gtid * 1024 + j ), float( gtid ), float( j ) );
+    return p;
+}
+
+/**
+ * @brief Expected edge tile layout (independent of part_tiles2d.cuh)
+ *
+ * @note Edge tiles are grouped by direction (dir = (dy+1)*3 + (dx+1), local
+ *       direction 4 excluded) and indexed by the tile coordinate along the
+ *       direction with no shift (corners have a single tile)
+ */
+struct test_edge_layout {
+    int start[9];
+    int size[9];
+    int total;
+    int2 n;
+
+    test_edge_layout( uint2 const ntiles ) : n( make_int2( ntiles.x, ntiles.y ) ) {
+        total = 0;
+        for( int dir = 0; dir < 9; dir++ ) {
+            int const d[2] = { dir % 3 - 1, dir / 3 - 1 };
+            int sz = 1;
+            if ( d[0] == 0 ) sz *= n.x;
+            if ( d[1] == 0 ) sz *= n.y;
+            if ( dir == 4 ) sz = 0;
+            start[dir] = total; size[dir] = sz; total += sz;
+        }
+    }
+
+    /// @brief Edge tile index (relative to the first edge tile) for local tile coordinates c and node shift s
+    int index( int2 const c, int2 const s ) const {
+        int const dir = ( s.y + 1 ) * 3 + ( s.x + 1 );
+        int k = 0;
+        if ( s.x == 0 ) k = c.x;
+        if ( s.y == 0 ) k = c.y;
+        return start[ dir ] + k;
+    }
+};
+
+/**
+ * @brief Global tile ownership (all nodes)
+ */
+struct test_tile_owner {
+    std::vector<int> all_info;      // per rank: local tile start (x,y), local ntiles (x,y)
+    std::vector<int> owner, owner_lid;
+    std::vector<int2> owner_lc;
+    int gn[2];
+
+    test_tile_owner( mpi::cart2d & parallel, uint2 const global_ntiles, uint2 & lnt, uint2 & lstart ) {
+        int const size = parallel.get_size();
+        parallel.grid_local( global_ntiles, lnt, lstart );
+        all_info.resize( 4 * size );
+        int const info[4] = { (int) lstart.x, (int) lstart.y, (int) lnt.x, (int) lnt.y };
+        MPI_Allgather( info, 4, MPI_INT, all_info.data(), 4, MPI_INT, parallel.get_comm() );
+
+        gn[0] = global_ntiles.x; gn[1] = global_ntiles.y;
+        int const G = gn[0] * gn[1];
+        owner.resize( G ); owner_lid.resize( G ); owner_lc.resize( G );
+        for( int r = 0; r < size; r++ ) {
+            int const * in = &all_info[ 4 * r ];
+            for( int j = 0; j < in[3]; j++ ) for( int i = 0; i < in[2]; i++ ) {
+                int const t = gtid( make_int2( in[0] + i, in[1] + j ) );
+                owner[t] = r;
+                owner_lc[t] = make_int2( i, j );
+                owner_lid[t] = j * in[2] + i;
+            }
+        }
+    }
+
+    int gtid( int2 const g ) const { return g.y * gn[0] + g.x; }
+    /// @brief Local number of tiles of rank r along axis a
+    int lnt( int const r, int const a ) const { return all_info[ 4 * r + 2 + a ]; }
+};
+
+/**
+ * @brief Tests the first stage of the 2D tile sort for a single configuration
+ *
+ * @details Fills a particle buffer with deterministic test data, runs
+ *          bnd_check(), particle_sort::exchange_np() and update_tile_info()
+ *          and checks all the results against a (global) host calculation:
+ *
+ *          + sort.npt, sort.nidx, sort.idx (particles leaving each tile)
+ *          + sort.new_np (local and edge tiles)
+ *          + number of particles per outgoing / incoming message
+ *          + tile offsets of the sorted buffer (with and without extra space)
+ *            i.e. the final number of particles in each local tile, which
+ *            is computed from the global tile ownership only
+ *          + local_np(), global_np(), tile_np_max() and validate()
+ */
+void test_part_counts_config( uint2 const pdims, int2 const pperiodic, int2 const periodic,
+    uint2 const global_ntiles, uint2 const tile_dims ) {
+
+    mpi::cart2d parallel( pdims, pperiodic );
+    int const rank = parallel.get_rank();
+
+    uint2 lnt, lstart;
+    test_tile_owner const own( parallel, global_ntiles, lnt, lstart );
+    int const G = global_ntiles.x * global_ntiles.y;
+
+    int const nlocal = lnt.x * lnt.y;
+    test_edge_layout const edge( lnt );
+    int const nall = nlocal + edge.total;
+
+    CHECK( part2d::local_tiles( lnt ) == nlocal, "local_tiles" );
+    CHECK( part2d::msg_tiles( lnt ) == edge.total, "msg_tiles %d, expected %d", part2d::msg_tiles( lnt ), edge.total );
+    for( int dir = 0; dir < 9; dir++ ) {
+        int2 const n = make_int2( lnt.x, lnt.y );
+        CHECK( part2d::edge_ntiles( dir, n ) == edge.size[dir], "edge_ntiles( %d )", dir );
+        CHECK( part2d::edge_tile_start( dir, n ) == edge.start[dir], "edge_tile_start( %d )", dir );
+    }
+
+    // Local particle data
+    std::vector<int> h_np( nall, 0 ), h_off( nall, 0 );
+    std::vector< part2d::particle_t > h_part;
+    for( int lid = 0; lid < nlocal; lid++ ) {
+        int const t = own.gtid( make_int2( lstart.x + lid % lnt.x, lstart.y + lid / lnt.x ) );
+        h_off[lid] = h_part.size();
+        h_np[lid]  = test_tile_np( t );
+        for( int j = 0; j < h_np[lid]; j++ ) h_part.push_back( test_particle( t, j, tile_dims ) );
+    }
+    int const np_local = h_part.size();
+    for( int i = nlocal; i < nall; i++ ) h_off[i] = np_local;
+
+    // Expected values
+    std::vector<int> exp_npt( 9 * nlocal, 0 ), exp_nidx( nlocal, 0 );
+    std::vector< std::vector<int> > exp_idx( nlocal );
+    std::vector<int> exp_new_np( nall, 0 );     // particles from this node only
+    std::vector<int> exp_final( nlocal, 0 );    // particles from all nodes
+    int exp_send[9] = {0}, exp_recv[9] = {0};
+    int exp_max = 0;
+    uint64_t exp_global = 0;
+
+    int const gn[2]  = { (int) global_ntiles.x, (int) global_ntiles.y };
+    int const pd[2]  = { (int) pdims.x, (int) pdims.y };
+    int const per[2] = { periodic.x, periodic.y };
+    int const td[2]  = { (int) tile_dims.x, (int) tile_dims.y };
+
+    for( int t = 0; t < G; t++ ) {
+        int const g[2] = { t % gn[0], t / gn[0] };
+        int const o = own.owner[t];
+        int const np = test_tile_np( t );
+        exp_global += np;
+        if ( o == rank && np > exp_max ) exp_max = np;
+
+        for( int j = 0; j < np; j++ ) {
+            part2d::particle_t const p = test_particle( t, j, tile_dims );
+            int const ix[2] = { p.ix.x, p.ix.y };
+            int s[2], dg[2];
+            bool dropped = false;
+            for( int a = 0; a < 2; a++ ) {
+                s[a] = ( ix[a] >= td[a] ) - ( ix[a] < 0 );
+                dg[a] = g[a] + s[a];
+                if ( dg[a] < 0 || dg[a] >= gn[a] ) {
+                    if ( per[a] ) dg[a] = ( dg[a] + gn[a] ) % gn[a];
+                    else dropped = true;
+                }
+            }
+            int const dir = ( s[1] + 1 ) * 3 + ( s[0] + 1 );
+
+            if ( o == rank ) {
+                int const lid = own.owner_lid[t];
+                exp_npt[ 9 * lid + dir ]++;
+                if ( dir != 4 ) { exp_nidx[lid]++; exp_idx[lid].push_back( j ); }
+            }
+            if ( dropped ) continue;
+
+            int const dt = own.gtid( make_int2( dg[0], dg[1] ) );
+            if ( own.owner[dt] == rank ) exp_final[ own.owner_lid[dt] ]++;
+
+            if ( o == rank ) {
+                if ( own.owner[dt] == rank ) {
+                    exp_new_np[ own.owner_lid[dt] ]++;
+                } else {
+                    // Node shift and local coordinates (on the source node)
+                    int const c[2] = { own.owner_lc[t].x, own.owner_lc[t].y };
+                    int rs[2], dc[2];
+                    for( int a = 0; a < 2; a++ ) {
+                        int const n = own.lnt( o, a );
+                        dc[a] = c[a] + s[a];
+                        if ( pd[a] == 1 ) { dc[a] = ( dc[a] + n ) % n; rs[a] = 0; }
+                        else rs[a] = ( dc[a] >= n ) - ( dc[a] < 0 );
+                    }
+                    int const rdir = ( rs[1] + 1 ) * 3 + ( rs[0] + 1 );
+                    CHECK( rdir != 4, "particle leaving node with no node shift" );
+                    exp_new_np[ nlocal + edge.index( make_int2( dc[0], dc[1] ), make_int2( rs[0], rs[1] ) ) ]++;
+                    exp_send[ rdir ]++;
+                }
+            } else if ( own.owner[dt] == rank ) {
+                // Incoming particle, direction seen from the destination node
+                int const c[2] = { own.owner_lc[dt].x, own.owner_lc[dt].y };
+                int rs[2];
+                for( int a = 0; a < 2; a++ ) {
+                    int const n = own.lnt( rank, a );
+                    int const sc = c[a] - s[a];
+                    rs[a] = ( pd[a] == 1 ) ? 0 : ( sc >= n ) - ( sc < 0 );
+                }
+                exp_recv[ ( rs[1] + 1 ) * 3 + ( rs[0] + 1 ) ]++;
+            }
+        }
+    }
+
+    // Particle buffer
+    uint32_t const max_part = np_local + 64;
+    part2d::particles part( global_ntiles, tile_dims, max_part, parallel, periodic );
+    CHECK( part.get_local_ntiles() == lnt, "local ntiles" );
+    CHECK( part.get_local_tile_start() == lstart, "local tile start" );
+
+    {
+        auto v = part.view();
+        std::vector<int2> h_ix( np_local );
+        std::vector<float2> h_x( np_local );
+        std::vector<float3> h_u( np_local );
+        for( int i = 0; i < np_local; i++ ) { h_ix[i] = h_part[i].ix; h_x[i] = h_part[i].x; h_u[i] = h_part[i].u; }
+        if ( np_local > 0 ) {
+            gpu::host::memcpy_todevice( v.ix, h_ix.data(), np_local );
+            gpu::host::memcpy_todevice( v.x,  h_x.data(),  np_local );
+            gpu::host::memcpy_todevice( v.u,  h_u.data(),  np_local );
+        }
+        gpu::host::memcpy_todevice( v.tile_np, h_np.data(), nall );
+        gpu::host::memcpy_todevice( v.tile_offset, h_off.data(), nall );
+    }
+
+    // Local boundaries
+    {
+        auto const bnd = part.get_local_bnd();
+        int2 const c = parallel.get_coords();
+        int const cc[2] = { c.x, c.y };
+        part2d::bnd_t::type const lo[2] = { bnd.x.lower, bnd.y.lower };
+        part2d::bnd_t::type const up[2] = { bnd.x.upper, bnd.y.upper };
+        for( int a = 0; a < 2; a++ ) {
+            part2d::bnd_t::type el, eu;
+            if ( pd[a] == 1 ) {
+                el = eu = per[a] ? part2d::bnd_t::periodic : part2d::bnd_t::none;
+            } else {
+                el = ( per[a] || cc[a] > 0 ) ? part2d::bnd_t::comm : part2d::bnd_t::none;
+                eu = ( per[a] || cc[a] < pd[a] - 1 ) ? part2d::bnd_t::comm : part2d::bnd_t::none;
+            }
+            CHECK( lo[a] == el && up[a] == eu, "local_bnd axis %d: (%d,%d), expected (%d,%d)", a, lo[a], up[a], el, eu );
+        }
+    }
+
+    CHECK( part.local_np() == (uint32_t) np_local, "local_np() = %u, expected %d", part.local_np(), np_local );
+    {
+        uint64_t const gnp = part.global_np( true );
+        CHECK( gnp == exp_global, "global_np( true ) = %lu, expected %lu", (unsigned long) gnp, (unsigned long) exp_global );
+    }
+    CHECK( part.tile_np_max() == (uint32_t) exp_max, "tile_np_max() = %u, expected %d", part.tile_np_max(), exp_max );
+    // validate() prints a message on every node, so only run it once
+    static bool validated = false;
+    if ( ! validated ) { part.validate( "test_part_counts", 1 ); validated = true; }
+
+    // Sort
+    part2d::particle_sort sort( lnt, max_part, parallel, periodic );
+    for( int dir = 0; dir < 9; dir++ ) {
+        int sx, sy;
+        part2d::edge_shift_dir( dir, sx, sy );
+        CHECK( part2d::edge_dir_shift( sx, sy ) == dir, "edge_dir_shift / edge_shift_dir" );
+    }
+
+    sort.reset();
+    part2d::bnd_check( part.view(), sort.view(), part.get_local_bnd() );
+    sort.exchange_np();
+
+    // Check bnd_check() / exchange_np() results
+    {
+        auto sv = sort.view();
+        std::vector<int> h_npt( 9 * nlocal ), h_nidx( nlocal ), h_new_np( nall ), h_idx( np_local + 1 );
+        gpu::device::memcpy_tohost( h_npt.data(), sv.npt, 9 * nlocal );
+        gpu::device::memcpy_tohost( h_nidx.data(), sv.nidx, nlocal );
+        gpu::device::memcpy_tohost( h_new_np.data(), sv.new_np, nall );
+        if ( np_local > 0 ) gpu::device::memcpy_tohost( h_idx.data(), sv.idx, np_local );
+
+        int bad_npt = 0, bad_idx = 0, bad_new = 0;
+        for( int i = 0; i < 9 * nlocal; i++ ) bad_npt += ( h_npt[i] != exp_npt[i] );
+        for( int lid = 0; lid < nlocal; lid++ ) {
+            if ( h_nidx[lid] != exp_nidx[lid] ) { bad_idx++; continue; }
+            std::vector<int> got( &h_idx[ h_off[lid] ], &h_idx[ h_off[lid] ] + h_nidx[lid] );
+            std::sort( got.begin(), got.end() );
+            bad_idx += ( got != exp_idx[lid] );
+        }
+        for( int i = 0; i < nall; i++ ) bad_new += ( h_new_np[i] != exp_new_np[i] );
+        CHECK( bad_npt == 0, "npt: %d wrong values", bad_npt );
+        CHECK( bad_idx == 0, "nidx / idx: %d wrong tiles", bad_idx );
+        CHECK( bad_new == 0, "new_np: %d wrong values", bad_new );
+
+        int h_send[9], h_recv[9];
+        gpu::device::memcpy_tohost( h_send, sort.send.d_msg_np, 9 );
+        gpu::device::memcpy_tohost( h_recv, sort.recv.d_msg_np, 9 );
+        for( int dir = 0; dir < 9; dir++ ) {
+            CHECK( h_send[dir] == exp_send[dir], "send msg_np[%d] = %d, expected %d", dir, h_send[dir], exp_send[dir] );
+            CHECK( h_recv[dir] == exp_recv[dir], "recv msg_np[%d] = %d, expected %d", dir, h_recv[dir], exp_recv[dir] );
+        }
+    }
+
+    // Check update_tile_info(), without and with extra space
+    part2d::particles tmp( global_ntiles, tile_dims, max_part, parallel, periodic );
+    int * d_extra = gpu::device::malloc<int>( nlocal );
+    gpu::device::var<uint32_t> dev_np;
+    std::vector<int> h_extra( nlocal );
+    for( int i = 0; i < nlocal; i++ ) h_extra[i] = ( 7 * i + rank ) % 5;
+    gpu::host::memcpy_todevice( d_extra, h_extra.data(), nlocal );
+
+    for( int use_extra = 0; use_extra < 2; use_extra++ ) {
+        // Make sure tile_np is overwritten
+        gpu::device::set( tmp.get_tile_np(), nall, -1 );
+
+        size_t scan_bytes;
+        void * scan_tmp = tmp.get_scan_tmp( scan_bytes );
+        uint32_t const total = part2d::update_tile_info( tmp.view(), sort, dev_np, scan_tmp, scan_bytes, use_extra ? d_extra : nullptr );
+
+        std::vector<int> exp_off( nall );
+        int sum = 0;
+        for( int i = 0; i < nall; i++ ) {
+            exp_off[i] = sum;
+            sum += ( i < nlocal ) ? exp_final[i] + ( use_extra ? h_extra[i] : 0 ) : exp_new_np[i];
+        }
+
+        std::vector<int> off( nall ), np( nall );
+        gpu::device::memcpy_tohost( off.data(), tmp.get_tile_offset(), nall );
+        gpu::device::memcpy_tohost( np.data(), tmp.get_tile_np(), nall );
+
+        int bad_off = 0, bad_np = 0;
+        for( int i = 0; i < nall; i++ ) { bad_off += ( off[i] != exp_off[i] ); bad_np += ( np[i] != 0 ); }
+        CHECK( total == (uint32_t) sum, "update_tile_info() total = %u, expected %d (extra = %d)", total, sum, use_extra );
+        CHECK( bad_off == 0, "tile_offset: %d wrong values (extra = %d)", bad_off, use_extra );
+        CHECK( bad_np == 0, "tile_np not zeroed: %d values (extra = %d)", bad_np, use_extra );
+    }
+
+    // Particle conservation: final count + dropped == global total
+    {
+        uint64_t fin = 0;
+        for( auto v : exp_final ) fin += v;
+        MPI_Allreduce( MPI_IN_PLACE, &fin, 1, MPI_UINT64_T, MPI_SUM, parallel.get_comm() );
+        if ( periodic.x && periodic.y )
+            CHECK( fin == exp_global, "particles not conserved (%lu, %lu)", (unsigned long) fin, (unsigned long) exp_global );
+    }
+
+    gpu::device::free( d_extra );
+}
+
+/**
+ * @brief Tests the first stage of the 2D tile sort (bnd_check(),
+ *        exchange_np(), update_tile_info()) on all partitions and periodic
+ *        boundaries
+ *
+ * @note  Also tests non-periodic particle boundaries on a periodic
+ *        partition (moving window) and tile grids with a single tile per
+ *        node along y
+ */
+int test_part_counts() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint2 const tile_dims = make_uint2( 3, 2 );
+
+    for_all_partitions( [&]( uint2 const dims ) {
+        for( int p = 0; p < 4; p++ ) for( int q = 0; q < 2; q++ ) for( int g = 0; g < 2; g++ ) {
+            int2 const per  = make_int2( p & 1, (p >> 1) & 1 );
+            int2 const pper = q ? make_int2( 1, 1 ) : per;
+            uint2 const ntiles = g ? make_uint2( 2 * dims.x + 1, dims.y ) :
+                                     make_uint2( dims.x + 2, dims.y + 1 );
+            test_part_counts_config( dims, pper, per, ntiles, tile_dims );
+            nconfig++;
+        }
+    });
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief New cell index of particle `id` for test iteration `iter`
+ *
+ * @note About 7/16 of the particles leave their tile, in all 9 directions
+ */
+__host__ __device__
+int2 test_move_ix( int const id, int const iter, uint2 const tile_dims ) {
+    uint32_t const h0 = hash32( 0x85ebca6bU * ( id + 1 ) + 0xc2b2ae35U * iter );
+    uint32_t const h1 = hash32( h0 ^ 0x27d4eb2fU );
+    auto coord = [&]( uint32_t h, unsigned n ) -> int {
+        if ( h & 3 ) return h % n;
+        return ( h & 4 ) ? int(n) : -1;
+    };
+    return make_int2( coord( h0, tile_dims.x ), coord( h1, tile_dims.y ) );
+}
+
+namespace kernel {
+
+/**
+ * @brief Moves all particles to a new cell (see test_move_ix())
+ *
+ * @note Launch with grid( local tiles )
+ */
+__global__
+void test_move( part2d::particles_view part, int const iter ) {
+    const int tile_id = blockIdx.x;
+    const int offset  = part.tile_offset[ tile_id ];
+    const int np      = part.tile_np[ tile_id ];
+    for( int i = gpu::block::thread_rank(); i < np; i += gpu::block::num_threads() ) {
+        part2d::particle_t p = part.load( offset + i );
+        p.ix = test_move_ix( (int) p.u.x, iter, part.tile_dims );
+        part.store( offset + i, p );
+    }
+}
+
+} // namespace kernel
+
+/**
+ * @brief Test particle state (host model)
+ */
+struct test_part {
+    int2 g;             // global tile
+    int2 ix;            // cell inside tile
+    part2d::particle_t p;
+    bool alive;
+};
+
+/**
+ * @brief Reads the particles of one tile of a particle buffer (host)
+ *
+ * @return Particles sorted by id (u.x)
+ */
+std::vector< part2d::particle_t > test_read_tile( part2d::particles & part, int const tid ) {
+    int np, off;
+    gpu::device::memcpy_tohost( &np,  &part.get_tile_np()[ tid ], 1 );
+    gpu::device::memcpy_tohost( &off, &part.get_tile_offset()[ tid ], 1 );
+    std::vector< part2d::particle_t > out( np );
+    if ( np > 0 ) {
+        auto v = part.view();
+        std::vector<int2> ix( np );
+        std::vector<float2> x( np );
+        std::vector<float3> u( np );
+        gpu::device::memcpy_tohost( ix.data(), &v.ix[ off ], np );
+        gpu::device::memcpy_tohost( x.data(),  &v.x[ off ], np );
+        gpu::device::memcpy_tohost( u.data(),  &v.u[ off ], np );
+        for( int i = 0; i < np; i++ ) out[i] = { ix[i], x[i], u[i] };
+        std::sort( out.begin(), out.end(), []( auto const & a, auto const & b ) { return a.u.x < b.u.x; } );
+    }
+    return out;
+}
+
+/**
+ * @brief Compares two (sorted) lists of particles, returns true if equal
+ */
+bool test_same( std::vector< part2d::particle_t > const & a, std::vector< part2d::particle_t > const & b ) {
+    if ( a.size() != b.size() ) return false;
+    for( size_t i = 0; i < a.size(); i++ ) {
+        if ( a[i].ix.x != b[i].ix.x || a[i].ix.y != b[i].ix.y ) return false;
+        if ( memcmp( &a[i].x, &b[i].x, sizeof(float2) ) || memcmp( &a[i].u, &b[i].u, sizeof(float3) ) ) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Tests particles::tile_sort() for a single configuration
+ *
+ * @details Runs several sort iterations, moving all particles to a new cell
+ *          (in a neighboring tile for about half of them) before each one,
+ *          and alternating between the copy_out() / copy_in() path and the
+ *          copy_sorted() path (forced by requesting more extra space than
+ *          the buffer can hold). After each sort, checks against a host model
+ *          of all particles:
+ *
+ *          + the contents of every local tile (all particle data), and that
+ *            the tiles are packed with the requested extra space
+ *          + the contents of the edge tiles (particles leaving the node,
+ *            as sent to the neighbors)
+ *          + which sort path was taken
+ *          + the global number of particles
+ *
+ *          Particles leaving a node must arrive at the correct tile of the
+ *          destination node (up to 8 neighbors), with all their data.
+ */
+void test_tile_sort_config( uint2 const pdims, int2 const pperiodic, int2 const periodic,
+    uint2 const global_ntiles, uint2 const tile_dims, bool const small_tmp ) {
+
+    mpi::cart2d parallel( pdims, pperiodic );
+    int const rank = parallel.get_rank();
+
+    uint2 lnt, lstart;
+    test_tile_owner const own( parallel, global_ntiles, lnt, lstart );
+    int const G = global_ntiles.x * global_ntiles.y;
+    int const gn[2]  = { (int) global_ntiles.x, (int) global_ntiles.y };
+    int const pd[2]  = { (int) pdims.x, (int) pdims.y };
+    int const per[2] = { periodic.x, periodic.y };
+    int const td[2]  = { (int) tile_dims.x, (int) tile_dims.y };
+    int const nlocal = lnt.x * lnt.y;
+    test_edge_layout const edge( lnt );
+
+    // Host model (all particles, all nodes)
+    std::vector< test_part > model;
+    for( int t = 0; t < G; t++ ) {
+        int2 const g = make_int2( t % gn[0], t / gn[0] );
+        for( int j = 0; j < test_tile_np( t ); j++ ) {
+            test_part m;
+            m.g = g; m.p = test_particle( t, j, tile_dims ); m.ix = m.p.ix; m.alive = true;
+            model.push_back( m );
+        }
+    }
+
+    // Initial (local) particle buffer
+    uint32_t np_local = 0;
+    for( auto & m : model ) if ( own.owner[ own.gtid( m.g ) ] == rank ) np_local++;
+    uint32_t const max_part = np_local + 128;
+
+    part2d::particles part( global_ntiles, tile_dims, max_part, parallel, periodic );
+    {
+        std::vector<int> h_np( nlocal, 0 ), h_off( nlocal + 1, 0 );
+        std::vector< std::vector< part2d::particle_t > > tiles( nlocal );
+        for( auto & m : model ) if ( own.owner[ own.gtid( m.g ) ] == rank ) tiles[ own.owner_lid[ own.gtid( m.g ) ] ].push_back( m.p );
+        std::vector<int2> ix; std::vector<float2> x; std::vector<float3> u;
+        for( int i = 0; i < nlocal; i++ ) {
+            h_off[i] = ix.size(); h_np[i] = tiles[i].size();
+            for( auto & q : tiles[i] ) { ix.push_back( q.ix ); x.push_back( q.x ); u.push_back( q.u ); }
+        }
+        auto v = part.view();
+        if ( np_local > 0 ) {
+            gpu::host::memcpy_todevice( v.ix, ix.data(), np_local );
+            gpu::host::memcpy_todevice( v.x,  x.data(),  np_local );
+            gpu::host::memcpy_todevice( v.u,  u.data(),  np_local );
+        }
+        gpu::host::memcpy_todevice( v.tile_np, h_np.data(), nlocal );
+        gpu::host::memcpy_todevice( v.tile_offset, h_off.data(), nlocal );
+    }
+
+    // A smaller tmp buffer forces the copy_sorted() path on the first sort
+    part2d::particles tmp( global_ntiles, tile_dims, small_tmp ? max_part / 2 + 1 : max_part, parallel, periodic );
+    part2d::particle_sort sort( lnt, max_part, parallel, periodic );
+
+    int * d_extra = gpu::device::malloc<int>( nlocal );
+    std::vector<int> h_extra( nlocal );
+
+    int const niter = 5;
+    for( int iter = 0; iter < niter; iter++ ) {
+
+        // Extra space: none, large (forces copy_sorted), small, none, large
+        int const mode = iter % 3 == 0 ? 0 : ( iter % 3 == 1 ? 2 : 1 );
+        for( int i = 0; i < nlocal; i++ )
+            h_extra[i] = ( mode == 0 ) ? 0 : ( mode == 1 ? ( 7 * i + rank + iter ) % 5 : 64 + i % 3 );
+        gpu::host::memcpy_todevice( d_extra, h_extra.data(), nlocal );
+
+        // Move particles
+        if ( iter > 0 ) {
+            kernel::test_move <<< nlocal, 64 >>> ( part.view(), iter );
+            for( auto & m : model ) if ( m.alive ) { m.ix = test_move_ix( (int) m.p.u.x, iter, tile_dims ); m.p.ix = m.ix; }
+        }
+
+        // Model sort
+        std::vector< std::vector< part2d::particle_t > > exp_tile( nlocal ), exp_edge( edge.total );
+        for( auto & m : model ) {
+            if ( ! m.alive ) continue;
+            int const t0 = own.gtid( m.g );
+            int const o  = own.owner[ t0 ];
+            int const g[2]  = { m.g.x, m.g.y };
+            int const ix[2] = { m.ix.x, m.ix.y };
+            int s[2], dg[2];
+            bool dropped = false;
+            for( int a = 0; a < 2; a++ ) {
+                s[a] = ( ix[a] >= td[a] ) - ( ix[a] < 0 );
+                dg[a] = g[a] + s[a];
+                if ( dg[a] < 0 || dg[a] >= gn[a] ) {
+                    if ( per[a] ) dg[a] = ( dg[a] + gn[a] ) % gn[a];
+                    else dropped = true;
+                }
+            }
+            if ( dropped ) { m.alive = false; continue; }
+
+            part2d::particle_t q = m.p;
+            q.ix = make_int2( ix[0] - s[0] * td[0], ix[1] - s[1] * td[1] );
+            int const t1 = own.gtid( make_int2( dg[0], dg[1] ) );
+
+            // Particle moves to the destination tile (on this or another node)
+            m.g = make_int2( dg[0], dg[1] ); m.ix = q.ix; m.p = q;
+            if ( own.owner[t1] == rank ) exp_tile[ own.owner_lid[t1] ].push_back( q );
+
+            if ( own.owner[t1] != o && o == rank ) {
+                // Leaving the node: goes through an edge tile of the source node
+                int const c[2] = { own.owner_lc[t0].x, own.owner_lc[t0].y };
+                int rs[2], dc[2];
+                for( int a = 0; a < 2; a++ ) {
+                    int const n = own.lnt( o, a );
+                    dc[a] = c[a] + s[a];
+                    if ( pd[a] == 1 ) { dc[a] = ( dc[a] + n ) % n; rs[a] = 0; }
+                    else rs[a] = ( dc[a] >= n ) - ( dc[a] < 0 );
+                }
+                exp_edge[ edge.index( make_int2( dc[0], dc[1] ), make_int2( rs[0], rs[1] ) ) ].push_back( q );
+            }
+        }
+        uint64_t total = 0;
+        for( int i = 0; i < nlocal; i++ ) total += exp_tile[i].size() + h_extra[i];
+        for( auto & e : exp_edge ) total += e.size();
+        bool const exp_sorted_path = ( total > part.get_max_part() ) || ( total > tmp.get_max_part() );
+
+        // Sort
+        int2 * const ix_before = part.view().ix;
+        part.tile_sort( tmp, sort, mode ? d_extra : nullptr );
+        bool const sorted_path = ( part.view().ix != ix_before );
+        CHECK( sorted_path == exp_sorted_path, "iter %d: sort path %d, expected %d", iter, sorted_path, exp_sorted_path );
+
+        // The sort buffer must always be able to index the whole particle
+        // buffer, and tmp is grown to match it after a copy_sorted() sort
+        CHECK( sort.view().max_part >= part.get_max_part(), "iter %d: sort buffer smaller than particle buffer", iter );
+        if ( sorted_path )
+            CHECK( tmp.get_max_part() >= part.get_max_part(), "iter %d: tmp buffer (%u) smaller than particle buffer (%u)",
+                   iter, tmp.get_max_part(), part.get_max_part() );
+
+        // Check local tiles
+        {
+            std::vector<int> np( nlocal ), off( nlocal );
+            gpu::device::memcpy_tohost( np.data(),  part.get_tile_np(), nlocal );
+            gpu::device::memcpy_tohost( off.data(), part.get_tile_offset(), nlocal );
+            int bad_layout = 0, bad_data = 0, sum = 0;
+            for( int i = 0; i < nlocal; i++ ) {
+                std::sort( exp_tile[i].begin(), exp_tile[i].end(), []( auto const & a, auto const & b ) { return a.u.x < b.u.x; } );
+                bad_layout += ( np[i] != (int) exp_tile[i].size() ) || ( off[i] != sum );
+                sum += exp_tile[i].size() + h_extra[i];
+                if ( ! test_same( test_read_tile( part, i ), exp_tile[i] ) ) bad_data++;
+            }
+            CHECK( bad_layout == 0, "iter %d: %d tiles with wrong np / offset", iter, bad_layout );
+            CHECK( bad_data == 0, "iter %d: %d tiles with wrong particle data", iter, bad_data );
+            CHECK( (uint32_t) sum <= part.get_max_part(), "iter %d: buffer overflow", iter );
+        }
+
+        // Global particle conservation
+        {
+            uint64_t alive = 0;
+            for( auto & m : model ) alive += m.alive;
+            uint64_t np = part.local_np();
+            MPI_Allreduce( MPI_IN_PLACE, &np, 1, MPI_UINT64_T, MPI_SUM, parallel.get_comm() );
+            CHECK( np == alive, "iter %d: global number of particles %lu, expected %lu",
+                   iter, (unsigned long) np, (unsigned long) alive );
+        }
+
+        // Check edge tiles (in tmp before the buffer swap)
+        {
+            part2d::particles & e = sorted_path ? part : tmp;
+            int bad = 0;
+            for( int k = 0; k < edge.total; k++ ) {
+                std::sort( exp_edge[k].begin(), exp_edge[k].end(), []( auto const & a, auto const & b ) { return a.u.x < b.u.x; } );
+                if ( ! test_same( test_read_tile( e, nlocal + k ), exp_edge[k] ) ) bad++;
+            }
+            CHECK( bad == 0, "iter %d: %d edge tiles with wrong particle data", iter, bad );
+        }
+    }
+
+    gpu::device::free( d_extra );
+}
+
+/**
+ * @brief Tests particles::tile_sort(), including the particle exchange
+ *        between nodes, on all partitions and periodic boundaries, both sort
+ *        paths
+ */
+int test_tile_sort() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint2 const tile_dims = make_uint2( 3, 2 );
+
+    for_all_partitions( [&]( uint2 const dims ) {
+        for( int p = 0; p < 4; p++ ) for( int q = 0; q < 2; q++ ) for( int g = 0; g < 2; g++ ) {
+            int2 const per  = make_int2( p & 1, (p >> 1) & 1 );
+            int2 const pper = q ? make_int2( 1, 1 ) : per;
+            uint2 const ntiles = g ? make_uint2( 2 * dims.x + 1, dims.y ) :
+                                     make_uint2( dims.x + 2, dims.y + 1 );
+            test_tile_sort_config( dims, pper, per, ntiles, tile_dims, g == 1 );
             nconfig++;
         }
     });
@@ -3152,6 +3872,8 @@ int main( int argc, char *argv[] ) {
     int errors = 0;
     errors += test_cart2d();
     errors += test_tiled2d();
+    errors += test_part_counts();
+    errors += test_tile_sort();
     errors += test_yee();
     errors += test_yee_bc();
     errors += test_filter();

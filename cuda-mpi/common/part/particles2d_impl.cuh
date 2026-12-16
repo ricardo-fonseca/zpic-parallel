@@ -350,7 +350,7 @@ uint32_t update_tile_info(
     part2d::particle_sort & sort,
     gpu::device::var<uint32_t> & dev_np,
     void * const scan_tmp, size_t scan_bytes,
-    const int * __restrict__ extra = nullptr ) {
+    const int * __restrict__ extra ) {
 
     const int ntiles_all = part2d::all_tiles( tmp.local_ntiles );
     const int2 nt        = make_int2( tmp.local_ntiles.x, tmp.local_ntiles.y );

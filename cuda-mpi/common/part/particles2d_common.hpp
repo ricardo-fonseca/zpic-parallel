@@ -578,6 +578,12 @@ class particles {
         return tile_np;
     }
 
+    /// @brief Maximum number of particles in the buffer
+    uint32_t get_max_part() const noexcept { return max_part; }
+
+    /// @brief Temporary storage for the tile count scan (device memory), see update_tile_info()
+    void * get_scan_tmp( size_t & bytes ) const noexcept { bytes = scan_tmp_bytes; return scan_tmp; }
+
     /**
      * @brief Get the local number of tiles
      * 
@@ -963,6 +969,49 @@ class particles {
         gpu::host::free( h_tile_np );
     }
 };
+
+// Tile sort stages, see particles::tile_sort(). Exposed for the unit tests.
+
+/**
+ * @brief   Checks which particles have left their tile and gets the new
+ *          number of particles per tile
+ *
+ * @details Sets sort.npt (number of particles leaving each tile, per
+ *          direction), sort.nidx / sort.idx (indices of particles leaving
+ *          each tile) and sort.new_np (new number of particles per local
+ *          tile, not including particles coming from other nodes, and number
+ *          of particles going to each edge tile).
+ *
+ * @warning The sort counters must be zeroed before (particle_sort::reset())
+ *
+ * @param data          Particle data
+ * @param sort          Sort data
+ * @param local_bnd     Local node boundary types
+ */
+void bnd_check( particles_view data, part2d::particle_sort_view sort, const part2d::bnd_type local_bnd );
+
+/**
+ * @brief   Sets the tile offsets of a (temporary) particle buffer after the
+ *          sort, leaving room for incoming / additional particles
+ *
+ * @note    Uses the new number of particles per tile from bnd_check(), the
+ *          number of particles coming from other nodes (from
+ *          particle_sort::exchange_np()) and the optional extra space per
+ *          local tile. The number of particles in all tiles of `tmp` is set
+ *          to 0.
+ *
+ * @param tmp       (out) Particle buffer that will hold the sorted data
+ * @param sort      Sort data
+ * @param dev_np    (tmp) Device variable used to return the total
+ * @param scan_tmp  (tmp) Temporary storage for the scan
+ * @param scan_bytes Size of scan_tmp (bytes), see particles::get_scan_tmp()
+ * @param extra     (optional) Additional space for each local tile, e.g. for
+ *                  particles to be injected later
+ * @return uint32_t Total number of particles (local and edge tiles)
+ */
+uint32_t update_tile_info( particles_view tmp, part2d::particle_sort & sort,
+    gpu::device::var<uint32_t> & dev_np, void * const scan_tmp, size_t scan_bytes,
+    const int * __restrict__ extra = nullptr );
 
 } // namespace PARTICLES_NAMESPACE
 
