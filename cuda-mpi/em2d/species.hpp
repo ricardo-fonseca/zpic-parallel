@@ -255,32 +255,6 @@ private:
         if ( sort ) sort -> update_neighbors( parallel, periodic );
     };
 
-    /**
-     * @brief Deposit 1D phasespace density
-     * 
-     * @param d_data    Data buffer
-     * @param q         Quantity for axis
-     * @param range     Value range
-     * @param size      Number of grid points
-     */
-    void dep_phasespace( float * const d_data, 
-        const phasespace::quantity q, float2 range, const int size ) const;
-
-    /**
-     * @brief Deposit 2D phasespace density
-     * 
-     * @param d_data    Data buffer
-     * @param quant0    axis 0 quantity
-     * @param range0    axis 0 value range
-     * @param size0     axis 0 number of points
-     * @param quant1    axis 1 quantity
-     * @param range1    axis 1 value range
-     * @param size1     axis 1 number of points
-     */
-    void dep_phasespace( float * const d_data,
-        const phasespace::quantity quant0, float2 range0, const int size0,
-        const phasespace::quantity quant1, float2 range1, const int size1 ) const;
-
 public:
 
     /// @brief Species name
@@ -834,6 +808,32 @@ public:
      * 
      */
     void save_charge() const;
+
+    /**
+     * @brief Deposit 1D phasespace density
+     * 
+     * @param d_data    Data buffer
+     * @param q         Quantity for axis
+     * @param range     Value range
+     * @param size      Number of grid points
+     */
+    void dep_phasespace( float * const d_data, 
+        const phasespace::quantity q, float2 range, const int size ) const;
+
+    /**
+     * @brief Deposit 2D phasespace density
+     * 
+     * @param d_data    Data buffer
+     * @param quant0    axis 0 quantity
+     * @param range0    axis 0 value range
+     * @param size0     axis 0 number of points
+     * @param quant1    axis 1 quantity
+     * @param range1    axis 1 value range
+     * @param size1     axis 1 number of points
+     */
+    void dep_phasespace( float * const d_data,
+        const phasespace::quantity quant0, float2 range0, const int size0,
+        const phasespace::quantity quant1, float2 range1, const int size1 ) const;
 
     /**
      * @brief Save 1D phasespace density to file

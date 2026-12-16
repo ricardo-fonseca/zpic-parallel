@@ -24,6 +24,7 @@
 #include <memory>
 #include <functional>
 #include <map>
+#include <filesystem>
 
 #include "core/gpu.cuh"
 #include "parallel/mpi.hpp"
@@ -42,6 +43,7 @@
 #include "part2d/particles.hpp"
 #include "species.hpp"
 #include "em2d.hpp"
+#include "cathode.hpp"
 
 /// @brief Number of failed checks on the local process
 static int nerr = 0;
@@ -4450,6 +4452,917 @@ int test_reflect() {
 }
 
 /**
+ * @brief Tests the moving window with the field solver
+ * 
+ * @details A Gaussian laser pulse is propagated in a moving window and in a
+ *          static box extending past the final position of the window. Both
+ *          use open (none) x boundaries, and the pulse never reaches the x
+ *          edges. At several times, the window field at cell i must match
+ *          the static box field at cell i + n_move (all components, interior
+ *          cells, except for a margin near the window x edges, see below).
+ *          The number of window moves is checked against the host value.
+ */
+int test_mov_window_emf() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    using bc = em2d::emf::bc;
+    uint2  const tile_dims = make_uint2( 4, 4 );
+    uint2  const gdims     = make_uint2( 32, 12 );
+    int    const nmove_max = 24;
+    uint2  const sdims     = make_uint2( gdims.x + nmove_max, gdims.y );
+    float2 const dx        = make_float2( 0.25, 0.5 );
+    double const dt        = 0.9 * em2d::emf::courant( dx );
+    // Number of iterations, n_move <= nmove_max
+    int    const niter     = nmove_max * dx.x / dt;
+    // The window lower x edge drops a low amplitude trailing field, the
+    // error from this propagates into the window at (1 - dt/dx) cells per
+    // iteration with decreasing amplitude
+    int    const margin_lo = 6;
+    int    const margin_hi = 2;
+
+    em2d::emf::bc_type eb;
+    eb.x.lower = bc::none;     eb.x.upper = bc::none;
+    eb.y.lower = bc::pec;      eb.y.upper = bc::pec;
+
+    em2d::laser::gaussian laser;
+    laser.start  = 6.0;
+    laser.fwhm   = 1.5;
+    laser.a0     = 1.0;
+    laser.omega0 = 4.0;
+    laser.W0     = 1.0;
+    laser.focus  = 7.0;
+    laser.axis   = 3.0;
+    laser.polarization = 0.3;
+
+    double max_err = 0;
+    for_all_partitions( [&]( uint2 const dims ) {
+        if ( gdims.x / tile_dims.x < dims.x || gdims.y / tile_dims.y < dims.y ) return;
+
+        mpi::cart2d parallel( dims, make_int2( 0, 0 ) );
+
+        // Moving window
+        uint2  const wtiles = make_uint2( gdims.x / tile_dims.x, gdims.y / tile_dims.y );
+        float2 const wbox   = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+        em2d::emf win( wtiles, tile_dims, wbox, dt, parallel );
+        win.set_bc( eb );
+        win.set_moving_window();
+        laser.add( win );
+
+        // Static box
+        uint2  const stiles = make_uint2( sdims.x / tile_dims.x, sdims.y / tile_dims.y );
+        float2 const sbox   = make_float2( dx.x * sdims.x, dx.y * sdims.y );
+        em2d::emf sta( stiles, tile_dims, sbox, dt, parallel );
+        sta.set_bc( eb );
+        laser.add( sta );
+
+        double err = 0;
+        int ncheck = 0;
+        for( int it = 1; it <= niter; it++ ) {
+            win.advance();
+            sta.advance();
+            if ( it != niter / 3 && it != ( 2 * niter ) / 3 && it != niter ) continue;
+
+            int const nm = win.get_moving_window().n_move();
+            for( int q = 0; q < 2; q++ ) {
+                global2 W = gather_global( q ? * win.B : * win.E, parallel.get_comm() );
+                global2 S = gather_global( q ? * sta.B : * sta.E, parallel.get_comm() );
+                double fmax = 1e-30, e = 0;
+                for( int j = 0; j < (int) gdims.y; j++ )
+                for( int i = margin_lo; i < (int) gdims.x - margin_hi; i++ ) {
+                    for( int a = 0; a < 3; a++ ) {
+                        fmax = std::max( fmax, std::abs( S.at( a, i + nm, j ) ) );
+                        e = std::max( e, std::abs( W.at( a, i, j ) - S.at( a, i + nm, j ) ) );
+                    }
+                }
+                err = std::max( err, e / fmax );
+            }
+            ncheck++;
+        }
+
+        unsigned int const nm = host_n_move( niter, dt, dx.x );
+        CHECK( win.get_moving_window().n_move() == nm, "%u window moves, expected %u (pdims %u,%u)",
+            win.get_moving_window().n_move(), nm, dims.x, dims.y );
+        CHECK( nm > nmove_max / 2, "too few window moves (%u)", nm );
+        CHECK( ncheck == 3, "%d checks, expected 3", ncheck );
+        CHECK( err < 1e-5, "window / static box rel. difference %g (pdims %u,%u)", err, dims.x, dims.y );
+        max_err = std::max( max_err, err );
+        nconfig++;
+    });
+    if ( mpi::rank() == 0 ) printf( "  %d iterations, max. rel. difference %.2e\n", niter, max_err );
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Tests particle injection and removal with a moving window
+ * 
+ * @details Cold (u = 0) particles, zero fields, density step / slab along x
+ *          with edges inside the cells (so that only some of the particles
+ *          in that cell are injected). The window moves through the
+ *          profile: particles leaving through the lower x edge are removed,
+ *          new particles are injected in the rightmost cell layer. After
+ *          every iteration all particles must be on their lattice positions,
+ *          inside the profile (in lab frame coordinates), and stored in the
+ *          correct tile; there must be no duplicates and the total number of
+ *          particles must match the number of lattice positions inside the
+ *          profile and the window.
+ */
+int test_mov_window_inj() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint2  const tile_dims = make_uint2( 4, 4 );
+    uint2  const gdims     = make_uint2( 16, 8 );
+    uint2  const ntiles    = make_uint2( gdims.x / tile_dims.x, gdims.y / tile_dims.y );
+    uint2  const ppc       = make_uint2( 4, 2 );
+    double const dxv[2]    = { 0.5, 0.4 };
+    float2 const box       = make_float2( dxv[0] * gdims.x, dxv[1] * gdims.y );
+    double const dt        = 0.24;
+    int    const niter     = 75;
+
+    struct pconf { char const * name; double a, b; std::unique_ptr<em2d::density::profile> p; };
+    std::vector<pconf> profiles;
+    // Profile edges are 0.025 cells from the nearest lattice position
+    profiles.push_back( pconf{ "step x 10.3", 10.3, 1e30,
+        std::make_unique<em2d::density::step>( coord::cart2d::x, 1.0, 10.3 ) } );
+    profiles.push_back( pconf{ "slab x [3.3,12.7)", 3.3, 12.7,
+        std::make_unique<em2d::density::slab>( coord::cart2d::x, 1.0, 3.3, 12.7 ) } );
+
+    // Lattice positions (cell units, relative to the cell center)
+    auto lattice = []( unsigned n, float x, int & idx ) {
+        for( unsigned i = 0; i < n; i++ ) {
+            if ( std::abs( x - ( ( i + 0.5 ) / n - 0.5 ) ) < 1e-6 ) { idx = i; return true; }
+        }
+        return false;
+    };
+
+    for( auto const & prof : profiles ) {
+        int n = 0;
+        for_all_partitions( [&]( uint2 const dims ) {
+            if ( ntiles.x < dims.x || ntiles.y < dims.y ) return;
+
+            mpi::cart2d parallel( dims, make_int2( 0, 1 ) );
+            em2d::emf emf( ntiles, tile_dims, box, dt, parallel );
+            em2d::current cur( ntiles, tile_dims, box, dt, parallel );
+
+            em2d::species s( "electrons", -1.0, ppc );
+            s.set_density( * prof.p );
+            s.initialize( box, ntiles, tile_dims, dt, 0, parallel );
+            s.set_moving_window();
+
+            uint2 const gn = s.get_particles().get_global_ntiles();
+            size_t bad_pos = 0, bad_prof = 0, bad_tile = 0, dup = 0, bad_np = 0;
+            for( int it = 0; it <= niter; it++ ) {
+                if ( it > 0 ) {
+                    cur.zero();
+                    s.advance_mov_window( emf, cur );
+                }
+                int const nm = s.get_moving_window().n_move();
+
+                // Check local particles
+                std::vector<uint64_t> keys;
+                for( auto const & h : host_particles( s.get_particles() ) ) {
+                    int const g[2] = { h.gtile % (int) gn.x, h.gtile / (int) gn.x };
+                    int const td[2] = { (int) tile_dims.x, (int) tile_dims.y };
+                    for( int a = 0; a < 2; a++ ) {
+                        int const q = h.cell[a] - g[a] * td[a];
+                        bad_tile += ( q < 0 || q >= td[a] );
+                    }
+                    int ix, iy;
+                    if ( ! lattice( ppc.x, h.x.x, ix ) || ! lattice( ppc.y, h.x.y, iy ) ) {
+                        bad_pos++; continue;
+                    }
+                    // Lab frame position (cell units)
+                    double const X = nm + h.X(0);
+                    bad_prof += ( X < prof.a / dxv[0] || X >= prof.b / dxv[0] || h.cell[0] < 0 || h.cell[0] >= (int) gdims.x );
+                    uint64_t const lab = nm + h.cell[0];
+                    keys.push_back( ( ( lab * gdims.y + h.cell[1] ) * ppc.x + ix ) * ppc.y + iy );
+                }
+                std::sort( keys.begin(), keys.end() );
+                dup += keys.size() - ( std::unique( keys.begin(), keys.end() ) - keys.begin() );
+
+                // Expected number of particles
+                uint64_t np = 0;
+                for( int c = nm; c < nm + (int) gdims.x; c++ ) for( unsigned i = 0; i < ppc.x; i++ ) {
+                    double const X = c + ( i + 0.5 ) / ppc.x;
+                    np += ( X >= prof.a / dxv[0] && X < prof.b / dxv[0] );
+                }
+                np *= (uint64_t) gdims.y * ppc.y;
+                bad_np += ( s.global_np( true ) != np );
+            }
+
+            size_t cnt[5] = { bad_pos, bad_prof, bad_tile, dup, bad_np };
+            MPI_Allreduce( MPI_IN_PLACE, cnt, 5, MPI_UNSIGNED_LONG, MPI_SUM, parallel.get_comm() );
+            CHECK( cnt[0] + cnt[1] + cnt[2] + cnt[3] + cnt[4] == 0,
+                "%s: %zu off lattice, %zu outside profile, %zu wrong tile, %zu duplicates, %zu wrong counts (pdims %u,%u)",
+                prof.name, cnt[0], cnt[1], cnt[2], cnt[3], cnt[4], dims.x, dims.y );
+            unsigned int const nm = host_n_move( niter, dt, dxv[0] );
+            CHECK( s.get_moving_window().n_move() == nm, "%s: %u window moves, expected %u",
+                prof.name, s.get_moving_window().n_move(), nm );
+            n++;
+        });
+        if ( mpi::rank() == 0 ) printf( "  %-20s %3d configurations, %u window moves\n", prof.name, n, host_n_move( niter, dt, dxv[0] ) );
+        nconfig += n;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Checks that the particle buffer regions of the local tiles,
+ *        [ tile_offset, tile_offset + tile_np ), do not overlap
+ */
+bool tiles_disjoint( part2d::particles & p ) {
+    auto v = p.view();
+    uint2 const nt = p.get_local_ntiles();
+    int const nlt  = nt.x * nt.y;
+    std::vector<int> np( nlt ), off( nlt );
+    gpu::device::memcpy_tohost( np.data(), v.tile_np, nlt );
+    gpu::device::memcpy_tohost( off.data(), v.tile_offset, nlt );
+    std::vector< std::pair<int,int> > r;
+    for( int t = 0; t < nlt; t++ ) if ( np[t] > 0 ) r.push_back( { off[t], off[t] + np[t] } );
+    std::sort( r.begin(), r.end() );
+    for( size_t i = 1; i < r.size(); i++ ) if ( r[i].first < r[i-1].second ) return false;
+    return true;
+}
+
+/**
+ * @brief Tests cathode injection (particle counts and positions)
+ * 
+ * @details Two cathodes, advanced with `advance( current )` (no fields):
+ *          - lower wall, ufl = 2, starting inside a time step, with a y / z
+ *            temperature (particles move across tiles / ranks along y, but
+ *            never back to the wall)
+ *          - upper wall, ufl = 1, cold, preloaded (start < 0) and stopping
+ *            inside a time step
+ *          After every iteration the global number of particles of each
+ *          cathode must match the host value (initial particles plus
+ *          N(t) stream particles times the number of particle rows), the
+ *          tile buffer regions must not overlap, all particles must be
+ *          inside the box and in the correct tile, and the
+ *          injected particles of the cold cathode must be at the stream
+ *          positions (distance from the wall D(t) - (k + 0.5)/ppc.x, k < N)
+ *          and on the y lattice.
+ */
+int test_cathode_inj() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint2  const tile_dims = make_uint2( 4, 4 );
+    uint2  const gdims     = make_uint2( 64, 8 );
+    uint2  const ntiles    = make_uint2( gdims.x / tile_dims.x, gdims.y / tile_dims.y );
+    uint2  const ppc       = make_uint2( 4, 2 );
+    double const dxv[2]    = { 0.2, 0.4 };
+    float2 const dx        = make_float2( dxv[0], dxv[1] );
+    float2 const box       = make_float2( dxv[0] * gdims.x, dxv[1] * gdims.y );
+    double const dt        = 0.9 * em2d::emf::courant( dx );
+    int const n[2] = { (int) gdims.x, (int) gdims.y };
+
+    // Stop before any beam front reaches 80% of the box
+    int const niter = 10.0 / dt;
+
+    // Number of particle rows (global)
+    uint64_t const rows = (uint64_t) gdims.y * ppc.y;
+
+    auto velocity = []( float ufl ) { return ufl / std::sqrt( 1.0 + (double) ufl * ufl ); };
+
+    // Number of stream particles that crossed the wall by time t
+    auto n_crossed = [&]( em2d::cathode const & c, double const t ) -> uint64_t {
+        double const t_on = std::max( c.start, 0.0 );
+        double const D    = velocity( c.ufl ) * ( std::min( t, c.end ) - t_on ) / dxv[0];
+        return ( D > 0 ) ? static_cast<uint64_t>( std::floor( D * ppc.x + 0.5 ) ) : 0;
+    };
+
+    double max_kerr = 0;
+    for_all_partitions( [&]( uint2 const dims ) {
+        if ( ntiles.x < dims.x || ntiles.y < dims.y ) return;
+
+        mpi::cart2d parallel( dims, make_int2( 0, 1 ) );
+
+        em2d::cathode lower( "cathode-lower", -1.0f, ppc, edge::lower, 2.0f );
+        lower.start = 1.234;
+        lower.uth   = make_float3( 0, 0.05, 0.05 );
+
+        em2d::cathode upper( "cathode-upper", -1.0f, ppc, edge::upper, 1.0f );
+        upper.start = -3.0;
+        upper.end   = 7.3;
+
+        lower.initialize( box, ntiles, tile_dims, dt, 0, parallel );
+        upper.initialize( box, ntiles, tile_dims, dt, 1, parallel );
+
+        em2d::current cur( ntiles, tile_dims, box, dt, parallel );
+
+        uint64_t const np0[2] = { lower.global_np( true ), upper.global_np( true ) };
+
+        size_t bad_np = 0, bad_cell = 0, bad_tile = 0, bad_lat = 0;
+        double kerr = 0;
+        for( int it = 0; it < niter; it++ ) {
+            cur.zero();
+            lower.advance( cur );
+            upper.advance( cur );
+            cur.advance();
+
+            double const t = ( it + 1 ) * dt;
+
+            // Number of particles
+            bad_np += ( lower.global_np( true ) != np0[0] + n_crossed( lower, t ) * rows );
+            bad_np += ( upper.global_np( true ) != np0[1] + n_crossed( upper, t ) * rows );
+
+            for( int s = 0; s < 2; s++ ) {
+                em2d::cathode & c = s ? upper : lower;
+                bad_tile += ! tiles_disjoint( c.get_particles() );
+                uint2 const gn = c.get_particles().get_global_ntiles();
+                double const vel  = velocity( c.ufl );
+                double const t_on = std::max( c.start, 0.0 );
+                double const D    = vel * ( t - t_on ) / dxv[0];
+                uint64_t const N  = n_crossed( c, t );
+                for( auto const & h : host_particles( c.get_particles() ) ) {
+                    int const g[2]  = { h.gtile % (int) gn.x, h.gtile / (int) gn.x };
+                    int const td[2] = { (int) tile_dims.x, (int) tile_dims.y };
+                    float const xv[2] = { h.x.x, h.x.y };
+                    for( int a = 0; a < 2; a++ ) {
+                        int const q = h.cell[a] - g[a] * td[a];
+                        bad_tile += ( q < 0 || q >= td[a] );
+                        bad_cell += ( h.cell[a] < 0 || h.cell[a] >= n[a] || xv[a] < -0.5f || xv[a] >= 0.5f );
+                    }
+
+                    // Stream positions of the injected particles (cold cathode)
+                    if ( s == 1 ) {
+                        double const d = n[0] - h.X(0);
+                        if ( d < vel * ( t - t_on ) / dxv[0] - 0.5 / ppc.x + 1e-3 ) {
+                            double const k = ( D - d ) * ppc.x - 0.5;
+                            double const e = std::abs( k - std::round( k ) );
+                            kerr = std::max( kerr, e );
+                            bad_lat += ( e > 1e-3 || std::round( k ) < 0 || std::round( k ) >= (double) N );
+                            double const p = ( xv[1] + 0.5 ) * ppc.y - 0.5;
+                            bad_lat += ( std::abs( p - std::round( p ) ) > 1e-5 );
+                        }
+                    }
+                }
+            }
+        }
+
+        size_t cnt[4] = { bad_np, bad_cell, bad_tile, bad_lat };
+        MPI_Allreduce( MPI_IN_PLACE, cnt, 4, MPI_UNSIGNED_LONG, MPI_SUM, parallel.get_comm() );
+        MPI_Allreduce( MPI_IN_PLACE, &kerr, 1, MPI_DOUBLE, MPI_MAX, parallel.get_comm() );
+        CHECK( cnt[0] + cnt[1] + cnt[2] + cnt[3] == 0,
+            "%zu wrong counts, %zu outside box, %zu wrong tile, %zu off stream / lattice (pdims %u,%u)",
+            cnt[0], cnt[1], cnt[2], cnt[3], dims.x, dims.y );
+
+        // Sanity check: both cathodes injected particles, upper stopped
+        CHECK( n_crossed( lower, niter * dt ) > 0 && n_crossed( upper, niter * dt ) == n_crossed( upper, upper.end ),
+            "invalid test setup" );
+        max_kerr = std::max( max_kerr, kerr );
+        nconfig++;
+    });
+    if ( mpi::rank() == 0 ) printf( "  %d iterations, max. stream position error %.1e (particle spacing)\n", niter, max_kerr );
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Cathode beam uniform along y, compared with the exact E_x
+ * 
+ * @details A cold, low density beam is injected from `wall`. With no y
+ *          dependence there are no transverse fields, so E_x only evolves
+ *          through Ampere's law, dE_x/dt = -J_x, giving (d = distance from
+ *          the injection wall):
+ * 
+ *              E_x(d,t) = ± n0 max( 0, vel t - d )   (+ lower wall, - upper)
+ * 
+ *          i.e. a linear ramp from the wall to the beam front. This must hold
+ *          all the way to the wall for both open (none) and conducting
+ *          (pec_absorbing) cathode walls, as long as the current of the
+ *          injected particles is deposited.
+ * 
+ * @return  Maximum E_x error normalized to the E_x value at the wall (same
+ *          value on all ranks)
+ */
+double test_cathode_emf_config( uint2 const pdims, edge::pos const wall,
+    em2d::current::bc::type const wall_bc, bool const inj_current ) {
+
+    uint2  const tile_dims = make_uint2( 8, 4 );
+    uint2  const gdims     = make_uint2( 128, 8 );
+    uint2  const ntiles    = make_uint2( gdims.x / tile_dims.x, gdims.y / tile_dims.y );
+    float2 const dx        = make_float2( 0.1, 0.4 );
+    float2 const box       = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+    double const dt        = 0.99 * em2d::emf::courant( dx );
+
+    em2d::simulation sim( ntiles, tile_dims, box, dt, pdims, make_int2( 0, 1 ) );
+
+    // Boundary conditions at the injection wall
+    {
+        auto ebc = sim.emf.get_bc();
+        auto jbc = sim.current.get_bc();
+        auto & ew = ( wall == edge::lower ) ? ebc.x.lower : ebc.x.upper;
+        auto & jw = ( wall == edge::lower ) ? jbc.x.lower : jbc.x.upper;
+        ew = ( wall_bc == em2d::current::bc::none ) ? em2d::emf::bc::none : em2d::emf::bc::pec;
+        jw = wall_bc;
+        sim.emf.set_bc( ebc );
+        sim.current.set_bc( jbc );
+    }
+
+    // Cold, low density beam: deceleration by its own space charge is ~1%
+    // of ufl over the run, so the constant velocity solution holds
+    float const ufl = 2.0f;
+    em2d::cathode beam( "beam", -1.0f, make_uint2( 8, 1 ), wall, ufl );
+    beam.n0 = 1.e-4;
+    beam.inj_current = inj_current;
+    sim.add_species( beam );
+    sim.validate_bc();
+
+    // Stop before the beam front reaches the opposite wall
+    double const tmax = 0.8 * box.x;
+    while( sim.get_t() < tmax ) sim.advance();
+
+    double const t     = sim.get_t();
+    double const vel   = ufl / std::sqrt( 1.0 + (double) ufl * ufl );
+    double const front = vel * t;
+    double const e0    = beam.n0 * front;
+    double const sign  = ( wall == edge::lower ) ? 1.0 : -1.0;
+
+    global2 E = gather_global( * sim.emf.E, sim.parallel.get_comm() );
+    double err = 0;
+    for( int j = 0; j < (int) gdims.y; j++ )
+    for( int i = 0; i < (int) gdims.x; i++ ) {
+        // E_x is defined at (i+1/2) dx
+        double const x = ( i + 0.5 ) * dx.x;
+        double const d = ( wall == edge::lower ) ? x : box.x - x;
+        if ( std::abs( d - front ) < 2 * dx.x ) continue;
+        double const exact = sign * beam.n0 * std::max( 0.0, front - d );
+        err = std::max( err, std::abs( E.at( 0, i, j ) - exact ) / e0 );
+        // No transverse fields
+        err = std::max( err, std::abs( E.at( 1, i, j ) ) / e0 );
+        err = std::max( err, std::abs( E.at( 2, i, j ) ) / e0 );
+    }
+    return err;
+}
+
+/**
+ * @brief Tests cathode injection from both walls with open (none) and
+ *        conducting (pec_absorbing) boundaries, see test_cathode_emf_config()
+ * 
+ * @details All 4 configurations must reproduce the exact E_x within 1%. As a
+ *          control, a run without the injection current must fail the same
+ *          check (error concentrated near the wall). Runs on (up to) 2
+ *          partitions.
+ */
+int test_cathode_emf() {
+    test_header( __func__ );
+    int nconfig = 0;
+    double const tol = 1e-2;
+
+    std::vector<uint2> parts;
+    for_all_partitions( [&]( uint2 const dims ) {
+        if ( dims.x <= 16 && dims.y <= 2 && parts.size() < 2 ) parts.push_back( dims );
+    });
+
+    for( auto const & dims : parts ) {
+        for( auto wall : edge::all ) {
+            for( auto bc : { em2d::current::bc::none, em2d::current::bc::pec_absorbing } ) {
+                double const err = test_cathode_emf_config( dims, wall, bc, true );
+                if ( mpi::rank() == 0 ) printf( "  pdims %u,%u, wall %-5s, %-13s: max. rel. E error %.2e\n",
+                    dims.x, dims.y, edge::name( wall ).c_str(), em2d::current::bc::name( bc ).c_str(), err );
+                CHECK( err < tol, "wall %s, bc %s: E_x error %g (pdims %u,%u)", edge::name( wall ).c_str(),
+                    em2d::current::bc::name( bc ).c_str(), err, dims.x, dims.y );
+                nconfig++;
+            }
+        }
+    }
+
+    // Control: without the injection current E_x is wrong near the wall
+    double const err = test_cathode_emf_config( parts[0], edge::lower, em2d::current::bc::none, false );
+    if ( mpi::rank() == 0 ) printf( "  control (no injection current): max. rel. E error %.2e\n", err );
+    CHECK( err > tol, "control run (no injection current) did not fail, error %g", err );
+    nconfig++;
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Gauss's law with thermal cathodes
+ * 
+ * @details Thermal cathodes injecting from both x walls (lower: open, upper:
+ *          conducting, pec_absorbing), with y lattice positions and a
+ *          temperature along all directions, periodic y. After every
+ *          iteration div E must equal the charge density of the particles on
+ *          all nodes except the 2 wall nodes. This checks the current of the
+ *          injected particles node by node (including the y weights); as a
+ *          control, the check must fail without it.
+ * 
+ * @param inj_current   Deposit the current of injected particles
+ * @return              Max. Gauss's law residual (normalized)
+ */
+double test_cathode_gauss_config( uint2 const pdims, bool const inj_current ) {
+
+    uint2  const tile_dims = make_uint2( 4, 4 );
+    uint2  const gdims     = make_uint2( 32, 8 );
+    uint2  const ntiles    = make_uint2( gdims.x / tile_dims.x, gdims.y / tile_dims.y );
+    double const dxv[2]    = { 0.2, 0.4 };
+    float2 const dx        = make_float2( dxv[0], dxv[1] );
+    float2 const box       = make_float2( dxv[0] * gdims.x, dxv[1] * gdims.y );
+    double const dt        = 0.9 * em2d::emf::courant( dx );
+    int const n[2] = { (int) gdims.x, (int) gdims.y };
+
+    em2d::simulation sim( ntiles, tile_dims, box, dt, pdims, make_int2( 0, 1 ) );
+    {
+        auto ebc = sim.emf.get_bc();
+        auto jbc = sim.current.get_bc();
+        ebc.x.upper = em2d::emf::bc::pec;
+        jbc.x.upper = em2d::current::bc::pec_absorbing;
+        sim.emf.set_bc( ebc );
+        sim.current.set_bc( jbc );
+    }
+
+    em2d::cathode lower( "lower", -1.0f, make_uint2( 2, 2 ), edge::lower, 1.0f );
+    lower.uth = make_float3( 0.1, 0.1, 0.1 );
+    lower.inj_current = inj_current;
+    sim.add_species( lower );
+
+    em2d::cathode upper( "upper", 2.0f, make_uint2( 4, 2 ), edge::upper, 0.5f );
+    upper.uth   = make_float3( 0.05, 0.1, 0.08 );
+    upper.start = 0.33;
+    upper.inj_current = inj_current;
+    sim.add_species( upper );
+
+    sim.validate_bc();
+
+    double gauss = 0;
+    for( int it = 0; it < 24; it++ ) {
+        sim.advance();
+        if ( it % 4 != 3 ) continue;
+
+        // Host charge density
+        global2 rho( gdims );
+        for( auto * sp : { &lower, &upper } ) {
+            double const q = sp -> get_q();
+            for( auto const & h : host_particles( sp -> get_particles() ) ) {
+                double w[2]; int c0[2];
+                for( int a = 0; a < 2; a++ ) { c0[a] = h.cell[a]; w[a] = h.X(a) - c0[a]; }
+                for( int j = 0; j < 2; j++ ) for( int i = 0; i < 2; i++ ) {
+                    int m[2] = { c0[0] + i, ( c0[1] + j ) % n[1] };
+                    rho.at( 0, m ) += q * ( i ? w[0] : 1 - w[0] ) * ( j ? w[1] : 1 - w[1] );
+                }
+            }
+        }
+        MPI_Allreduce( MPI_IN_PLACE, rho.v.data(), rho.v.size(), MPI_DOUBLE, MPI_SUM, sim.parallel.get_comm() );
+
+        global2 E = gather_global( * sim.emf.E, sim.parallel.get_comm() );
+        double res = 0, dmax = 1e-30;
+        for( int j = 0; j < n[1]; j++ ) for( int i = 1; i < n[0]; i++ ) {
+            int const m[2] = { i, j };
+            double div = 0;
+            for( int a = 0; a < 2; a++ ) {
+                int mm[2] = { i, j }; mm[a] -= 1;
+                if ( a > 0 ) mm[a] = ( mm[a] + n[a] ) % n[a];
+                div += ( E.at( a, m ) - E.at( a, mm ) ) / dxv[a];
+            }
+            dmax = std::max( dmax, std::abs( div ) );
+            res  = std::max( res, std::abs( div - rho.at( 0, m ) ) );
+        }
+        gauss = std::max( gauss, res / dmax );
+    }
+    return gauss;
+}
+
+/**
+ * @brief Tests Gauss's law with thermal cathodes, see
+ *        test_cathode_gauss_config()
+ */
+int test_cathode_gauss() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint2 ctrl{ 0, 0 };
+    double max_gauss = 0;
+    for_all_partitions( [&]( uint2 const dims ) {
+        if ( dims.x > 8 || dims.y > 2 ) return;
+        double const g = test_cathode_gauss_config( dims, true );
+        CHECK( g < 1e-4, "Gauss's law residual %g (pdims %u,%u)", g, dims.x, dims.y );
+        max_gauss = std::max( max_gauss, g );
+        if ( ctrl.x == 0 ) ctrl = dims;
+        nconfig++;
+    });
+
+    // Control: without the injection current Gauss's law fails near the walls
+    double const g = test_cathode_gauss_config( ctrl, false );
+    CHECK( g > 1e-2, "control run (no injection current) did not fail, residual %g", g );
+    nconfig++;
+
+    if ( mpi::rank() == 0 ) printf( "  max. Gauss's law residual %.1e (control: %.1e)\n", max_gauss, g );
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Species used by the diagnostic tests
+ * 
+ * @details Thermal plasma (with a fluid velocity) in a 16 x 8 cell box
+ *          (4^2 tiles, anisotropic cells), using a moving window, advanced
+ *          with zero fields for `niter` iterations, so that the particles
+ *          are spread across tiles / ranks and the window has moved.
+ */
+struct diag_setup {
+    uint2  const tile_dims = make_uint2( 4, 4 );
+    uint2  const gdims     = make_uint2( 16, 8 );
+    uint2  const ntiles    = make_uint2( gdims.x / tile_dims.x, gdims.y / tile_dims.y );
+    float2 const dx        = make_float2( 0.5, 0.4 );
+    float2 const box       = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+    double const dt        = 0.24;
+
+    mpi::cart2d parallel;
+    em2d::emf emf;
+    em2d::current cur;
+    em2d::species s;
+
+    diag_setup( uint2 const pdims, int const niter ) :
+        parallel( pdims, make_int2( 0, 1 ) ),
+        emf( ntiles, tile_dims, box, dt, parallel ),
+        cur( ntiles, tile_dims, box, dt, parallel ),
+        s( "electrons", -1.0f, make_uint2( 2, 2 ) )
+    {
+        s.set_udist( em2d::udist::thermal( make_float3( 0.1, 0.2, 0.15 ), make_float3( -0.05, 0.1, 0.02 ) ) );
+        s.initialize( box, ntiles, tile_dims, dt, 0, parallel );
+        s.set_moving_window();
+        for( int i = 0; i < niter; i++ ) {
+            cur.zero();
+            s.advance_mov_window( emf, cur );
+        }
+    }
+
+    /// @brief Window motion
+    double motion() const { return s.get_moving_window().motion(); }
+
+    /// @brief Checks if a parallel partition fits the (4,2) tiles
+    static bool fits( uint2 const pdims ) { return pdims.x <= 4 && pdims.y <= 2; }
+};
+
+/**
+ * @brief Tests species::gather()
+ * 
+ * @details For all quantities (positions scaled as in species::save(): cell
+ *          size, and the window motion for x) the gathered value of every
+ *          particle (at its particle buffer position) must match the host
+ *          particle data. Also checks that the particle buffer is compact
+ *          (required by save()).
+ */
+int test_gather() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    for_all_partitions( [&]( uint2 const dims ) {
+        if ( ! diag_setup::fits( dims ) ) return;
+        diag_setup d( dims, 10 );
+
+        auto & p = d.s.get_particles();
+        auto v = p.view();
+        uint2 const nt = p.get_local_ntiles();
+        int const nlt  = nt.x * nt.y;
+        std::vector<int> np( nlt ), off( nlt );
+        gpu::device::memcpy_tohost( np.data(), v.tile_np, nlt );
+        gpu::device::memcpy_tohost( off.data(), v.tile_offset, nlt );
+
+        // Compact buffer
+        uint64_t const local = d.s.local_np();
+        size_t end = 0;
+        for( int t = 0; t < nlt; t++ ) end = std::max<size_t>( end, off[t] + np[t] );
+        CHECK( end == local, "particle buffer not compact (%zu, %lu particles)", end, (unsigned long) local );
+
+        float * d_data = gpu::device::malloc<float>( std::max<size_t>( end, 1 ) );
+        std::vector<float> g[5];
+        float2 const scale[5] = {
+            make_float2( d.dx.x, d.motion() ), make_float2( d.dx.y, 0 ),
+            make_float2( 1, 0 ), make_float2( 1, 0 ), make_float2( 1, 0 )
+        };
+        part2d::quantity const quant[5] = { part2d::quantity::x, part2d::quantity::y,
+            part2d::quantity::ux, part2d::quantity::uy, part2d::quantity::uz };
+        for( int q = 0; q < 5; q++ ) {
+            g[q].resize( end );
+            d.s.gather( quant[q], d_data, scale[q] );
+            if ( end ) gpu::device::memcpy_tohost( g[q].data(), d_data, end );
+        }
+        gpu::device::free( d_data );
+
+        uint2 const ts = p.get_local_tile_start();
+        uint2 const gn = p.get_global_ntiles();
+        size_t bad = 0;
+        double const dxv[2] = { d.dx.x, d.dx.y };
+        for( auto const & h : host_particles( p ) ) {
+            int const gt[2] = { h.gtile % (int) gn.x, h.gtile / (int) gn.x };
+            int const t = ( gt[1] - (int) ts.y ) * (int) nt.x + ( gt[0] - (int) ts.x );
+            size_t const i = off[t] + h.idx;
+            for( int a = 0; a < 2; a++ ) {
+                double const ex = dxv[a] * h.X(a) + ( a == 0 ? d.motion() : 0 );
+                bad += std::abs( g[a][i] - ex ) > 1e-5 * ( 1 + std::abs( ex ) );
+            }
+            bad += ( g[2][i] != h.u.x ) + ( g[3][i] != h.u.y ) + ( g[4][i] != h.u.z );
+        }
+
+        size_t cnt[2] = { bad, (size_t) ( d.motion() > 0 ) };
+        MPI_Allreduce( MPI_IN_PLACE, cnt, 2, MPI_UNSIGNED_LONG, MPI_SUM, d.parallel.get_comm() );
+        CHECK( cnt[0] == 0, "%zu wrong gathered values (pdims %u,%u)", cnt[0], dims.x, dims.y );
+        CHECK( cnt[1] > 0, "window did not move" );
+        nconfig++;
+    });
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Host phasespace value of a particle (spatial quantities in cell
+ *        units, relative to the window)
+ */
+double host_pha_value( host_part const & h, em2d::phasespace::quantity q ) {
+    switch( q ) {
+    case em2d::phasespace::quantity::x  : return h.X(0);
+    case em2d::phasespace::quantity::y  : return h.X(1);
+    case em2d::phasespace::quantity::ux : return h.u.x;
+    case em2d::phasespace::quantity::uy : return h.u.y;
+    case em2d::phasespace::quantity::uz : return h.u.z;
+    }
+    return 0;
+}
+
+/**
+ * @brief Tests species::dep_phasespace() (1D and 2D)
+ * 
+ * @details Phasespaces of several quantities / quantity pairs (spatial,
+ *          momentum and mixed, with ranges covering and cutting the particle
+ *          distribution) are compared with a host (double precision)
+ *          deposit, after summing over all ranks. A 2D phasespace with
+ *          quant1 <= quant0 must be left zeroed.
+ */
+int test_phasespace() {
+    test_header( __func__ );
+    int nconfig = 0;
+    using Q = em2d::phasespace::quantity;
+
+    struct p1 { Q q; float2 range; int size; };
+    struct p2 { Q q0; float2 r0; int n0; Q q1; float2 r1; int n1; };
+
+    double max_err = 0;
+    for_all_partitions( [&]( uint2 const dims ) {
+        if ( ! diag_setup::fits( dims ) ) return;
+        diag_setup d( dims, 10 );
+
+        double const dxv[2] = { d.dx.x, d.dx.y };
+        double const q = std::abs( d.s.get_q() );
+        auto const hp = host_particles( d.s.get_particles() );
+
+        // Spatial ranges in simulation units, converted to cell units for the host deposit
+        auto crange = [&]( Q const qq, float2 r ) {
+            int const a = static_cast<int>( qq );
+            if ( a < 2 ) return std::make_pair( r.x / dxv[a], r.y / dxv[a] );
+            return std::make_pair( (double) r.x, (double) r.y );
+        };
+
+        auto compare = [&]( std::vector<float> & dev, std::vector<double> & host, char const * what ) {
+            MPI_Allreduce( MPI_IN_PLACE, dev.data(), dev.size(), MPI_FLOAT, MPI_SUM, d.parallel.get_comm() );
+            MPI_Allreduce( MPI_IN_PLACE, host.data(), host.size(), MPI_DOUBLE, MPI_SUM, d.parallel.get_comm() );
+            double hmax = 0, err = 0;
+            for( size_t i = 0; i < host.size(); i++ ) {
+                hmax = std::max( hmax, std::abs( host[i] ) );
+                err  = std::max( err, std::abs( dev[i] - host[i] ) );
+            }
+            CHECK( hmax > 0, "%s: empty phasespace", what );
+            CHECK( err <= 1e-4 * hmax, "%s: max. difference %g (max. value %g, pdims %u,%u)",
+                what, err, hmax, dims.x, dims.y );
+            max_err = std::max( max_err, err / hmax );
+        };
+
+        // 1D phasespaces
+        p1 const pha1[] = {
+            { Q::x,  make_float2( 0, d.box.x ), 32 },
+            { Q::y,  make_float2( 0.5, d.box.y - 1.0 ), 20 },
+            { Q::uy, make_float2( -0.3, 0.4 ), 25 },
+        };
+        for( auto const & c : pha1 ) {
+            std::vector<double> host( c.size, 0 );
+            auto const r = crange( c.q, c.range );
+            double const rdx  = c.size / ( r.second - r.first );
+            double const norm = q * dxv[0] * dxv[1] * c.size / ( c.range.y - c.range.x );
+            for( auto const & h : hp ) {
+                double const n = ( host_pha_value( h, c.q ) - r.first ) * rdx - 0.5;
+                int const k = std::floor( n ); double const w = n - k;
+                if ( k   >= 0 && k   < c.size ) host[k  ] += ( 1 - w ) * norm;
+                if ( k+1 >= 0 && k+1 < c.size ) host[k+1] +=      w   * norm;
+            }
+            float * d_data = gpu::device::malloc<float>( c.size );
+            d.s.dep_phasespace( d_data, c.q, c.range, c.size );
+            std::vector<float> dev( c.size );
+            gpu::device::memcpy_tohost( dev.data(), d_data, c.size );
+            gpu::device::free( d_data );
+            std::string qn, ql, qu; em2d::phasespace::qinfo( c.q, qn, ql, qu );
+            compare( dev, host, qn.c_str() );
+        }
+
+        // 2D phasespaces
+        p2 const pha2[] = {
+            { Q::x,  make_float2( 0, d.box.x ), 16, Q::ux, make_float2( -0.4, 0.3 ), 12 },
+            { Q::x,  make_float2( 0, d.box.x ), 16, Q::y,  make_float2( 0, d.box.y ), 8 },
+            { Q::ux, make_float2( -0.2, 0.2 ), 10, Q::uz, make_float2( -0.3, 0.3 ), 14 },
+        };
+        for( auto const & c : pha2 ) {
+            std::vector<double> host( c.n0 * c.n1, 0 );
+            auto const r0 = crange( c.q0, c.r0 );
+            auto const r1 = crange( c.q1, c.r1 );
+            double const rdx0 = c.n0 / ( r0.second - r0.first );
+            double const rdx1 = c.n1 / ( r1.second - r1.first );
+            double const norm = q * dxv[0] * dxv[1] * ( c.n0 / ( c.r0.y - c.r0.x ) ) * ( c.n1 / ( c.r1.y - c.r1.x ) );
+            for( auto const & h : hp ) {
+                double const n0 = ( host_pha_value( h, c.q0 ) - r0.first ) * rdx0 - 0.5;
+                double const n1 = ( host_pha_value( h, c.q1 ) - r1.first ) * rdx1 - 0.5;
+                int const k0 = std::floor( n0 ); double const w0 = n0 - k0;
+                int const k1 = std::floor( n1 ); double const w1 = n1 - k1;
+                for( int j = 0; j < 2; j++ ) for( int i = 0; i < 2; i++ ) {
+                    int const a = k0 + i, b = k1 + j;
+                    if ( a >= 0 && a < c.n0 && b >= 0 && b < c.n1 )
+                        host[ b * c.n0 + a ] += ( i ? w0 : 1 - w0 ) * ( j ? w1 : 1 - w1 ) * norm;
+                }
+            }
+            float * d_data = gpu::device::malloc<float>( c.n0 * c.n1 );
+            d.s.dep_phasespace( d_data, c.q0, c.r0, c.n0, c.q1, c.r1, c.n1 );
+            std::vector<float> dev( c.n0 * c.n1 );
+            gpu::device::memcpy_tohost( dev.data(), d_data, c.n0 * c.n1 );
+            gpu::device::free( d_data );
+            std::string qn0, qn1, ql, qu;
+            em2d::phasespace::qinfo( c.q0, qn0, ql, qu );
+            em2d::phasespace::qinfo( c.q1, qn1, ql, qu );
+            compare( dev, host, ( qn0 + qn1 ).c_str() );
+        }
+
+        // Invalid 2D phasespace (quant1 <= quant0): data is only zeroed
+        {
+            int const n = 8 * 8;
+            float * d_data = gpu::device::malloc<float>( n );
+            std::vector<float> dev( n, 1 );
+            gpu::host::memcpy_todevice( d_data, dev.data(), n );
+            d.s.dep_phasespace( d_data, Q::uz, make_float2( -1, 1 ), 8, Q::x, make_float2( 0, d.box.x ), 8 );
+            gpu::device::memcpy_tohost( dev.data(), d_data, n );
+            gpu::device::free( d_data );
+            bool zero = true;
+            for( auto v : dev ) zero = zero && ( v == 0 );
+            CHECK( zero, "uz-x phasespace not zeroed" );
+        }
+        nconfig++;
+    });
+    if ( mpi::rank() == 0 ) printf( "  max. rel. difference %.1e\n", max_err );
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Writes the species diagnostics (charge, particles, 1D / 2D
+ *        phasespaces) after the moving window has moved, and checks that
+ *        the files exist
+ * 
+ * @note Run on the largest partition that fits. The file contents can be
+ *       checked with the zdf Python module, e.g. the total charge (sum of
+ *       electrons-charge * dx.x dx.y) must equal -box.x box.y, and the
+ *       particle x positions must lie inside the window (axis min / max of
+ *       the charge file).
+ */
+int test_diag_save() {
+    test_header( __func__ );
+    int nconfig = 0;
+    using Q = em2d::phasespace::quantity;
+
+    // Use the largest partition that fits
+    uint2 dims = make_uint2( 0, 0 );
+    for_all_partitions( [&]( uint2 const pd ) {
+        if ( diag_setup::fits( pd ) && dims.x == 0 ) dims = pd;
+    });
+    if ( dims.x == 0 ) return test_result( __func__, nconfig );
+
+    diag_setup d( dims, 10 );
+    d.s.save_charge();
+    d.s.save();
+    d.s.save_phasespace( Q::x, make_float2( 0, d.box.x ), 32 );
+    d.s.save_phasespace( Q::x, make_float2( 0, d.box.x ), 32, Q::ux, make_float2( -0.5, 0.5 ), 24 );
+    d.s.save_phasespace( Q::x, make_float2( 0, d.box.x ), 32, Q::y, make_float2( 0, d.box.y ), 16 );
+
+    if ( mpi::root() ) {
+        char it[16]; snprintf( it, sizeof(it), "%06d", (int) d.s.get_iter() );
+        std::string const files[] = {
+            std::string( "CHARGE/electrons/electrons-charge-" ) + it + ".zdf",
+            std::string( "PARTICLES/electrons/particles-electrons-" ) + it + ".zdf",
+            std::string( "PHASESPACE/electrons/electrons-x-" ) + it + ".zdf",
+            std::string( "PHASESPACE/electrons/electrons-xux-" ) + it + ".zdf",
+            std::string( "PHASESPACE/electrons/electrons-xy-" ) + it + ".zdf",
+        };
+        for( auto const & f : files ) {
+            CHECK( std::filesystem::exists( f ), "file %s not found", f.c_str() );
+        }
+        printf( "  pdims %u,%u, window motion %g, wrote CHARGE/, PARTICLES/ and PHASESPACE/ files\n",
+            dims.x, dims.y, d.motion() );
+    }
+    nconfig++;
+
+    return test_result( __func__, nconfig );
+}
+
+/**
  * @brief Cold plasma (Langmuir) oscillation along each direction
  *
  * @details Electrons with a sinusoidal velocity perturbation along `axis`,
@@ -4736,6 +5649,14 @@ int main( int argc, char *argv[] ) {
     errors += test_count_seg();
     errors += test_plasma_osc();
     errors += test_energy();
+    errors += test_mov_window_emf();
+    errors += test_mov_window_inj();
+    errors += test_cathode_inj();
+    errors += test_cathode_emf();
+    errors += test_cathode_gauss();
+    errors += test_gather();
+    errors += test_phasespace();
+    errors += test_diag_save();
 
     if ( mpi::root() ) {
         std::cout << ansi::bold << ( errors ? ansi::red + "Some tests failed" : ansi::green + "All tests passed" )
