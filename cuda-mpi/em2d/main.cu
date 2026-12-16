@@ -43,6 +43,15 @@ char const * splitter_name( em2d::species::splitter const s ) {
 }
 
 /**
+ * @brief Description of the move / deposit blocks per SM setting (-b option)
+ */
+std::string blocks_name( int const min_blocks ) {
+    if ( min_blocks < 0 ) return std::to_string( em2d::species::opt_move_sm_blocks ) + " (default)";
+    if ( min_blocks == 0 ) return "compiler default";
+    return std::to_string( min_blocks );
+}
+
+/**
  * @brief Name of a current deposit mode (-m option)
  */
 char const * deposit_name( em2d::species::deposit const d ) {
@@ -75,14 +84,14 @@ struct run_options {
     /// @brief Count trajectory segments
     bool count_seg = false;
     /// @brief Minimum number of move / deposit blocks per SM (0 - compiler default)
-    int min_blocks = 0;
+    int min_blocks = -1;
 
     /// @brief Sets the current deposit options of a species
     void set_deposit( em2d::species & sp ) const {
         sp.split_type      = split;
         sp.deposit_type    = deposit;
         sp.count_seg       = count_seg;
-        sp.move_min_blocks = min_blocks;
+        if ( min_blocks >= 0 ) sp.move_min_blocks = min_blocks;
     }
 
     /// @brief Global number of tiles, using `def` if not set
@@ -187,7 +196,7 @@ void test_weibel( run_options const & opt ) {
         std::cout << "Iterations       : " << imax << '\n';
         std::cout << "Splitter         : " << splitter_name( opt.split ) << '\n';
         std::cout << "Deposit          : " << deposit_name( opt.deposit ) << '\n';
-        std::cout << "Deposit blocks/SM: " << ( opt.min_blocks ? std::to_string( opt.min_blocks ) : std::string( "compiler default" ) ) << '\n';
+        std::cout << "Deposit blocks/SM: " << blocks_name( opt.min_blocks ) << '\n';
         std::cout << "Diagnostics      : ";
         if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
         else std::cout << "none\n";
@@ -302,7 +311,7 @@ void test_lwfa( run_options const & opt ) {
         std::cout << "Iterations       : " << imax << '\n';
         std::cout << "Splitter         : " << splitter_name( opt.split ) << '\n';
         std::cout << "Deposit          : " << deposit_name( opt.deposit ) << '\n';
-        std::cout << "Deposit blocks/SM: " << ( opt.min_blocks ? std::to_string( opt.min_blocks ) : std::string( "compiler default" ) ) << '\n';
+        std::cout << "Deposit blocks/SM: " << blocks_name( opt.min_blocks ) << '\n';
         std::cout << "Diagnostics      : ";
         if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
         else std::cout << "none\n";
@@ -444,8 +453,9 @@ void cli_help( char * argv0 ) {
     std::cerr << "  -c              Count trajectory segments (prints the average number\n";
     std::cerr << "                  of segments per particle push)\n";
     std::cerr << "  -b <blocks>     Minimum number of move / deposit blocks per SM requested\n";
-    std::cerr << "                  from the compiler (__launch_bounds__): 0 (default,\n";
-    std::cerr << "                  compiler choice), 4, 5 or 6\n";
+    std::cerr << "                  from the compiler (__launch_bounds__): 0 (compiler\n";
+    std::cerr << "                  choice), 4, 5 or 6. Defaults to 5, see\n";
+    std::cerr << "                  species::opt_move_sm_blocks\n";
     std::cerr << '\n';
     std::cerr << "Available tests: weibel, lwfa, gc\n";
 }

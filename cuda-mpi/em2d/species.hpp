@@ -295,10 +295,23 @@ public:
     ///        test the set processing.
     int deposit_max_np;
 
-    /// @brief Minimum number of move / deposit blocks per SM requested from the
-    ///        compiler (`__launch_bounds__`), limiting register use: 0 (compiler
-    ///        default, the default value), 4, 5 or 6. Used for benchmarking.
+    /**
+     * @brief Minimum number of move / deposit blocks per SM requested from the
+     *        compiler (`__launch_bounds__`), limiting register use: 0 (compiler
+     *        default), 4, 5 or 6. Defaults to opt_move_sm_blocks.
+     */
     int move_min_blocks;
+
+    /**
+     * @brief Default minimum number of move / deposit blocks per SM
+     *
+     * @note 5 blocks of 256 threads per SM limits the kernel to 48 registers
+     *       (case by case split: 4 / 8 bytes of spills with fixed64, 12 / 20
+     *       with fp32), instead of 56 (fixed64) / 55 (fp32) registers and 4
+     *       blocks per SM. Weibel benchmark on an A100 (16 x 16 tiles of
+     *       32 x 32): fixed64 10.27 vs 10.15 GPart/s, fp32 9.28 vs 8.85 GPart/s.
+     */
+    static constexpr int opt_move_sm_blocks = 5;
 
     /**
      * @brief Construct a new Species object
@@ -331,7 +344,7 @@ public:
         count_seg  = false;
         deposit_type   = species::deposit::fixed64;
         deposit_max_np = acc::fixed64::max_np;
-        move_min_blocks = 0;
+        move_min_blocks = opt_move_sm_blocks;
 
         // Nullify pointers to data structures
         particles = nullptr;
