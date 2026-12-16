@@ -665,6 +665,11 @@ public:
     void info_np() {
         particles->info_np();
     }
+
+    /**
+     * @brief Access to the particle data (e.g. for tests)
+     */
+    part2d::particles & get_particles() const { return * particles; }
 };
 
 } // namespace em2ds

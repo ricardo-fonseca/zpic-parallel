@@ -510,7 +510,12 @@ namespace kernel {
  * @brief Add up the local field energy (sum of squared field values)
  * 
  * @note Launch with one block per local tile; d_energy must be zeroed before
- *       the launch
+ *       the launch. The block size must be a multiple of the warp size (at
+ *       most 1024 threads)
+ * @note The values are added up inside each warp and then inside the block
+ *       (shared memory), so that each block does a single set of 6 global
+ *       atomic operations (as em3d / em3ds, where one set per warp was very
+ *       slow)
  * 
  * @param E_fld     Electric field
  * @param B_fld     Magnetic field
@@ -540,33 +545,38 @@ void get_energy(
         float3 const efld = E[ j * ystride + i ];
         float3 const bfld = B[ j * ystride + i ];
 
-        ene_E.x += efld.x * efld.x;
-        ene_E.y += efld.y * efld.y;
-        ene_E.z += efld.z * efld.z;
+        ene_E.x += static_cast<double>(efld.x) * efld.x;
+        ene_E.y += static_cast<double>(efld.y) * efld.y;
+        ene_E.z += static_cast<double>(efld.z) * efld.z;
 
-        ene_B.x += bfld.x * bfld.x;
-        ene_B.y += bfld.y * bfld.y;
-        ene_B.z += bfld.z * bfld.z;
+        ene_B.x += static_cast<double>(bfld.x) * bfld.x;
+        ene_B.y += static_cast<double>(bfld.y) * bfld.y;
+        ene_B.z += static_cast<double>(bfld.z) * bfld.z;
     }
 
-    // Add up energy from in all warps
-    ene_E.x = gpu::warp::reduce_add( ene_E.x );
-    ene_E.y = gpu::warp::reduce_add( ene_E.y );
-    ene_E.z = gpu::warp::reduce_add( ene_E.z );
+    // Add up energy inside each warp
+    double ene[6] = { ene_E.x, ene_E.y, ene_E.z, ene_B.x, ene_B.y, ene_B.z };
+    for( int c = 0; c < 6; c++ ) ene[c] = gpu::warp::reduce_add( ene[c] );
 
-    ene_B.x = gpu::warp::reduce_add( ene_B.x );
-    ene_B.y = gpu::warp::reduce_add( ene_B.y );
-    ene_B.z = gpu::warp::reduce_add( ene_B.z );
+    /// @brief [shared] Warp partial sums
+    __shared__ double _warp_ene[ 32 ][ 6 ];
 
-    // Add warp energy to global memory
+    const int warp_id = gpu::block::thread_rank() / gpu::warp_size;
+    const int nwarps  = ( gpu::block::num_threads() + gpu::warp_size - 1 ) / gpu::warp_size;
     if ( gpu::warp::thread_rank() == 0 ) {
-        gpu::device::atomic_fetch_add( &(d_energy[0]), ene_E.x );
-        gpu::device::atomic_fetch_add( &(d_energy[1]), ene_E.y );
-        gpu::device::atomic_fetch_add( &(d_energy[2]), ene_E.z );
+        for( int c = 0; c < 6; c++ ) _warp_ene[ warp_id ][ c ] = ene[c];
+    }
+    gpu::block::sync();
 
-        gpu::device::atomic_fetch_add( &(d_energy[3]), ene_B.x );
-        gpu::device::atomic_fetch_add( &(d_energy[4]), ene_B.y );
-        gpu::device::atomic_fetch_add( &(d_energy[5]), ene_B.z );
+    // Add up energy from all warps (first warp) and add the block total to
+    // the global values
+    if ( warp_id == 0 ) {
+        const int lane = gpu::warp::thread_rank();
+        for( int c = 0; c < 6; c++ ) {
+            double v = ( lane < nwarps ) ? _warp_ene[ lane ][ c ] : 0;
+            v = gpu::warp::reduce_add( v );
+            if ( lane == 0 ) gpu::device::atomic_fetch_add( & d_energy[c], v );
+        }
     }
 }
 
@@ -588,7 +598,7 @@ void emf::get_energy( double3 & ene_E, double3 & ene_B ) const {
 
     // Add up energy from all local cells
     dim3 grid( E->get_local_ntiles().x, E->get_local_ntiles().y );
-    dim3 block( 1024 );
+    dim3 block( 256 );
     kernel::get_energy <<< grid, block >>> ( 
         E->view(), B->view(), d_energy
     );

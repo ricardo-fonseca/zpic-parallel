@@ -883,7 +883,9 @@ void test_weibel( )
 
     sim.add_species( positrons );
 
-#if 0
+    // Diagnostic frequency
+    int const ndump = 50;
+
     // Lambda function for diagnostic output
     auto diag = [ & ]( ) {
         sim.emf.save(em2ds::emf::quantity::b, fcomp::x);
@@ -897,13 +899,7 @@ void test_weibel( )
             em2ds::phasespace::quantity::ux, float2{-2, 2}, 256,
             em2ds::phasespace::quantity::uy, float2{-2, 2}, 256
         );
-
-        sim.energy_info();
     };
-#else
-    // Disable diagnostic output
-    auto diag = [] () {};
-#endif
 
     // Run simulation    
     int const imax = 500;
@@ -917,17 +913,22 @@ void test_weibel( )
 
     while (sim.get_iter() < imax)
     {     
-        if ( sim.get_iter() % 50 == 0 ) {
+        unsigned int const n = sim.get_iter();
+        if ( ndump > 0 && n % ndump == 0 ) {
+            if ( sim.parallel.root() )
+                std::cout << "i = " << sim.get_iter() << '\n';
             diag();
-            if ( sim.parallel.root() ) 
-                std::cout << "i = " << sim.get_iter() << '\n';    
-        }       
-        sim.advance();
+        }
+        bool const energy = ( n == 0 || n + 1 == static_cast<unsigned int>( imax ) );
+        sim.advance( energy );
+        if ( n == 0 ) sim.energy_info();
     }
 
     timer.stop();
 
-    diag();
+    if ( ndump > 0 ) diag();
+
+    sim.energy_info();
 
     auto nmove = sim.get_nmove();
     if ( sim.parallel.root() ) {

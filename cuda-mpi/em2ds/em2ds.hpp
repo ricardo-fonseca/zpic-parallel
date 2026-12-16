@@ -77,6 +77,13 @@ class simulation {
     /// @brief number of iterations
     unsigned int iter;
 
+    /// @brief Iteration of the stored energy diagnostic data (-1 if none),
+    ///        see advance( energy )
+    long energy_iter = -1;
+
+    /// @brief Field energy (global, per component) at iteration energy_iter
+    double3 fld_ene_E = double3{0}, fld_ene_B = double3{0};
+
     public:
 
     /// @brief Global number of tiles
@@ -186,9 +193,22 @@ class simulation {
 
     /**
      * @brief Advance simulation 1 iteration
-     * 
+     *
+     * @param energy    (optional) Compute the energy diagnostic for this
+     *                  iteration: the field energy is computed before the
+     *                  particle advance, at the same time as the (time
+     *                  centered) particle energy computed in the particle
+     *                  push. Use energy_info() / get_energy() after the
+     *                  advance. Defaults to false.
      */
-    void advance( ) {
+    void advance( bool const energy = false ) {
+
+        // Field energy (time n) for the energy diagnostic. The particle
+        // energy is computed in the push, time centered at the same time
+        if ( energy ) {
+            emf.get_energy( fld_ene_E, fld_ene_B );
+            energy_iter = iter;
+        }
 
         // Zero global current and charge
         current.zero( );
@@ -224,44 +244,93 @@ class simulation {
     double get_t() const { return iter * double(dt); };
 
     /**
+     * @brief Checks if energy diagnostic data is available, i.e. if the last
+     *        iteration was advanced with advance( true )
+     *
+     * @return  `true` if the data is available
+     */
+    bool has_energy() const {
+        return energy_iter >= 0 && static_cast<unsigned long>( energy_iter ) + 1 == iter;
+    }
+
+    /**
+     * @brief Iteration of the energy diagnostic data (iter - 1, the time
+     *        level of the fields before the last particle advance)
+     *
+     * @return long     Iteration, -1 if no data is available
+     */
+    long get_energy_iter() const { return has_energy() ? energy_iter : -1; }
+
+    /**
+     * @brief Get global energy values (particle energy per species and field
+     *        energy per component), time centered at iteration
+     *        get_energy_iter()
+     *
+     * @note Requires the last iteration to be advanced with advance( true ),
+     *       calls util::fatal() otherwise
+     * @note Collective, the values are returned on all nodes
+     *
+     * @param part_ene  (out) Kinetic energy of each species
+     * @param ene_E     (out) Electric field energy (per component)
+     * @param ene_B     (out) Magnetic field energy (per component)
+     */
+    void get_energy( std::vector<double> & part_ene, double3 & ene_E, double3 & ene_B ) {
+        if ( ! has_energy() ) {
+            util::fatal( "simulation::get_energy(): no energy data, the last iteration must be advanced with advance( true )" );
+        }
+
+        part_ene.resize( species.size() );
+        for ( unsigned i = 0; i < species.size(); i++ )
+            part_ene[i] = species[i] -> get_energy();
+        if ( ! part_ene.empty() )
+            parallel.allreduce( part_ene.data(), part_ene.size(), mpi::sum );
+
+        // Stored field energy (emf::get_energy() returns global values, it
+        // must not be reduced again)
+        ene_E = fld_ene_E;
+        ene_B = fld_ene_B;
+    }
+
+    /**
      * @brief Print global energy diagnostic
+     *
+     * @note The energies are time centered at the time level of the fields
+     *       before the last particle advance (n = iter - 1): the last
+     *       iteration must be advanced with advance( true )
      * @note must be called by all MPI nodes
      */
     void energy_info() {
-        if ( parallel.root() ) {
-            std::cout << "(*info*) Energy at n = " << iter << ", t = " << iter * double(dt)  << '\n';
-        }
-        
-        double part_ene = 0;
-        for (unsigned i = 0; i < species.size(); i++) {
-            double kin = species[i]->get_energy();
-            parallel.reduce( &kin, 1, mpi::sum );
-            
-            if ( parallel.root() )
-                std::cout << "(*info*) " << species[i]->name << " = " << kin << '\n';
 
-            part_ene += kin;
+        if ( ! has_energy() ) {
+            if ( parallel.root() ) {
+                std::cout << "(*warning*) energy_info(): no energy data at n = " << iter
+                          << ", use advance( true ) in the previous iteration\n";
+            }
+            return;
         }
 
-        if ( species.size() > 1 && parallel.root() ) 
-            std::cout << "(*info*) Total particle energy = " << part_ene << '\n';
-
+        std::vector<double> part_ene;
         double3 ene_E, ene_B;
-        emf.get_energy( ene_E, ene_B );
-
-        // MPI does not natively support MPI_SUM for double3
-        // We could implement it, but this is simpler
-        double ene_fld[6] = {ene_E.x,ene_E.y,ene_E.z,ene_B.x, ene_B.y, ene_B.z};
-
-        parallel.reduce( ene_fld, 6, mpi::sum );
+        get_energy( part_ene, ene_E, ene_B );
 
         if ( parallel.root() ) {
-            std::cout << "(*info*) Electric field = " << ene_fld[0] + ene_fld[1] + ene_fld[2] << '\n';
-            std::cout << "(*info*) Magnetic field = " << ene_fld[3] + ene_fld[4] + ene_fld[5] << '\n';
+            std::cout << "(*info*) Energy at n = " << energy_iter << ", t = " << energy_iter * double(dt)  << '\n';
 
-            double total = part_ene;
-            for( int i = 0; i < 6; i++ ) total += ene_fld[i];
-            std::cout << "(*info*) total = " << total << '\n';
+            double total_part = 0;
+            for ( unsigned i = 0; i < species.size(); i++ ) {
+                std::cout << "(*info*) " << species[i]->name << " = " << part_ene[i] << '\n';
+                total_part += part_ene[i];
+            }
+
+            if ( species.size() > 1 )
+                std::cout << "(*info*) Total particle energy = " << total_part << '\n';
+
+            double const efld = ene_E.x + ene_E.y + ene_E.z;
+            double const bfld = ene_B.x + ene_B.y + ene_B.z;
+
+            std::cout << "(*info*) Electric field = " << efld << '\n';
+            std::cout << "(*info*) Magnetic field = " << bfld << '\n';
+            std::cout << "(*info*) total = " << total_part + efld + bfld << '\n';
         }
     }
 

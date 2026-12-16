@@ -468,7 +468,8 @@ void move_deposit(
         }
     } else {
         // only 1 block deposits to each buffer, no need for atomic ops
-        for( auto i =  gpu::block::thread_rank(); i < current.tile_vol; i+= gpu::block::num_threads() )
+        // dev_J / shm_J are float views of the float3 grid (3 values per cell)
+        for( auto i =  gpu::block::thread_rank(); i < 3 * current.tile_vol; i+= gpu::block::num_threads() )
             dev_J[ i ] += shm_J[ i ];
         for( auto i =  gpu::block::thread_rank(); i < charge.tile_vol; i+= gpu::block::num_threads() )
             dev_rho[i] += shm_rho[i];
