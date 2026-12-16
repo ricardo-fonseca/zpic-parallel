@@ -6,6 +6,7 @@
 
 #include "parallel/partition.hpp"
 #include "part2d/particles.hpp"
+#include "part/deposit_acc.cuh"
 
 #include "emf.hpp"
 #include "current.hpp"
@@ -59,6 +60,23 @@ public:
 
     enum class pusher{ boris = 0, euler };
     struct bc { enum type { open = 0, comm, periodic, reflecting }; };
+
+    /**
+     * @brief Current / charge accumulation in the move / deposit kernel (see
+     *        acc::)
+     *
+     * - fixed64: 64 bit fixed point shared memory accumulators, in units of
+     *   |q| 2^-50, using 2 native 32 bit atomics per value. The result does
+     *   not depend on the order of the atomic operations. A single particle
+     *   adds at most |q| to any node / current component (the current is
+     *   q v times the node weights, with |v| < 1 and weights <= 1; the charge
+     *   is q times the node weights), so particles are processed in sets of
+     *   at most deposit_max_np (<= acc::fixed64::max_np) particles to avoid
+     *   overflow.
+     * - fp32: float shared memory accumulators (float atomics are CAS loops
+     *   on sm_80), but half the shared memory.
+     */
+    using deposit = acc::type;
     using bc_type = bounds_2d<bc::type>;
 
 protected:
@@ -242,6 +260,16 @@ public:
     /// @brief Type of particle pusher to use
     species::pusher push_type;
 
+    /// @brief Current / charge accumulation in the move / deposit kernel
+    ///        (defaults to deposit::fixed64)
+    species::deposit deposit_type;
+
+    /// @brief Maximum number of particles deposited per accumulator set
+    ///        (deposit::fixed64 only). Must be in [1, acc::fixed64::max_np],
+    ///        defaults to acc::fixed64::max_np; smaller values are used to
+    ///        test the set processing.
+    int deposit_max_np;
+
     /**
      * @brief Construct a new Species object
      * 
@@ -268,6 +296,8 @@ public:
         udist     = std::make_unique<udist::none>();
         global_bc = species::bc_type (species::bc::periodic);
         push_type = species::pusher::boris;
+        deposit_type   = species::deposit::fixed64;
+        deposit_max_np = acc::fixed64::max_np;
 
         // Nullify pointers to data structures
         particles = nullptr;
@@ -555,6 +585,13 @@ public:
         // Normalize and return
         return energy * q * m_q * dx.x * dx.y;
     }
+
+    /**
+     * @brief Particle charge (simulation units)
+     *
+     * @return float
+     */
+    float get_q() const { return q; }
 
     /**
      * @brief Returns total number of particles moved on local node

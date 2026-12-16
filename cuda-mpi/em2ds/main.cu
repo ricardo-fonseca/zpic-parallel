@@ -1,924 +1,206 @@
+/**
+ * @file main.cu
+ * @brief em2ds simulation driver
+ *
+ * @details Runs a simulation test / benchmark, selected on the command line.
+ *          The unit tests are in test.cu (`make test`). The parallel
+ *          partition is always (1, P), where P is the number of MPI
+ *          processes (cuFFTMp slab distribution along y).
+ *
+ *          Example: 2D Weibel instability on 1 GPU
+ *
+ *              ./zpic -t weibel
+ *
+ *          Example: 2D Weibel instability, 4 processes sharing 1 GPU
+ *
+ *              ./mpgrun 4 ./zpic -t weibel
+ *
+ *          See `./zpic -h` for all options.
+ */
+
+#include <unistd.h> // For getopt
 #include <iostream>
+#include <cstdio>
+#include <string>
 
 #include "core/gpu.cuh"
-#include "grid/tiled2d.cuh"
-#include "grid/tiled2d_vec3.cuh"
-
+#include "core/vec_types.cuh"
 #include "parallel/mpi.hpp"
 #include "util/term.hpp"
-#include "util/complex.hpp"
-
-#include "core/bounds.hpp"
-#include "core/vec_types.cuh"
-#include "grid/grid.cuh"
-
-#include "em2ds.hpp"
-
-namespace kernel {
-
-__global__
-void test_tiled( 
-    grid::tiled2d_view<float> tiles,
-    uint2 const global_ntiles )
-{
-    const uint2  tile_idx = { blockIdx.x, blockIdx.y };
-    auto * const __restrict__ tile_data = tiles.tile_data( tile_idx );
-
-    const float tile_val = ( tiles.local_tile_start.y + tile_idx.y ) * global_ntiles.x + 
-                           ( tiles.local_tile_start.x + tile_idx.x );
-
-    for( auto idx = gpu::block::thread_rank(); 
-        idx < tiles.tile_dims.y * tiles.tile_dims.x; 
-        idx += gpu::block::num_threads() ) {
-        const auto iy = idx / tiles.tile_dims.x; 
-        const auto ix = idx % tiles.tile_dims.x;
-        tile_data[iy * tiles.tile_ystride() + ix] = tile_val;
-    }
-}
-
-} // namespace kernel
-
-void test_tiled_grid( ) {
-    
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Running " << __func__ << "()...";
-        std::cout << ansi::reset << std::endl;
-    }
-
-    // Parallel partition
-    // uint2 partition = make_uint2( 1, 4 );
-    // uint2 partition = make_uint2( 4, 1 );
-    uint2 partition = make_uint2( 2, 2 );
-
-    // Global number of tiles
-    const uint2 global_ntiles = { 4, 4 };
-    //const uint2 global_ntiles = { 3, 2 };
-
-
-    const uint2 tile_dims     = { 12, 12 };
-
-    bounds_2d<unsigned int> gc;
-    gc.x = {1,2};
-    gc.y = {1,2};
-
-    mpi::cart2d parallel( partition );
-
-    grid::tiled2d<float> data( global_ntiles, tile_dims, gc, parallel );
-    data.name = "Test grid";
-
-    // Get local number of tiles
-    const auto ntiles   = data.get_local_ntiles();
-
-    if ( mpi::root() ) {
-        std::cout << "Setting values...\n";
-    }
-
-    data.zero( );
-//    data.set( 123.0 );
-
-    dim3 grid( ntiles.x, ntiles.y );
-    dim3 block( 64 );
-    kernel::test_tiled <<< grid, block >>>
-        (data.view(), global_ntiles );
-
-    data.add_from_gc();
-    data.copy_to_gc();
-
-    for( auto i = 0; i < 10; i++) {
-        data.x_shift_left( 1 );
-    }
-
-    data.kernel3_x( 1., 2., 1. );
-    data.kernel3_y( 1., 2., 1. );
-
-    parallel.barrier();
-    if ( mpi::root() )
-        std::cout << "Saving data...\n";
-
-    data.save( "cuda-mpi/cuda-mpi.zdf" );
-    gpu::device::check();
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Done!\n";
-        std::cout << ansi::reset;
-    }      
-}
-
-namespace kernel {
-
-__global__
-void test_vec3( 
-    grid::tiled2d_vec3_view<float> tiles,
-    uint2 const global_ntiles, uint2 const local_tile_start )
-{
-    const uint2  tile_idx = { blockIdx.x, blockIdx.y };
-    auto * const __restrict__ tile_data = tiles.tile_data( tile_idx );
-
-    const float tile_val = ( local_tile_start.y + tile_idx.y ) * global_ntiles.x + 
-                           ( local_tile_start.x + tile_idx.x );
-
-    for( auto idx = gpu::block::thread_rank(); 
-        idx < tiles.tile_dims.y * tiles.tile_dims.x; 
-        idx += gpu::block::num_threads() ) {
-        const auto iy = idx / tiles.tile_dims.x; 
-        const auto ix = idx % tiles.tile_dims.x;
-        tile_data[iy * tiles.tile_ystride() + ix] = make_float3( 1 + tile_val, 2 + tile_val, 3 + tile_val );;
-    }
-}
-
-}
-
-void test_tiled_vec3_grid( ) {
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Running test_grid()\n";
-        std::cout << ansi::reset;
-        std::cout << "Declaring test_vec3grid<float> data...\n";
-    }
-
-    // Parallel partition
-    uint2 partition = make_uint2( 2, 2 );
-
-    const uint2 global_ntiles = { 8, 8 };
-    const uint2 tile_dims = { 16,16 };
-    
-    bounds_2d<unsigned int> gc;
-    gc.x = {1,2};
-    gc.y = {1,2};
-
-    mpi::cart2d parallel( partition );
-
-    grid::tiled2d_vec3< float > data( global_ntiles, tile_dims, gc, parallel );
-
-    // Get local number of tiles
-    const auto local_ntiles = data.get_local_ntiles();
-
-    uint2 const local_tile_start = data.get_local_tile_start();
-
-    // Set zero
-    data.zero( );
-
-    // Set constant
-    // data.set( float3{1.0, 2.0, 3.0} );
-
-/*
-    // Set different value per tile
-    dim3 grid( local_ntiles.x, local_ntiles.y );
-    dim3 block( 64 );
-    kernel::test_vec3 <<< grid, block >>>
-        (data.view(), global_ntiles, local_tile_start );
-*/
-    data.copy_to_gc( );
-
-    data.add_from_gc( );
-    data.copy_to_gc( );
-
-    for( int i = 0; i < 5; i++ ) {
-        data.x_shift_left( 1 );
-    }
-
-    data.kernel3_x( 1., 2., 1. );
-    data.kernel3_y( 1., 2., 1. );
-
-    if ( mpi::root() )
-        std::cout << "Saving data...\n";
-
-    data.save( fcomp::x, "cuda-mpi/mpi-vec3-x.zdf" );
-    data.save( fcomp::y, "cuda-mpi/mpi-vec3-y.zdf" );
-    data.save( fcomp::z, "cuda-mpi/mpi-vec3-z.zdf" );
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Done!\n";
-        std::cout << ansi::reset;
-    }
-}
-
-#if 0
-
-void test_halo( ) {
-    
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Running " << __func__ << "()...";
-        std::cout << ansi::reset << std::endl;
-    }
-
-    // Parallel partition
-    uint2 partition = make_uint2( 2, 2 );
-
-    // Global grid dimensions
-    const uint2 global_dims = { 1024, 512 };
-
-    // Guard cells
-    bounds_2d<unsigned int> gc;
-    gc.x = {1,2};
-    gc.y = {3,4};
-
-    mpi::cart2d parallel( partition );
-
-    grid::halo2d<float> data( global_dims, gc, parallel );
-
-    const auto local_dims = data.get_local_dims();
-    mpi::cout << "local dims: " << local_dims << '\n';
-    parallel.barrier();
-
-    const auto local_start  = data.get_local_start();
-    mpi::cout << "local start: " << local_start << '\n';
-
-    if ( mpi::root() ) {
-        std::cout << "Setting values...\n";
-    }
-
-    data.zero( );
-
-    //    data.set( 1.0 );
-
-    auto stridey = data.get_local_ext_dims().x;
-    auto * __restrict__ buffer = & data.data()[ data.get_offset() ];
-    for( int iy = 0; iy < static_cast<int>(local_dims.y); iy++ ) {
-        for( int ix = 0; ix < static_cast<int>(local_dims.x); ix++ ) {
-            buffer[ iy * stridey + ix ] = (local_start.y + iy ) + (local_start.x + ix );
-        }
-    }
-    data.copy_to_gc();
-
-    data.add_from_gc();
-    data.copy_to_gc();
-
-    for( auto i = 0; i < 5; i++)
-       data.x_shift_left( 1 );
-
-    // data.kernel3_x( 1., 2., 1. );
-    data.kernel3_y( 1., 2., 1. );
-
-    parallel.barrier();
-    if ( mpi::root() )
-        std::cout << "Saving data...\n";
-
-    data.save( "mpi/mpi.zdf" );
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Done!\n";
-        std::cout << ansi::reset;
-    }      
-}
-
-#endif
-
-namespace kernel {
-
-/**
- * @brief Fills grid values for test_flat
- *
- * @note Must be called with <<< local_dims.y, threads per block >>>
- * 
- * @param buffer 
- * @param local_dims 
- * @param local_start 
- */
-__global__
-void test_flat( float * __restrict__ buffer, const uint2 local_dims, const uint2 local_start ) {
-
-    // Kernel must be called with one block per line
-    const int iy = blockIdx.x;
-    const int stridey = local_dims.x;
-
-    for( int ix = gpu::block::thread_rank(); ix < local_dims.x; ix += gpu::block::num_threads()) {
-        buffer[ iy * stridey + ix ] = (local_start.y + iy ) + (local_start.x + ix );
-    }
-}
-
-
-} // namespace kernel
-
-
-void test_flat( ) {
-    
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Running " << __func__ << "()...";
-        std::cout << ansi::reset << std::endl;
-    }
-
-    // Parallel partition
-    uint2 partition = make_uint2( 2, 2 );
-
-    // Global grid dimensions
-    const uint2 global_dims = { 1024, 512 };
-
-    mpi::cart2d parallel( partition );
-
-    grid::flat2d<float> data( global_dims, parallel );
-
-    const auto local_dims = data.get_local_dims();
-    mpi::cout << "local dims: " << local_dims << '\n';
-    parallel.barrier();
-
-    const auto local_start  = data.get_local_start();
-    mpi::cout << "local start: " << local_start << '\n';
-
-    if ( mpi::root() ) {
-        std::cout << "Setting values...\n";
-    }
-
-    // data.zero( );
-    // data.set( 1.0 );
-
-    kernel::test_flat <<< local_dims.y, 64 >>> (
-        & data.data()[ 0 ], local_dims, local_start
-    );
-
-    parallel.barrier();
-    if ( mpi::root() )
-        std::cout << "Saving data...\n";
-
-    data.save( "cuda-mpi/cuda-mpi.zdf" );
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Done!\n";
-        std::cout << ansi::reset;
-    }      
-}
-
-#include "grid/fft2d.cuh"
-
-namespace kernel {
-__global__
-void test_fft_tile( grid::tiled2d_view<float> tiles, uint2 const tile_start ) {
-
-    auto tx = blockIdx.x;
-    auto ty = blockIdx.y;
-
-    float * const __restrict__ tile_data = tiles.tile_data( tx, ty );
-    
-    unsigned int ix0 = ( tile_start.x + tx ) * tiles.tile_dims.x;
-    unsigned int iy0 = ( tile_start.y + ty ) * tiles.tile_dims.y;
-    
-    for( auto idx = gpu::block::thread_rank(); 
-        idx < tiles.tile_dims.y * tiles.tile_dims.x; 
-        idx += gpu::block::num_threads() ) {
-        const auto iy = idx / tiles.tile_dims.x; 
-        const auto ix = idx % tiles.tile_dims.x;
-
-        float x = ( ix0 + ix - 512.0f ) / 512.f;
-        float y = ( iy0 + iy - 256.0f ) / 256.f;
-        tile_data[ iy * tiles.tile_ystride() + ix ] = 
-            exp( - (x*x)/0.001 - (y*y)/0.006 );
-    }
-}
-
-} // namespace kernel
-
-void test_fft_tile( ) {
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Running " << __func__ << "()...";
-        std::cout << ansi::reset << std::endl;
-    }
-
-    mpi::cart2d parallel( uint2 { 1, 4 } );
-    const uint2 global_dims = { 1024, 512 };
-    const uint2 tile_dims = {16, 16 };
-
-    bounds_2d<unsigned int> gc;
-    gc.x = { 1, 2 };
-    gc.y = { 1, 2 };
-
-    // Input grid
-    grid::tiled2d<float> data( 
-        global_dims / tile_dims, 
-        tile_dims, 
-        gc, 
-        parallel 
-    );
-    data.name = "Data";
-
-    auto local_ntiles = data.get_local_ntiles();
-    auto tile_start = data.get_local_tile_start();
-
-    dim3 grid( local_ntiles.x, local_ntiles.y );
-    dim3 block( 64 );
-    kernel::test_fft_tile <<< grid, block >>>
-        (data.view(), tile_start );
-
-    data.save( "cuda-mpi/data.zdf");
-
-    // Create R2C plan
-    auto r2c_plan = grid::fft::r2c_plan( data );
-
-    // Output grid
-    auto cdata = r2c_plan.kspace_grid( );
-    cdata.name = "transform";
-
-    // Transform data
-    r2c_plan.transform( cdata, data );
-
-    // Save output
-    grid::fft::kspace_save( cdata, "cuda-mpi/transform.zdf");
-
-    data.set( 0 );
-
-
-    auto c2r_plan = grid::fft::c2r_plan( data );
-
-    c2r_plan.transform( data, cdata );
-
-    data.name = "test";
-    data.save( "cuda-mpi/test.zdf");
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Done!\n";
-        std::cout << ansi::reset;
-    }
-}
-
-namespace kernel {
-__global__
-void set_charge( grid::tiled2d_view<float> tiles, uint2 const local_tile_start,
-    const float2 dx, const float2 center, const float r )
-{
-    auto tile_dims = tiles.tile_dims;
-    int tile_ystride = tiles.tile_ystride();
-
-    const uint2  tile_idx = { blockIdx.x, blockIdx.y };
-    auto * const __restrict__ tile_data = tiles.tile_data( tile_idx );
-
-    unsigned int ix0 = ( local_tile_start.x + tile_idx.x ) * tile_dims.x;
-    unsigned int iy0 = ( local_tile_start.y + tile_idx.y ) * tile_dims.y;
-    
-    for( auto idx = gpu::block::thread_rank(); 
-        idx < tiles.tile_dims.y * tiles.tile_dims.x; 
-        idx += gpu::block::num_threads() ) {
-        const auto iy = idx / tiles.tile_dims.x; 
-        const auto ix = idx % tiles.tile_dims.x;
-
-        float x = ( ix0 + ix ) * dx.x;
-        float y = ( iy0 + iy ) * dx.y;
-        tile_data[ iy * tile_ystride + ix ] = (x-center.x)*(x-center.x) + (y-center.y) * (y-center.y) <= r*r;
-    }
-}
-
-/**
- * @brief 
- * 
- * @param potential 
- * @param global_dims 
- * @param local_start 
- * @param dk 
- */
-__global__
-void poisson( util::complex64 * potential, 
-    const uint2 global_dims, 
-    const uint2 local_dims,
-    const uint2 local_start,
-    const float2 dk )
-{
-
-    const int iy = blockIdx.x;
-
-    for( int ix = gpu::block::thread_rank();
-         ix < local_dims.x; 
-         ix += gpu::block::num_threads() ) {
-
-        const int kiy = local_start.y + iy;
-        const float ky = (( 2 * kiy < int(global_dims.y) ) ? kiy : ( kiy - int(global_dims.y) ) ) * dk.y;
-        const float kx = ( ix + local_start.x ) * dk.x;
-        const float k2 = kx*kx + ky*ky;
-
-        potential[ iy * local_dims.x + ix ] *= ((k2 > 0)? 1.f / k2 : 0.);
-
-    }
-}
-
-} // namespace kernel
-
-void test_poisson(){
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Running " << __func__ << "()...";
-        std::cout << ansi::reset << std::endl;
-    }
-
-    const float2 box{1.0, 1.0};
-
-    mpi::cart2d parallel( uint2 { 1, 4 } );
-    const uint2 global_dims = { 1024, 1024 };
-    const uint2 tile_dims = {16, 16 };
-
-    const float2 dx{ box.x / global_dims.x, box.y / global_dims.y };
-
-    bounds_2d<unsigned int> gc;
-    gc.x = { 1, 2 };
-    gc.y = { 1, 2 };
-
-    // Input grid
-    grid::tiled2d<float> charge( 
-        global_dims / tile_dims, 
-        tile_dims, 
-        gc, 
-        parallel 
-    );
-    charge.name = "charge";
-
-    grid::tiled2d<float> potential( 
-        global_dims / tile_dims, 
-        tile_dims, 
-        gc, 
-        parallel 
-    );
-    potential.name = "potential";
-
-    auto local_ntiles = charge.get_local_ntiles();
-    dim3 grid( local_ntiles.x, local_ntiles.y );
-    dim3 block( 64 );
-    kernel::set_charge <<< grid, block >>>
-        ( charge.view(), charge.get_local_tile_start(), 
-                 dx, float2{ 0.25, 0.25 }, 0.1 );
-
-    charge.save( "cuda-mpi/charge.zdf");
-
-    // Create FFT plan
-    auto r2c_plan = grid::fft::r2c_plan( charge );
-
-    // Output grid
-    auto fpotential = r2c_plan.kspace_grid( );
-
-    // Transform data
-    r2c_plan.transform( fpotential, charge );
-
-    // Save F(charge)
-    fpotential.name = "F(charge)";
-    grid::fft::kspace_save( fpotential, "cuda-mpi/charge_k.zdf");
-
-    kernel::poisson<<< fpotential.get_local_dims().y, 64 >>> ( 
-        reinterpret_cast< util::complex64 * > (fpotential.data()), 
-        fpotential.get_global_dims(),
-        fpotential.get_local_dims(), fpotential.get_local_start(),
-        grid::fft::dk( box ) );
-
-    fpotential.name = "F(potential)";
-    grid::fft::kspace_save( fpotential, "cuda-mpi/potential_k.zdf" );
-
-    // Save output
-    auto c2r_plan = grid::fft::c2r_plan( charge );
-
-    c2r_plan.transform( potential, fpotential );
-
-    potential.save( "cuda-mpi/potential.zdf");
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Done!\n";
-        std::cout << ansi::reset;
-    }
-}
-
-#include "emf.hpp"
-#include "laser.hpp"
-
 #include "util/timer.hpp"
 
-void test_laser( ) {
+#include "em2ds.hpp"
+#include "grid/fft.cuh"
 
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Running " << __func__ << "()...";
-        std::cout << ansi::reset << std::endl;
+/**
+ * @brief Name of a current / charge deposit mode (-m option)
+ */
+char const * deposit_name( em2ds::species::deposit const d ) {
+    switch( d ) {
+        case em2ds::species::deposit::fp32: return "float";
+        case em2ds::species::deposit::fixed64: return "fixed64";
     }
-
-    mpi::cart2d parallel( uint2 { 1, 4 } );
-
-    uint2 ntiles{ 64, 16 };
-    uint2 nx{ 16, 16 };
-
-    float2 box{ 20.48, 25.6 };
-    double dt{ 0.014 };
-
-    if ( mpi::root() ) std::cout << "Creating EMF object...\n";
-
-    em2ds::emf emf( ntiles, nx, box, dt, parallel );
-
-    auto save_emf = [ & emf ]( ) {
-        emf.save( em2ds::emf::quantity::e, fcomp::x );
-        emf.save( em2ds::emf::quantity::e, fcomp::y );
-        emf.save( em2ds::emf::quantity::e, fcomp::z );
-
-        emf.save( em2ds::emf::quantity::b, fcomp::x );
-        emf.save( em2ds::emf::quantity::b, fcomp::y );
-        emf.save( em2ds::emf::quantity::b, fcomp::z );
-
-        emf.save( em2ds::emf::quantity::fet, fcomp::x );
-        emf.save( em2ds::emf::quantity::fet, fcomp::y );
-        emf.save( em2ds::emf::quantity::fet, fcomp::z );
-
-        emf.save( em2ds::emf::quantity::fb, fcomp::x );
-        emf.save( em2ds::emf::quantity::fb, fcomp::y );
-        emf.save( em2ds::emf::quantity::fb, fcomp::z );
-
-    };
-
-/*
-    em2ds::laser::plane_wave laser;
-    laser.start = 10.2;
-    laser.fwhm = 4.0;
-    laser.a0 = 1.0;
-    laser.omega0 = 10.0;
-*/
-
-    em2ds::laser::gaussian laser;
-    laser.start = 10.2;
-    laser.fwhm = 4.0;
-    laser.a0 = 1.0;
-    laser.omega0 = 10.0;
-    laser.W0 = 1.5;
-    laser.focus = 20.48;
-    laser.axis = 12.8;
-    
-    laser.sin_pol = 0;
-    laser.cos_pol = 1;
-
-    if ( mpi::root() ) std::cout << "Adding laser...\n";
-    laser.add( emf );
-
-    if ( mpi::root() ) std::cout << "Saving initial fields...\n";
-    save_emf();
-
-    int niter = 20.48 / dt / 2;
-    // int niter{ 10 };
-
-    if ( mpi::root() ) std::cout << "Starting test - " << niter << " iterations...\n";
-
-    timer::clock t0("test");
-
-    t0.start();
-
-    for( int i = 0; i < niter; i ++) {
-        emf.advance( );
-    }
-
-    t0.stop();
-    
-    save_emf();
-
-    if ( mpi::root() ) {
-        std::cout << niter << " iterations completed in " << t0 << '\n';
-    }
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Done!\n";
-        std::cout << ansi::reset;
-    }
-
+    return "unknown";
 }
 
-void test_inj( ) {
+/**
+ * @brief Simulation parameters from the command line
+ *
+ */
+struct run_options {
+    /// @brief Global number of tiles (0,0 - test default)
+    uint2 ntiles = make_uint2( 0, 0 );
+    /// @brief Tile size (0,0 - test default)
+    uint2 tile_dims = make_uint2( 0, 0 );
+    /// @brief Number of iterations (0 - test default)
+    int imax = 0;
+    /// @brief Diagnostic output interval (-1 - test default, 0 - none)
+    int ndump = -1;
+    /// @brief Current / charge accumulation in the move / deposit kernel
+    em2ds::species::deposit deposit = em2ds::species::deposit::fixed64;
 
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Running " << __func__ << "()...";
-        std::cout << ansi::reset << std::endl;
+    /// @brief Sets the current / charge deposit options of a species
+    void set_deposit( em2ds::species & sp ) const {
+        sp.deposit_type = deposit;
     }
 
-    // Parallel partition
-    uint2 partition = make_uint2( 2, 2 );
+    /// @brief Global number of tiles, using `def` if not set
+    uint2 get_ntiles( uint2 const def ) const { return ( ntiles.x > 0 ) ? ntiles : def; }
+    /// @brief Tile size, using `def` if not set
+    uint2 get_tile_dims( uint2 const def ) const { return ( tile_dims.x > 0 ) ? tile_dims : def; }
+    /// @brief Number of iterations, using `def` if not set
+    int get_imax( int const def ) const { return ( imax > 0 ) ? imax : def; }
+    /// @brief Diagnostic output interval, using `def` if not set
+    int get_ndump( int const def ) const { return ( ndump >= 0 ) ? ndump : def; }
+};
 
-    mpi::cart2d parallel( partition );
-
-    uint2 ntiles{ 4, 4 };
-    uint2 nx{ 32, 32 };
-
-    float2 box{ 12.8, 12.8 };
-
-    auto dt = 0.99 * em2ds::courant( ntiles, nx, box );
-
-    uint2 ppc{ 8, 8 };
-    em2ds::species electrons( "electrons", -1.0f, ppc );
-
-    parallel.barrier();
-    if ( mpi::root() ) std::cout << "Created species\n";
-
-    // electrons.set_density(em2ds::density::step(coord::cart2d::x, 1.0, 5.0));
-    // electrons.set_density(em2ds::density::slab(coord::cart2d::y, 1.0, 5.0, 8.0));
-    electrons.set_density( em2ds::density::sphere( 1.0, float2{5.0, 7.0}, 2.0 ) );
-
-    electrons.set_udist( em2ds::udist::thermal( float3{ 0.1, 0.2, 0.3 }, float3{1,0,0} ) );
-
-    parallel.barrier();
-    if ( mpi::root() ) std::cout << "Initializing species...\n";
-
-    electrons.initialize( box, ntiles, nx, dt, 0, parallel );
-
-    parallel.barrier();
-    if ( mpi::root() ) std::cout << "Species initialized.\n";
-
-    electrons.save_charge();
-
-    electrons.save();
-    electrons.save_phasespace(
-        em2ds::phasespace::quantity::ux, float2{-1, 3}, 256,
-        em2ds::phasespace::quantity::uz, float2{-1, 1}, 128
-    );
-
-    parallel.barrier();
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << __func__ << "() complete!\n";
-        std::cout << ansi::reset;
+/**
+ * @brief Prints the run time and performance (root only)
+ *
+ * @param sim       Simulation
+ * @param timer     Timer
+ */
+void report( em2ds::simulation & sim, timer::clock & timer ) {
+    auto const nmove = sim.get_nmove();
+    if ( sim.parallel.root() ) {
+        std::cout << "Simulation complete at i = " << sim.get_iter() << '\n';
+        auto const time = timer.elapsed( timer::units::s );
+        std::cout << "Elapsed time: " << time << " s\n";
+        // The benchmark script reads the value after "Performance:"
+        std::cout << "Performance: " << nmove / time / 1.e9 << " GPart/s\n";
     }
 }
 
-void test_mov( ) {
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Running " << __func__ << "()...";
-        std::cout << ansi::reset << std::endl;
-    }
-
-    // Parallel partition
-    uint2 partition = make_uint2( 2, 2 );
-
-    mpi::cart2d parallel( partition );
-
-    uint2 ntiles{ 4, 4 };
-    uint2 nx{ 32, 32 };
-
-    float2 box{ 12.8, 12.8 };
-
-    auto dt = 0.99 * em2ds::courant( ntiles, nx, box );
-
-    uint2 ppc{ 8, 8 };
-    em2ds::species electrons( "electrons", -1.0f, ppc );
-
-    electrons.set_density( em2ds::density::sphere( 1.0, float2{2.1, 2.1}, 2.0 ) );
-    electrons.set_udist( em2ds::udist::cold( float3{ -1, -2, -3 } ) );
-    electrons.initialize( box, ntiles, nx, dt, 0, parallel );
-
-    electrons.save_charge();
-    electrons.save();
-
-    int niter = 200; //200
-    for( auto i = 0; i < niter; i ++ ) {
-        auto global_np = electrons.global_np();
-        if ( parallel.root() ) std::cout << "i = " << i << ", total particles: " << global_np << '\n';
-        electrons.advance();
-    }
-
-    electrons.save_charge();
-    electrons.save();
-
-    parallel.barrier();
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << __func__ << "() complete!\n";
-        std::cout << ansi::reset;
-    }
-}
-
-void test_current_charge( ) {
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Running " << __func__ << "()...";
-        std::cout << ansi::reset << std::endl;
-    }
-
-    // Parallel partition
-    uint2 partition = make_uint2( 1, 4 );
-
-    mpi::cart2d parallel( partition );
-
-    uint2 ntiles{ 4, 4 };
-    uint2 nx{ 32, 32 };
-
-    float2 box{ 12.8, 12.8 };
-
-    auto dt = 0.99 * em2ds::courant( ntiles, nx, box );
-
-    uint2 ppc{ 8, 8 };
-    em2ds::species electrons( "electrons", -1.0f, ppc );
-
-    electrons.set_density( em2ds::density::sphere( 1.0, float2{6.4, 6.4}, 5.0 ) );
-    electrons.set_udist( em2ds::udist::cold( float3{ 1, 2, 3 } ) );
-
-    electrons.initialize( box, ntiles, nx, dt, 0, parallel );
-
-    em2ds::current current( ntiles, nx, box, dt, parallel );
-    em2ds::charge charge( ntiles, nx, box, dt, parallel );
-
-    electrons.advance( current, charge );
-
-    current.advance( );
-    current.save( em2ds::current::quantity::j, fcomp::x );
-    current.save( em2ds::current::quantity::j, fcomp::y );
-    current.save( em2ds::current::quantity::j, fcomp::z );
-    current.save( em2ds::current::quantity::fj, fcomp::x );
-    current.save( em2ds::current::quantity::fj, fcomp::y );
-    current.save( em2ds::current::quantity::fj, fcomp::z );
-
-    charge.advance();
-    charge.save( em2ds::charge::quantity::rho );
-    charge.save( em2ds::charge::quantity::frho );
-
-    parallel.barrier();
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << __func__ << "() complete!\n";
-        std::cout << ansi::reset;
-    }
-}
-
-
-void test_weibel( )
-{
-   
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Running " << __func__ << "()...";
-        std::cout << ansi::reset << std::endl;
-    }
-
-    // Parallel partition, must be 1 along x
-    // uint2 partition = make_uint2( 1, 1 );
-    uint2 partition = make_uint2( 1, 4 );
+/**
+ * @brief 2D spectral Weibel instability (benchmark)
+ *
+ * @details Same parameters as the em2d Weibel test: counter-streaming
+ *          electron / positron beams (u_fl = ±0.6 along z, u_th = 0.1,
+ *          thermal_corr), Euler-Rodrigues pusher, periodic boundaries.
+ *          Cells are 0.1 on each side, dt = 0.07; the tile size is 32 x 32
+ *          and there are 8 x 8 particles per cell per species. With the
+ *          default 16 x 16 tiles the grid is 512 x 512 cells (2^24
+ *          particles per species), and the default number of iterations is
+ *          500.
+ *
+ * @note The energy diagnostic is computed on the first and last iterations
+ *       (see simulation::advance()), and printed after them.
+ *
+ * @note Diagnostics (B field, species charge and the electron ux-uy
+ *       phasespace) are saved every `-d ndump` iterations (default 0, i.e.
+ *       none, for benchmarking). When enabled, the diagnostic output is
+ *       included in the timing.
+ *
+ * @param opt   Run options
+ */
+void test_weibel( run_options const & opt ) {
 
     // Create simulation box
-    uint2 ntiles{16, 16};
-    uint2 tile_dims{32, 32};                                                                                                                                                                     
-    float2 box = {tile_dims.x * ntiles.x * 0.1f, tile_dims.y * ntiles.y * 0.1f};
-    float dt = 0.07;
-                                        
-    em2ds::simulation sim( ntiles, tile_dims, box, dt, partition );
-                            
-    uint2 ppc{4, 4};
+    uint2 const ntiles    = opt.get_ntiles( make_uint2( 16, 16 ) );
+    uint2 const tile_dims = opt.get_tile_dims( make_uint2( 32, 32 ) );
+    int   const imax      = opt.get_imax( 500 );
+    int   const ndump     = opt.get_ndump( 0 );
+    uint2 const gnx       = ntiles * tile_dims;
 
-    em2ds::species electrons("electrons", -1.0f, ppc);
+    float2 const box = make_float2( gnx.x * 0.1f, gnx.y * 0.1f );
+    float  const dt  = 0.07;
+
+    if ( ntiles.y % mpi::size() != 0 ) {
+        if ( mpi::root() )
+            std::cerr << "The number of y tiles (" << ntiles.y << ") must be divisible by the number of"
+                         " MPI processes (" << mpi::size() << "), aborting...\n";
+        mpi::abort( 1 );
+    }
+
+    // The FFTs require a (1, P) partition
+    uint2 const partition = make_uint2( 1, mpi::size() );
+    em2ds::simulation sim( ntiles, tile_dims, box, dt, partition );
+
+    uint2 const ppc = make_uint2( 8, 8 );
+
+    em2ds::species electrons( "electrons", -1.0f, ppc );
     electrons.set_udist(
-        em2ds::udist::thermal_corr( 
-            float3{ 0.1, 0.1, 0.1 },
-            float3{ 0, 0, 0.6 }
+        em2ds::udist::thermal_corr(
+            make_float3( 0.1, 0.1, 0.1 ),
+            make_float3( 0, 0, 0.6 )
         )
     );
-    // electrons.push_type = em2ds::species::pusher::euler;
+    electrons.push_type = em2ds::species::pusher::euler;
+    opt.set_deposit( electrons );
 
     sim.add_species( electrons );
 
-    em2ds::species positrons("positrons", +1.0f, ppc);
+    em2ds::species positrons( "positrons", +1.0f, ppc );
     positrons.set_udist(
-        em2ds::udist::thermal_corr( 
-            float3{ 0.1, 0.1, 0.1 },
-            float3{ 0, 0, -0.6 }
+        em2ds::udist::thermal_corr(
+            make_float3( 0.1, 0.1, 0.1 ),
+            make_float3( 0, 0, -0.6 )
         )
     );
     positrons.push_type = em2ds::species::pusher::euler;
+    opt.set_deposit( positrons );
 
     sim.add_species( positrons );
 
-    // Diagnostic frequency
-    int const ndump = 50;
+    // global_np() is a collective operation
+    uint64_t const np = electrons.global_np() + positrons.global_np();
 
-    // Lambda function for diagnostic output
-    auto diag = [ & ]( ) {
-        sim.emf.save(em2ds::emf::quantity::b, fcomp::x);
-        sim.emf.save(em2ds::emf::quantity::b, fcomp::y);
-        sim.emf.save(em2ds::emf::quantity::b, fcomp::z);
+    if ( sim.parallel.root() ) {
+        std::cout << ansi::bold << "Running 2D spectral Weibel test" << ansi::reset << '\n';
+        std::cout << "MPI partition    : " << partition << '\n';
+        std::cout << "Global tiles     : " << ntiles << '\n';
+        std::cout << "Tile size        : " << tile_dims << '\n';
+        std::cout << "Global grid      : " << gnx << '\n';
+        std::cout << "Particles / cell : " << ppc << " (per species)\n";
+        std::cout << "Total particles  : " << np << '\n';
+        std::cout << "dt               : " << dt << '\n';
+        std::cout << "Iterations       : " << imax << '\n';
+        std::cout << "Deposit          : " << deposit_name( opt.deposit ) << '\n';
+        std::cout << "Diagnostics      : ";
+        if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
+        else std::cout << "none\n";
+    }
 
+    auto diag = [ & sim, & electrons, & positrons ]( ) {
+        sim.emf.save( em2ds::emf::quantity::b, fcomp::x );
+        sim.emf.save( em2ds::emf::quantity::b, fcomp::y );
+        sim.emf.save( em2ds::emf::quantity::b, fcomp::z );
         electrons.save_charge();
         positrons.save_charge();
-
         electrons.save_phasespace(
-            em2ds::phasespace::quantity::ux, float2{-2, 2}, 256,
-            em2ds::phasespace::quantity::uy, float2{-2, 2}, 256
+            em2ds::phasespace::quantity::ux, make_float2( -2, 2 ), 256,
+            em2ds::phasespace::quantity::uy, make_float2( -2, 2 ), 256
         );
     };
 
-    // Run simulation    
-    int const imax = 500;
-        
-    if ( sim.parallel.root() )
-        std::cout << "Running large Weibel test up to n = " << imax << "...\n";
-                
+    // Run simulation
     timer::clock timer;
-                  
     timer.start();
 
-    while (sim.get_iter() < imax)
-    {     
+    // The energy diagnostic is computed on the first and last iterations
+    while ( sim.get_iter() < static_cast<unsigned int>( imax ) ) {
         unsigned int const n = sim.get_iter();
-        if ( ndump > 0 && n % ndump == 0 ) {
-            if ( sim.parallel.root() )
-                std::cout << "i = " << sim.get_iter() << '\n';
-            diag();
-        }
+        if ( ndump > 0 && n % ndump == 0 ) diag();
         bool const energy = ( n == 0 || n + 1 == static_cast<unsigned int>( imax ) );
         sim.advance( energy );
         if ( n == 0 ) sim.energy_info();
@@ -930,67 +212,131 @@ void test_weibel( )
 
     sim.energy_info();
 
-    auto nmove = sim.get_nmove();
-    if ( sim.parallel.root() ) {
-        std::cout << "simulation complete at i = " << sim.get_iter() << '\n';
-        auto time = timer.elapsed(timer::units::s);
-        std::cout << "Elapsed time: " << time << " s\n";
-        auto perf = nmove / time / 1.e9;
-        std::cout << "Performance : " << perf << " GPart/s\n";
-    }                  
+    report( sim, timer );
 }
 
 /**
- * @brief Print information about the environment
- * 
- * @note Only MPI root node prints this
+ * @brief Print command line help
+ *
+ * @param argv0     Program name (from argv[0])
  */
-void info( void ) {
+void cli_help( char * argv0 ) {
+    std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-g nx,ny] [-T tx,ty] [-n iter]\n";
+    std::cerr << "       [-d ndump] [-m fixed64|float]\n";
+    std::cerr << '\n';
+    std::cerr << "Options:\n";
+    std::cerr << "  -h              Display this message and exit\n";
+    std::cerr << "  -s              Silence information about MPI / CUDA device\n";
+    std::cerr << "  -t <name>       Name of the test to run. Defaults to 'weibel'\n";
+    std::cerr << "  -g <nx,ny>      Global number of tiles. Defaults to '16,16' (weibel).\n";
+    std::cerr << "                  ny must be divisible by the number of MPI processes\n";
+    std::cerr << "  -T <tx,ty>      Tile size (cells). Defaults to '32,32'\n";
+    std::cerr << "  -n <iter>       Number of iterations. Defaults to 500 (weibel)\n";
+    std::cerr << "  -d <ndump>      Diagnostic output interval, 0 disables diagnostics.\n";
+    std::cerr << "                  Defaults to 0 (weibel)\n";
+    std::cerr << "  -m <mode>       Current / charge accumulation in the move / deposit kernel:\n";
+    std::cerr << "                  'fixed64' (default, 64 bit fixed point with 2 x 32 bit atomics\n";
+    std::cerr << "                  and carry, contributions >= 1.5e-8 |q| are summed exactly) or\n";
+    std::cerr << "                  'float' (float atomics), see species::deposit\n";
+    std::cerr << '\n';
+    std::cerr << "The parallel partition is always (1, P), with P the number of MPI\n";
+    std::cerr << "processes.\n";
+    std::cerr << '\n';
+    std::cerr << "Available tests: weibel\n";
+}
 
-    if ( mpi::root() ) {
-
-        std::cout << ansi::bold;
-        std::cout << "Environment\n";
-        std::cout << ansi::reset;
-
-        char name[MPI_MAX_PROCESSOR_NAME];
-        int len; MPI_Get_processor_name(name, &len);
-
-        std::cout << "MPI running on " << mpi::size() << " processes\n" 
-                  << "GPU devices on rank 0 (" << name << "):\n";
-        gpu::print_info();
-    }
+/**
+ * @brief Parses a "x,y" pair of positive integers
+ *
+ * @return true on success
+ */
+bool parse_uint2( char const * str, uint2 & v ) {
+    unsigned int x, y;
+    char extra;
+    if ( std::sscanf( str, " %u , %u %c", &x, &y, &extra ) != 2 ) return false;
+    if ( x == 0 || y == 0 ) return false;
+    v = make_uint2( x, y );
+    return true;
 }
 
 int main( int argc, char *argv[] ) {
 
     // Initialize the MPI environment
     mpi::init( & argc, & argv );
+
     // Initialize the gpu device
     gpu::parallel_init( MPI_COMM_WORLD );
 
-    info();
+    // Process command line arguments
+    run_options opt;
+    std::string test = "weibel";
+    int silent = 0;
+    int c;
+    while ( ( c = getopt( argc, argv, "hst:g:T:n:d:m:" ) ) != -1 ) {
+        bool ok = true;
+        switch ( c ) {
+        case 't':
+            test = optarg;
+            break;
+        case 'g':
+            ok = parse_uint2( optarg, opt.ntiles );
+            break;
+        case 'T':
+            ok = parse_uint2( optarg, opt.tile_dims );
+            break;
+        case 'n':
+            opt.imax = std::atoi( optarg );
+            ok = opt.imax > 0;
+            break;
+        case 'd':
+            opt.ndump = std::atoi( optarg );
+            ok = opt.ndump >= 0;
+            break;
+        case 'm':
+            if ( std::string( optarg ) == "float" ) opt.deposit = em2ds::species::deposit::fp32;
+            else if ( std::string( optarg ) == "fixed64" ) opt.deposit = em2ds::species::deposit::fixed64;
+            else ok = false;
+            break;
+        case 's':
+            silent = 1;
+            break;
+        case 'h':
+            if ( mpi::root() ) cli_help( argv[0] );
+            mpi::finalize();
+            return 0;
+        default:
+            ok = false;
+        }
+        if ( ! ok ) {
+            if ( mpi::root() ) {
+                std::cerr << "Invalid command line option";
+                if ( optarg ) std::cerr << " '" << optarg << "'";
+                std::cerr << "\n\n";
+                cli_help( argv[0] );
+            }
+            mpi::abort( 1 );
+        }
+    }
 
+    // Print information about the environment
+    if ( ! silent ) em2ds::sys_info();
+
+    // Initialize NVSHMEM (required by cuFFTMp)
     grid::fft::init();
 
-    // test_tiled_grid();
-    // test_tiled_vec3_grid();
-    // test_halo();
-    // test_flat();
+    if ( test == "weibel" ) {
+        test_weibel( opt );
+    } else {
+        if ( mpi::root() )
+            std::cerr << "Unknown test '" << test << "', aborting...\n";
+        mpi::abort( 1 );
+    }
 
-    // test_fft_tile();
-    // test_poisson();
-    // test_laser();
-
-    // test_inj();
-    // test_mov();
-    // test_current_charge();
-
-    test_weibel();
-
+    // All simulation objects (symmetric allocations) are out of scope
     grid::fft::cleanup();
 
     // Finalize the MPI environment
     mpi::finalize();
 
+    return 0;
 }
