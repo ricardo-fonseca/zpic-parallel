@@ -39,6 +39,7 @@
 #include "laser.hpp"
 #include "current.hpp"
 #include "species.hpp"
+#include "em2d.hpp"
 
 /// @brief Number of failed checks on the local process
 static int nerr = 0;
@@ -2800,6 +2801,266 @@ int test_current() {
     return test_result( __func__, nconfig );
 }
 
+// -----------------------------------------------------------------------------
+// Species
+// -----------------------------------------------------------------------------
+
+/**
+ * @brief Host copy of a single particle
+ */
+struct host_part {
+    int gtile;          // Global tile id
+    int idx;            // Index inside the tile
+    int cell[2];        // Global cell
+    float2 x;           // Position inside cell
+    float3 u;           // Generalized velocity
+    /// @brief Global position (cell units, node i at i)
+    double X( int a ) const {
+        float const xa = ( a == 0 ) ? x.x : x.y;
+        return cell[a] + 0.5 + (double) xa;
+    }
+};
+
+/**
+ * @brief Copies the local particles to the host
+ */
+std::vector<host_part> host_particles( part2d::particles & p ) {
+    auto v = p.view();
+    uint2 const nt = p.get_local_ntiles();
+    int const nlt  = nt.x * nt.y;
+    std::vector<int> np( nlt ), off( nlt );
+    gpu::device::memcpy_tohost( np.data(), v.tile_np, nlt );
+    gpu::device::memcpy_tohost( off.data(), v.tile_offset, nlt );
+    size_t size = 0;
+    for( int t = 0; t < nlt; t++ ) size = std::max<size_t>( size, off[t] + np[t] );
+    std::vector<int2> ix( size ); std::vector<float2> x( size ); std::vector<float3> u( size );
+    if ( size ) {
+        gpu::device::memcpy_tohost( ix.data(), v.ix, size );
+        gpu::device::memcpy_tohost( x.data(), v.x, size );
+        gpu::device::memcpy_tohost( u.data(), v.u, size );
+    }
+    uint2 const ts = p.get_local_tile_start();
+    uint2 const td = p.get_tile_dims();
+    uint2 const gn = p.get_global_ntiles();
+    std::vector<host_part> out;
+    for( int t = 0; t < nlt; t++ ) {
+        int const g[2] = { (int) ts.x + t % (int) nt.x, (int) ts.y + t / (int) nt.x };
+        for( int i = 0; i < np[t]; i++ ) {
+            host_part h;
+            h.gtile = g[1] * (int) gn.x + g[0];
+            h.idx = i;
+            int2 const q = ix[ off[t] + i ];
+            h.cell[0] = g[0] * (int) td.x + q.x;
+            h.cell[1] = g[1] * (int) td.y + q.y;
+            h.x = x[ off[t] + i ];
+            h.u = u[ off[t] + i ];
+            out.push_back( h );
+        }
+    }
+    return out;
+}
+
+/**
+ * @brief Sets the velocity of all local particles, u = f( particle )
+ */
+template< class F >
+void set_u( part2d::particles & p, F f ) {
+    auto v = p.view();
+    uint2 const nt = p.get_local_ntiles();
+    int const nlt  = nt.x * nt.y;
+    std::vector<int> np( nlt ), off( nlt );
+    gpu::device::memcpy_tohost( np.data(), v.tile_np, nlt );
+    gpu::device::memcpy_tohost( off.data(), v.tile_offset, nlt );
+    auto hp = host_particles( p );
+    size_t size = 0;
+    for( int t = 0; t < nlt; t++ ) size = std::max<size_t>( size, off[t] + np[t] );
+    std::vector<float3> u( size, make_float3( 0, 0, 0 ) );
+    if ( size ) gpu::device::memcpy_tohost( u.data(), v.u, size );
+    size_t k = 0;
+    for( int t = 0; t < nlt; t++ ) for( int i = 0; i < np[t]; i++, k++ ) u[ off[t] + i ] = f( hp[k] );
+    if ( size ) gpu::device::memcpy_todevice( v.u, u.data(), size );
+}
+
+/**
+ * @brief Cold plasma (Langmuir) oscillation along each direction
+ *
+ * @details Electrons with a sinusoidal velocity perturbation along `axis`,
+ *          heavy ions. The kinetic energy oscillates as cos²(ωp t), and the
+ *          plasma frequency (ωp = 1) is measured from the time between the
+ *          first 2 minima. Cells are anisotropic, so that mixing up cell
+ *          sizes changes the result.
+ */
+int test_plasma_osc() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    double max_err = 0;
+    for( int axis = 0; axis < 2; axis++ ) {
+        int count = 0;
+        for_all_partitions( [&]( uint2 const dims ) {
+            if ( count >= 2 ) return;
+            uint2 const tile_dims = make_uint2( 4, 4 );
+            uint2 gdims = make_uint2( 8, 8 );
+            if ( axis == 0 ) gdims.x = 32;
+            if ( axis == 1 ) gdims.y = 32;
+            uint2 const ntiles = make_uint2( gdims.x / tile_dims.x, gdims.y / tile_dims.y );
+            if ( ntiles.x < dims.x || ntiles.y < dims.y ) return;
+            count++;
+
+            mpi::cart2d parallel( dims, make_int2( 1, 1 ) );
+            double const dxv[2] = { 0.3, 0.25 };
+            float2 const box = make_float2( dxv[0] * gdims.x, dxv[1] * gdims.y );
+            double const dt = 0.05;
+            int const n[2] = { (int) gdims.x, (int) gdims.y };
+
+            em2d::emf emf( ntiles, tile_dims, box, dt, parallel );
+            em2d::current cur( ntiles, tile_dims, box, dt, parallel );
+
+            em2d::species elec( "electrons", -1.0, make_uint2( 2, 2 ) );
+            elec.initialize( box, ntiles, tile_dims, dt, 0, parallel );
+            em2d::species ions( "ions", 1000.0, make_uint2( 2, 2 ) );
+            ions.initialize( box, ntiles, tile_dims, dt, 1, parallel );
+
+            float const A = 1e-3;
+            set_u( elec.get_particles(), [&]( host_part const & h ) {
+                float const v = A * std::sin( 2 * M_PI * h.X( axis ) / n[axis] );
+                return make_float3( axis == 0 ? v : 0, axis == 1 ? v : 0, 0 );
+            } );
+
+            int const niter = 110;
+            std::vector<double> ke( niter );
+            for( int it = 0; it < niter; it++ ) {
+                cur.zero();
+                elec.advance( emf, cur );
+                ions.advance( emf, cur );
+                cur.advance();
+                emf.advance( cur );
+                double e = elec.get_energy();
+                MPI_Allreduce( MPI_IN_PLACE, &e, 1, MPI_DOUBLE, MPI_SUM, parallel.get_comm() );
+                ke[it] = e;
+            }
+
+            // Kinetic energy minima
+            std::vector<double> tmin;
+            for( int it = 1; it < niter - 1 && tmin.size() < 2; it++ ) {
+                if ( ke[it] < ke[it-1] && ke[it] <= ke[it+1] ) {
+                    double const d = ke[it-1] - 2 * ke[it] + ke[it+1];
+                    double const s = ( d > 0 ) ? 0.5 * ( ke[it-1] - ke[it+1] ) / d : 0;
+                    tmin.push_back( ( it + s ) * dt );
+                }
+            }
+            double err = 1;
+            if ( tmin.size() == 2 ) {
+                double const w = M_PI / ( tmin[1] - tmin[0] );
+                err = std::abs( w - 1 );
+                if ( mpi::rank() == 0 && count == 1 ) printf( "  axis %d: wp = %.4f (minima at t = %.3f, %.3f)\n", axis, w, tmin[0], tmin[1] );
+            }
+            CHECK( err < 0.02, "axis %d: plasma frequency error %g (pdims %u,%u)", axis, err, dims.x, dims.y );
+            max_err = std::max( max_err, err );
+            nconfig++;
+        });
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Tests the energy diagnostic (simulation::advance( true ),
+ *        simulation::get_energy())
+ *
+ * @details Cold plasma (Langmuir) oscillation along x, as in
+ *          test_plasma_osc(), advanced with the energy diagnostic on every
+ *          iteration. The field energy is computed before the particle
+ *          advance, at the same time as the time centered particle energy,
+ *          so the total energy is conserved to second order in ω_p Δt; the
+ *          variation of the total energy must be much smaller than if the
+ *          field energy is taken after the field advance (1 time step after
+ *          the particle energy). Also checks that the energy data is only
+ *          available after advance( true ).
+ */
+int test_energy() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    int count = 0;
+    for_all_partitions( [&]( uint2 const dims ) {
+        if ( count >= 2 ) return;
+        uint2 const tile_dims = make_uint2( 4, 4 );
+        uint2 const gdims = make_uint2( 32, 8 );
+        uint2 const ntiles = make_uint2( gdims.x / tile_dims.x, gdims.y / tile_dims.y );
+        if ( ntiles.x < dims.x || ntiles.y < dims.y ) return;
+        count++;
+
+        double const dxv[2] = { 0.3, 0.25 };
+        float2 const box = make_float2( dxv[0] * gdims.x, dxv[1] * gdims.y );
+        double const dt = 0.05;
+
+        em2d::simulation sim( ntiles, tile_dims, box, dt, dims );
+
+        // 1 particle per cell along x (at the cell centers), as em3d: with
+        // 2 particles per cell along x the total energy also varies by
+        // ~ (k Δx)^2 / 12 (finite grid / aliasing error of the energy, 3e-3
+        // here, independent of Δt), which would hide the Δt^2 behavior
+        em2d::species elec( "electrons", -1.0, make_uint2( 1, 2 ) );
+        sim.add_species( elec );
+        em2d::species ions( "ions", 1000.0, make_uint2( 1, 2 ) );
+        sim.add_species( ions );
+
+        float const A = 1e-2;
+        set_u( elec.get_particles(), [&]( host_part const & h ) {
+            return make_float3( A * std::sin( 2 * M_PI * h.X( 0 ) / gdims.x ), 0, 0 );
+        } );
+
+        CHECK( ! sim.has_energy(), "energy data available before the first iteration" );
+
+        // About 1 plasma period (energy exchanged twice between the
+        // particles and the field)
+        int const niter = 130;
+        std::vector<double> tot( niter ), lag( niter );
+        bool iter_ok = true;
+        for( int it = 0; it < niter; it++ ) {
+            sim.advance( true );
+            iter_ok = iter_ok && ( sim.get_energy_iter() == it );
+
+            std::vector<double> pe; double3 eE, eB;
+            sim.get_energy( pe, eE, eB );
+            double const kin = pe[0] + pe[1];
+            tot[it] = kin + eE.x + eE.y + eE.z + eB.x + eB.y + eB.z;
+
+            // Field energy after the field advance (1 time step later)
+            double3 fE, fB;
+            sim.emf.get_energy( fE, fB );
+            double f[6] = { fE.x, fE.y, fE.z, fB.x, fB.y, fB.z };
+            MPI_Allreduce( MPI_IN_PLACE, f, 6, MPI_DOUBLE, MPI_SUM, sim.parallel.get_comm() );
+            lag[it] = kin + f[0] + f[1] + f[2] + f[3] + f[4] + f[5];
+        }
+        CHECK( iter_ok, "wrong energy data iteration" );
+
+        // Energy data is not available after advance( false )
+        sim.advance();
+        CHECK( ! sim.has_energy() && sim.get_energy_iter() == -1, "energy data available after advance( false )" );
+
+        auto variation = []( std::vector<double> const & v ) {
+            double const vmin = *std::min_element( v.begin(), v.end() );
+            double const vmax = *std::max_element( v.begin(), v.end() );
+            double mean = 0; for( double x : v ) mean += x;
+            mean /= v.size();
+            return ( vmax - vmin ) / mean;
+        };
+        double const var = variation( tot ), var_lag = variation( lag );
+        if ( mpi::root() ) printf( "  pdims %u,%u: total energy variation %.2e (field energy 1 step later: %.2e)\n",
+                                   dims.x, dims.y, var, var_lag );
+
+        // Leapfrog: second order variation, ~ ( ω_p Δt )^2 = 2.5e-3 (1e-3
+        // measured); with the lagged field energy, first order, ~ ω_p Δt
+        CHECK( var < 3e-3, "total energy variation %g (pdims %u,%u)", var, dims.x, dims.y );
+        CHECK( var_lag > 10 * var, "energy variation %g not much smaller than with the lagged field energy %g", var, var_lag );
+        nconfig++;
+    });
+
+    return test_result( __func__, nconfig );
+}
+
 int main( int argc, char *argv[] ) {
 
     // Initialize the MPI environment
@@ -2818,6 +3079,8 @@ int main( int argc, char *argv[] ) {
     errors += test_gaussian();
     errors += test_dep_current();
     errors += test_current();
+    errors += test_plasma_osc();
+    errors += test_energy();
 
     if ( mpi::root() ) {
         std::cout << ansi::bold << ( errors ? ansi::red + "Some tests failed" : ansi::green + "All tests passed" )

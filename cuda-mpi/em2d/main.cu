@@ -178,9 +178,13 @@ void test_weibel( run_options const & opt ) {
     timer::clock timer;
     timer.start();
 
+    // The energy diagnostic is computed on the first and last iterations
     while ( sim.get_iter() < static_cast<unsigned int>( imax ) ) {
-        if ( ndump > 0 && sim.get_iter() % ndump == 0 ) diag();
-        sim.advance();
+        unsigned int const n = sim.get_iter();
+        if ( ndump > 0 && n % ndump == 0 ) diag();
+        bool const energy = ( n == 0 || n + 1 == static_cast<unsigned int>( imax ) );
+        sim.advance( energy );
+        if ( n == 0 ) sim.energy_info();
     }
 
     timer.stop();
@@ -290,9 +294,13 @@ void test_lwfa( run_options const & opt ) {
     timer::clock timer;
     timer.start();
 
+    // The energy diagnostic is computed on the first and last iterations
     while ( sim.get_iter() < static_cast<unsigned int>( imax ) ) {
-        if ( ndump > 0 && sim.get_iter() % ndump == 0 ) diag();
-        sim.advance_mov_window();
+        unsigned int const n = sim.get_iter();
+        if ( ndump > 0 && n % ndump == 0 ) diag();
+        bool const energy = ( n == 0 || n + 1 == static_cast<unsigned int>( imax ) );
+        sim.advance_mov_window( energy );
+        if ( n == 0 ) sim.energy_info();
     }
 
     timer.stop();

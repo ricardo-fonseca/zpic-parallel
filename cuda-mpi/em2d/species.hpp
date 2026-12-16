@@ -830,6 +830,11 @@ public:
     void info_np( std::string msg = "" ) {
         particles->info_np( msg );
     }
+
+    /**
+     * @brief Access to the particle data (e.g. for tests)
+     */
+    part2d::particles & get_particles() const { return * particles; }
 };
 
 } // namespace em2d
