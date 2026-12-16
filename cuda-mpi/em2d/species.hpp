@@ -6,6 +6,7 @@
 
 #include "parallel/partition.hpp"
 #include "part2d/particles.hpp"
+#include "part/deposit_acc.cuh"
 
 #include "emf.hpp"
 #include "current.hpp"
@@ -71,6 +72,17 @@ public:
      * Both give the same trajectory segments, up to round-off.
      */
     enum class splitter { cases = 0, ordered };
+
+    /**
+     * @brief Current accumulation in the move / deposit kernel (see acc::)
+     *
+     * - fixed64: 64 bit fixed point shared memory accumulator, using 2
+     *   native 32 bit atomics per value. Particles are processed in sets of
+     *   at most deposit_max_np particles to avoid overflow.
+     * - fp32: float shared memory accumulator (float atomics are CAS loops
+     *   on sm_80)
+     */
+    using deposit = acc::type;
 
     /**
      * @brief Boundary condition types
@@ -273,6 +285,16 @@ public:
     /// @brief Count the number of trajectory segments deposited (see get_nseg())
     bool count_seg;
 
+    /// @brief Current accumulation in the move / deposit kernel (defaults to
+    ///        deposit::fixed64)
+    species::deposit deposit_type;
+
+    /// @brief Maximum number of particles deposited per accumulator set
+    ///        (deposit::fixed64 only). Must be in [1, acc::fixed64::max_np],
+    ///        defaults to acc::fixed64::max_np; smaller values are used to
+    ///        test the set processing.
+    int deposit_max_np;
+
     /// @brief Minimum number of move / deposit blocks per SM requested from the
     ///        compiler (`__launch_bounds__`), limiting register use: 0 (compiler
     ///        default, the default value), 4, 5 or 6. Used for benchmarking.
@@ -307,6 +329,8 @@ public:
         push_type = species::pusher::boris;
         split_type = species::splitter::cases;
         count_seg  = false;
+        deposit_type   = species::deposit::fixed64;
+        deposit_max_np = acc::fixed64::max_np;
         move_min_blocks = 0;
 
         // Nullify pointers to data structures
