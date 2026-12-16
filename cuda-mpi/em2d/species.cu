@@ -106,6 +106,10 @@ void species::initialize( float2 const box_, uint2 const global_ntiles, uint2 co
     d_nmove = gpu::device::malloc< unsigned long long >( 1 );
     gpu::device::zero( d_nmove, 1 );
 
+    // Initialize trajectory segment counter
+    d_nseg = gpu::device::malloc< unsigned long long >( 1 );
+    gpu::device::zero( d_nseg, 1 );
+
     // Reset iteration numbers
     iter = 0;
 
@@ -910,16 +914,21 @@ void move(
  * @param qnx               Normalization values for in plane current deposition
  * @param shift             Cell index shift applied after the move
  * @param d_nmove           (out) Number of particles pushed (for performance metrics)
+ * @param d_nseg            (out) Number of trajectory segments deposited, ignored
+ *                          if nullptr
  *
  * @tparam S                Trajectory splitter (see species::splitter)
+ * @tparam MinBlocks        Minimum number of blocks per SM (`__launch_bounds__`),
+ *                          0 for the compiler default
  */
-template< species::splitter S >
-__global__ __launch_bounds__(opt_move_block)
+template< species::splitter S, int MinBlocks >
+__global__ __launch_bounds__(opt_move_block, MinBlocks)
 void move_deposit(
     part2d::particles_view const part,
     grid::tiled2d_view<float3> current,
     float2 const dt_dx, float const q, float2 const qnx, int2 const shift,
-    unsigned long long * const __restrict__ d_nmove )
+    unsigned long long * const __restrict__ d_nmove,
+    unsigned long long * const __restrict__ d_nseg )
 {
     const int2 tile_idx = make_int2( blockIdx.x, blockIdx.y );
     const int tile_id   = tile_idx.y * part.local_ntiles.x + tile_idx.x;
@@ -950,6 +959,9 @@ void move_deposit(
     int2   * __restrict__ ix = &part.ix[ part_offset ];
     float2 * __restrict__ x  = &part.x[ part_offset ];
     float3 * __restrict__ u  = &part.u[ part_offset ];
+
+    // Number of cell crossings (segments - 1)
+    int ncross = 0;
 
     for( auto i = begin + gpu::block::thread_rank(); i < end; i+= gpu::block::num_threads() ) {
         float3 pu = u[i];
@@ -982,6 +994,7 @@ void move_deposit(
 
         // Split trajectory and deposit current
         dep::dep_current<S>( ix0, x0, delta, x1, deltai, qnx, qvz, J, ystride );
+        ncross += ( deltai.x != 0 ) + ( deltai.y != 0 );
 
         // Correct position and store
         x1.x -= deltai.x;
@@ -1021,6 +1034,19 @@ void move_deposit(
         // Update total particle pushes counter (for performance metrics)
         unsigned long long np64 = tile_np;
         gpu::device::atomic_fetch_add( d_nmove, np64 );
+    }
+
+    if ( d_nseg ) {
+        // Update total number of segments (1 per particle + 1 per crossing)
+        ncross = gpu::warp::reduce_add( ncross );
+        if ( gpu::warp::thread_rank() == 0 ) {
+            unsigned long long nseg = ncross;
+            gpu::device::atomic_fetch_add( d_nseg, nseg );
+        }
+        if ( gpu::block::thread_rank() == 0 ) {
+            unsigned long long np64 = end - begin;
+            gpu::device::atomic_fetch_add( d_nseg, np64 );
+        }
     }
 }
 
@@ -1310,6 +1336,28 @@ void species::process_bc() {
 }
 
 /**
+ * @brief Calls f( std::integral_constant<int, MinBlocks> ) for a runtime
+ *        number of blocks per SM (see species::move_min_blocks)
+ *
+ * @tparam F            Generic lambda function type
+ * @param min_blocks    Minimum number of blocks per SM: 0 (compiler default),
+ *                      4, 5 or 6
+ * @param f             Lambda function that launches the kernel
+ */
+template < typename F >
+inline void dispatch_min_blocks( int const min_blocks, F && f ) {
+    switch( min_blocks ) {
+    case 0: f( std::integral_constant< int, 0 >{} ); break;
+    case 4: f( std::integral_constant< int, 4 >{} ); break;
+    case 5: f( std::integral_constant< int, 5 >{} ); break;
+    case 6: f( std::integral_constant< int, 6 >{} ); break;
+    default:
+        util::fatal( "species::move(), invalid move_min_blocks (" + std::to_string( min_blocks ) +
+                     "), must be 0, 4, 5 or 6" );
+    }
+}
+
+/**
  * @brief Moves particles, deposit current and shift particle cell indices
  * 
  * current will be accumulated on existing data
@@ -1340,13 +1388,19 @@ void species::move( grid::tiled2d_vec3<float> & J, const int2 shift )
 
     auto block = opt_move_block;
 
-    // Launch the move / deposit kernel for the trajectory splitter
+    unsigned long long * const nseg = ( count_seg ) ? d_nseg : nullptr;
+
+    // Launch the move / deposit kernel for the trajectory splitter and the
+    // minimum number of blocks per SM
     dep::dispatch_splitter( split_type, [&] ( auto sc ) {
         constexpr auto S = decltype(sc)::value;
-        gpu::block::set_shmem_size( kernel::move_deposit<S>, shm_size );
-        kernel::move_deposit<S> <<< grid, block, shm_size >>> ( 
-            particles -> view(), J.view(), dt_dx, q, qnx, shift, d_nmove
-        );
+        dispatch_min_blocks( move_min_blocks, [&] ( auto mb ) {
+            constexpr int MinBlocks = decltype(mb)::value;
+            gpu::block::set_shmem_size( kernel::move_deposit<S, MinBlocks>, shm_size );
+            kernel::move_deposit<S, MinBlocks> <<< grid, block, shm_size >>> (
+                particles -> view(), J.view(), dt_dx, q, qnx, shift, d_nmove, nseg
+            );
+        });
     });
 }
 

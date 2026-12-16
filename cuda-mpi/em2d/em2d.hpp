@@ -487,6 +487,30 @@ class simulation {
 
         return nmove;
     }
+
+    /**
+     * @brief Returns total number of trajectory segments deposited
+     *
+     * @note Only counted for species with count_seg set. The default behavior
+     *       is to only return the global result on the root MPI node.
+     *
+     * @param all           (optional) Set to true to return value on all MPI
+     *                      nodes, defaults to false
+     * @return uint64_t
+     */
+    uint64_t get_nseg( bool all = false ) {
+        uint64_t nseg = 0;
+        for ( auto & sp : species )
+            nseg += sp -> get_nseg();
+
+        if ( all ) {
+            parallel.allreduce( &nseg, 1, mpi::sum );
+        } else {
+            parallel.reduce( &nseg, 1, mpi::sum );
+        }
+
+        return nseg;
+    }
 };
 
 } // namespace em2d

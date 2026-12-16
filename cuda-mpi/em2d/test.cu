@@ -2965,6 +2965,86 @@ int test_plasma_osc() {
 }
 
 /**
+ * @brief Tests the trajectory segment counter (species::count_seg,
+ *        species::get_nseg()) and the move / deposit kernel variants
+ *
+ * @details Particles with velocities set from their position (up to ~0.75
+ *          cells per step) are moved once with species::move( J ), for both
+ *          splitters and all species::move_min_blocks values. The particles
+ *          are not sorted, so they keep their buffer order, and the number of
+ *          segments must be exactly 1 per particle plus 1 per cell crossing
+ *          (cell index change along x / y). Without count_seg the counter
+ *          must stay at 0.
+ */
+int test_count_seg() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    for_all_partitions( [&]( uint2 const dims ) {
+        uint2 const tile_dims = make_uint2( 4, 4 );
+        uint2 const ntiles    = make_uint2( 4, 4 );
+        if ( ntiles.x < dims.x || ntiles.y < dims.y ) return;
+
+        mpi::cart2d parallel( dims, make_int2( 1, 1 ) );
+        float2 const box = make_float2( 0.1f * 16, 0.1f * 16 );
+        double const dt = 0.05;
+
+        for( auto split : { em2d::species::splitter::cases, em2d::species::splitter::ordered } )
+        for( int mb : { 0, 4, 5, 6 } )
+        for( bool count : { true, false } ) {
+            if ( ! count && mb != 0 ) continue;
+
+            em2d::current cur( ntiles, tile_dims, box, dt, parallel );
+            cur.zero();
+
+            em2d::species s( "electrons", -1.0f, make_uint2( 2, 3 ) );
+            s.split_type      = split;
+            s.count_seg       = count;
+            s.move_min_blocks = mb;
+            s.initialize( box, ntiles, tile_dims, dt, 0, parallel );
+
+            set_u( s.get_particles(), [&]( host_part const & h ) {
+                return make_float3(
+                    1.5f * std::sin( 0.7 * h.X(0) + 1.3 * h.X(1) ),
+                    1.2f * std::cos( 0.9 * h.X(0) - 0.4 * h.X(1) ),
+                    0.3f );
+            } );
+
+            auto const before = host_particles( s.get_particles() );
+            s.move( * cur.J );
+            auto const after  = host_particles( s.get_particles() );
+
+            unsigned long long n[3] = { 0, 0, 0 };     // expected, crossings, counted
+            bool same = before.size() == after.size();
+            if ( same ) {
+                n[0] = before.size();
+                for( size_t i = 0; i < before.size(); i++ ) {
+                    int const c = ( before[i].cell[0] != after[i].cell[0] ) + ( before[i].cell[1] != after[i].cell[1] );
+                    n[0] += c; n[1] += c;
+                }
+            }
+            n[2] = s.get_nseg();
+            MPI_Allreduce( MPI_IN_PLACE, n, 3, MPI_UNSIGNED_LONG_LONG, MPI_SUM, parallel.get_comm() );
+
+            char const * sname = ( split == em2d::species::splitter::cases ) ? "cases" : "ordered";
+            CHECK( same, "%s, min. blocks %d: number of particles changed in move", sname, mb );
+            CHECK( n[1] > 0, "%s, min. blocks %d: no cell crossings", sname, mb );
+            if ( count ) {
+                CHECK( n[2] == n[0], "%s, min. blocks %d: %llu segments counted, expected %llu (pdims %u,%u)",
+                    sname, mb, n[2], n[0], dims.x, dims.y );
+            } else {
+                CHECK( n[2] == 0, "%s: %llu segments counted with count_seg off", sname, n[2] );
+            }
+            if ( mpi::rank() == 0 && nconfig == 0 )
+                printf( "  %llu segments, %llu crossings\n", n[0], n[1] );
+            nconfig++;
+        }
+    });
+
+    return test_result( __func__, nconfig );
+}
+
+/**
  * @brief Tests the energy diagnostic (simulation::advance( true ),
  *        simulation::get_energy())
  *
@@ -3079,6 +3159,7 @@ int main( int argc, char *argv[] ) {
     errors += test_gaussian();
     errors += test_dep_current();
     errors += test_current();
+    errors += test_count_seg();
     errors += test_plasma_osc();
     errors += test_energy();
 

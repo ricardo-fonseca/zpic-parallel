@@ -59,6 +59,17 @@ struct run_options {
     int ndump = -1;
     /// @brief Trajectory splitter used by the current deposit
     em2d::species::splitter split = em2d::species::splitter::cases;
+    /// @brief Count trajectory segments
+    bool count_seg = false;
+    /// @brief Minimum number of move / deposit blocks per SM (0 - compiler default)
+    int min_blocks = 0;
+
+    /// @brief Sets the current deposit options of a species
+    void set_deposit( em2d::species & sp ) const {
+        sp.split_type      = split;
+        sp.count_seg       = count_seg;
+        sp.move_min_blocks = min_blocks;
+    }
 
     /// @brief Global number of tiles, using `def` if not set
     uint2 get_ntiles( uint2 const def ) const { return ( ntiles.x > 0 ) ? ntiles : def; }
@@ -73,9 +84,13 @@ struct run_options {
 /**
  * @brief Prints the run time and performance (root only)
  */
-void report( em2d::simulation & sim, timer::clock & timer ) {
+void report( em2d::simulation & sim, run_options const & opt, timer::clock & timer ) {
     auto const nmove = sim.get_nmove();
+    auto const nseg  = ( opt.count_seg ) ? sim.get_nseg() : 0;
     if ( sim.parallel.root() ) {
+        if ( opt.count_seg ) {
+            std::cout << "Segments / particle push: " << static_cast<double>( nseg ) / nmove << '\n';
+        }
         std::cout << "Simulation complete at i = " << sim.get_iter() << '\n';
         auto const time = timer.elapsed( timer::units::s );
         std::cout << "Elapsed time: " << time << " s\n";
@@ -125,7 +140,7 @@ void test_weibel( run_options const & opt ) {
         )
     );
     electrons.push_type  = em2d::species::pusher::euler;
-    electrons.split_type = opt.split;
+    opt.set_deposit( electrons );
 
     sim.add_species( electrons );
 
@@ -137,7 +152,7 @@ void test_weibel( run_options const & opt ) {
         )
     );
     positrons.push_type  = em2d::species::pusher::euler;
-    positrons.split_type = opt.split;
+    opt.set_deposit( positrons );
 
     sim.add_species( positrons );
 
@@ -157,6 +172,7 @@ void test_weibel( run_options const & opt ) {
         std::cout << "dt               : " << dt << '\n';
         std::cout << "Iterations       : " << imax << '\n';
         std::cout << "Splitter         : " << splitter_name( opt.split ) << '\n';
+        std::cout << "Deposit blocks/SM: " << ( opt.min_blocks ? std::to_string( opt.min_blocks ) : std::string( "compiler default" ) ) << '\n';
         std::cout << "Diagnostics      : ";
         if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
         else std::cout << "none\n";
@@ -193,7 +209,7 @@ void test_weibel( run_options const & opt ) {
 
     sim.energy_info();
 
-    report( sim, timer );
+    report( sim, opt, timer );
 }
 
 /**
@@ -239,7 +255,7 @@ void test_lwfa( run_options const & opt ) {
     uint2 const ppc = make_uint2( 4, 4 );
     em2d::species electrons( "electrons", -1.0f, ppc );
     electrons.set_density( em2d::density::step( coord::cart2d::x, 1.0, box.x - 0.25 ) );
-    electrons.split_type = opt.split;
+    opt.set_deposit( electrons );
     sim.add_species( electrons );
 
     // Laser pulse
@@ -270,6 +286,7 @@ void test_lwfa( run_options const & opt ) {
         std::cout << "dt               : " << dt << '\n';
         std::cout << "Iterations       : " << imax << '\n';
         std::cout << "Splitter         : " << splitter_name( opt.split ) << '\n';
+        std::cout << "Deposit blocks/SM: " << ( opt.min_blocks ? std::to_string( opt.min_blocks ) : std::string( "compiler default" ) ) << '\n';
         std::cout << "Diagnostics      : ";
         if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
         else std::cout << "none\n";
@@ -315,7 +332,7 @@ void test_lwfa( run_options const & opt ) {
         std::cout << "Particles        : " << np << '\n';
     }
 
-    report( sim, timer );
+    report( sim, opt, timer );
 }
 
 /**
@@ -385,7 +402,7 @@ void test_gc( run_options const & opt ) {
  */
 void cli_help( char * argv0 ) {
     std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-p px,py] [-g nx,ny] [-T tx,ty]\n";
-    std::cerr << "       [-n iter] [-d ndump] [-x splitter]\n";
+    std::cerr << "       [-n iter] [-d ndump] [-x splitter] [-c] [-b blocks]\n";
     std::cerr << '\n';
     std::cerr << "Options:\n";
     std::cerr << "  -h              Display this message and exit\n";
@@ -404,6 +421,11 @@ void cli_help( char * argv0 ) {
     std::cerr << "                  'cases' (default, case by case split) or 'ordered'\n";
     std::cerr << "                  (crossings in time order, unrolled loop), see\n";
     std::cerr << "                  species::splitter\n";
+    std::cerr << "  -c              Count trajectory segments (prints the average number\n";
+    std::cerr << "                  of segments per particle push)\n";
+    std::cerr << "  -b <blocks>     Minimum number of move / deposit blocks per SM requested\n";
+    std::cerr << "                  from the compiler (__launch_bounds__): 0 (default,\n";
+    std::cerr << "                  compiler choice), 4, 5 or 6\n";
     std::cerr << '\n';
     std::cerr << "Available tests: weibel, lwfa, gc\n";
 }
@@ -435,7 +457,7 @@ int main( int argc, char *argv[] ) {
     std::string test = "weibel";
     int silent = 0;
     int c;
-    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:x:" ) ) != -1 ) {
+    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:x:cb:" ) ) != -1 ) {
         bool ok = true;
         switch ( c ) {
         case 't':
@@ -462,6 +484,13 @@ int main( int argc, char *argv[] ) {
             if ( std::string( optarg ) == "cases" ) opt.split = em2d::species::splitter::cases;
             else if ( std::string( optarg ) == "ordered" ) opt.split = em2d::species::splitter::ordered;
             else ok = false;
+            break;
+        case 'c':
+            opt.count_seg = true;
+            break;
+        case 'b':
+            opt.min_blocks = std::atoi( optarg );
+            ok = opt.min_blocks == 0 || ( opt.min_blocks >= 4 && opt.min_blocks <= 6 );
             break;
         case 's':
             silent = 1;
