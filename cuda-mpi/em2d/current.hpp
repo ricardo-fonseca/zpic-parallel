@@ -268,6 +268,13 @@ class current {
     }
 
     /**
+     * @brief Get the moving window object
+     *
+     * @return moving_window const&
+     */
+    moving_window const & get_moving_window() const noexcept { return mov_window; }
+
+    /**
      * @brief Turns on the moving window algorithm
      * 
      * Sets both x boundaries to current::bc::none. Can only be called before

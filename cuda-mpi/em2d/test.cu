@@ -23,6 +23,7 @@
 #include <cstring>
 #include <memory>
 #include <functional>
+#include <map>
 
 #include "core/gpu.cuh"
 #include "parallel/mpi.hpp"
@@ -3602,6 +3603,853 @@ void set_u( part2d::particles & p, F f ) {
 }
 
 /**
+ * @brief Order dependent hash of a particle (tile, index, cell, x, u)
+ */
+uint64_t part_hash( host_part const & h ) {
+    auto bits = []( float f ) { uint32_t b; std::memcpy( &b, &f, 4 ); return (uint64_t) b; };
+    uint64_t s = hash64( ( (uint64_t) h.gtile << 32 ) | (uint32_t) h.idx );
+    for( int a = 0; a < 2; a++ ) s = hash64( s ^ (uint64_t)(uint32_t) h.cell[a] );
+    s = hash64( s ^ bits( h.x.x ) ); s = hash64( s ^ bits( h.x.y ) );
+    s = hash64( s ^ bits( h.u.x ) ); s = hash64( s ^ bits( h.u.y ) ); s = hash64( s ^ bits( h.u.z ) );
+    return s;
+}
+
+/**
+ * @brief Global (all ranks) hash of the particle data, independent of the
+ *        parallel partition
+ */
+uint64_t global_part_hash( std::vector<host_part> const & hp, MPI_Comm comm ) {
+    uint64_t s = 0;
+    for( auto const & h : hp ) s += part_hash( h );
+    MPI_Allreduce( MPI_IN_PLACE, &s, 1, MPI_UINT64_T, MPI_SUM, comm );
+    return s;
+}
+
+/**
+ * @brief Host model of the density profile injection test, see
+ *        density.cu (same expressions and types)
+ */
+struct host_profile {
+    int type;           // 0 - uniform, 1 - step, 2 - slab, 3 - sphere
+    int dir;
+    float a, b;         // step: a = pos; slab: [a,b); sphere: radius = a
+    float2 center;
+    bool operator()( int const shift[2], int const cell[2], float2 const pos, float2 const dx ) const {
+        float const p[2] = { pos.x, pos.y };
+        float const d[2] = { dx.x, dx.y };
+        switch( type ) {
+        case 1: {
+            float const t = ( shift[dir] + cell[dir] ) + ( p[dir] + 0.5 );
+            return t >= a / d[dir];
+        }
+        case 2: {
+            float const s = ( shift[dir] + cell[dir] ) + ( p[dir] + 0.5 );
+            return ( s >= a / d[dir] ) && ( s < b / d[dir] );
+        }
+        case 3: {
+            float const c[2] = { center.x, center.y };
+            double g[2];
+            for( int i = 0; i < 2; i++ )
+                g[i] = std::fma( ( shift[i] + cell[i] ) + ( p[i] + 0.5 ), (double) d[i], - (double) c[i] );
+            return std::fma( g[0], g[0], g[1] * g[1] ) < (double)( a * a );
+        }
+        default:
+            return true;
+        }
+    }
+};
+
+/**
+ * @brief Tests density profile injection (counts, positions and particle
+ *        order), the udist distributions, and the partition independence of
+ *        the initial particle data
+ */
+int test_inject() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint2 const tile_dims = make_uint2( 4, 3 );
+    uint2 const ntiles    = make_uint2( 4, 4 );
+    uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    uint2 const ppc       = make_uint2( 2, 3 );
+    float2 const dx       = make_float2( 0.5, 0.4 );
+
+    struct pconf { char const * name; host_profile h; std::unique_ptr<em2d::density::profile> p; };
+    std::vector<pconf> profiles;
+    auto add = [&]( char const * name, host_profile h, std::unique_ptr<em2d::density::profile> p ) {
+        profiles.push_back( pconf{ name, h, std::move( p ) } );
+    };
+    add( "uniform", { 0, 0, 0, 0, {} }, std::make_unique<em2d::density::uniform>( 1.0 ) );
+    add( "step x",  { 1, 0, 3.3f, 0, {} }, std::make_unique<em2d::density::step>( coord::cart2d::x, 1.0, 3.3 ) );
+    add( "step y",  { 1, 1, 2.1f, 0, {} }, std::make_unique<em2d::density::step>( coord::cart2d::y, 1.0, 2.1 ) );
+    add( "slab x",  { 2, 0, 1.7f, 5.2f, {} }, std::make_unique<em2d::density::slab>( coord::cart2d::x, 1.0, 1.7, 5.2 ) );
+    add( "slab y",  { 2, 1, 0.9f, 3.0f, {} }, std::make_unique<em2d::density::slab>( coord::cart2d::y, 1.0, 0.9, 3.0 ) );
+    add( "sphere",  { 3, 0, 2.3f, 0, make_float2( 4.1, 2.5 ) },
+        std::make_unique<em2d::density::sphere>( 1.0, make_float2( 4.1, 2.5 ), 2.3 ) );
+
+    // Injection ranges (global cells, inclusive)
+    struct range_conf { char const * name; int lo[2], hi[2]; };
+    range_conf const ranges[] = {
+        { "full",     { 0, 0 }, { (int) gdims.x - 1, (int) gdims.y - 1 } },
+        { "partial",  { 3, 2 }, { 13, 9 } },
+        { "x layer",  { (int) gdims.x - 1, 0 }, { (int) gdims.x - 1, (int) gdims.y - 1 } },
+    };
+
+    for( auto const & pc : profiles ) for( auto const & rc : ranges ) {
+        uint64_t ref_hash = 0;
+        bool first = true;
+        for_all_partitions( [&]( uint2 const dims ) {
+            if ( ntiles.x < dims.x || ntiles.y < dims.y ) return;
+            mpi::cart2d parallel( dims, make_int2( 1, 1 ) );
+            part2d::particles part( ntiles, tile_dims, 1, parallel );
+            uint2 const ln  = part.get_local_ntiles();
+            int const nlt   = ln.x * ln.y;
+            uint2 const ts  = part.get_local_tile_start();
+            int const lo2[2] = { (int)( ts.x * tile_dims.x ), (int)( ts.y * tile_dims.y ) };
+            int const ld2[2] = { (int)( ln.x * tile_dims.x ), (int)( ln.y * tile_dims.y ) };
+
+            // Local injection range (empty ranges are skipped below)
+            int llo[2], lhi[2];
+            bool empty = false;
+            for( int a = 0; a < 2; a++ ) {
+                llo[a] = std::max( rc.lo[a] - lo2[a], 0 );
+                lhi[a] = std::min( rc.hi[a] - lo2[a], ld2[a] - 1 );
+                empty = empty || ( llo[a] > lhi[a] );
+            }
+            bounds_2d<unsigned int> range;
+            if ( empty ) {
+                // Range outside this rank: use an inverted range, nothing is injected
+                range.x = bounds<unsigned int>( 1, 0 ); range.y = range.x;
+            } else {
+                range.x = bounds<unsigned int>( llo[0], lhi[0] );
+                range.y = bounds<unsigned int>( llo[1], lhi[1] );
+            }
+
+            // Count and inject
+            int * d_np = gpu::device::malloc<int>( nlt );
+            pc.p -> np_inject( part, ppc, dx, make_float2( 0, 0 ), range, d_np );
+            int const total = gpu::device::exscan_reduce_add( part.get_tile_offset(), d_np, nlt );
+            part.grow_buffer( std::max( total, 1 ) );
+            pc.p -> inject( part, ppc, dx, make_float2( 0, 0 ), range );
+            std::vector<int> np_count( nlt );
+            gpu::device::memcpy_tohost( np_count.data(), d_np, nlt );
+            gpu::device::free( d_np );
+
+            auto hp = host_particles( part );
+
+            // Host model, tile by tile
+            std::vector<host_part> ref;
+            std::vector<int> ref_count( nlt, 0 );
+            for( int t = 0; t < nlt; t++ ) {
+                int const c[2]  = { t % (int) ln.x, t / (int) ln.x };
+                int const g[2]  = { (int) ts.x + c[0], (int) ts.y + c[1] };
+                int const td[2] = { (int) tile_dims.x, (int) tile_dims.y };
+                int const shift[2] = { g[0] * td[0], g[1] * td[1] };
+                int r0[2], r1[2];
+                bool ok = ! empty;
+                for( int a = 0; a < 2 && ok; a++ ) {
+                    int const tl = c[a] * td[a];
+                    r0[a] = std::max( llo[a] - tl, 0 );
+                    r1[a] = std::min( lhi[a] - tl, td[a] - 1 );
+                    ok = r0[a] <= r1[a];
+                }
+                if ( ! ok ) continue;
+                int const row = r1[0] - r0[0] + 1, col = r1[1] - r0[1] + 1;
+                int const vol = row * col;
+                int const npc = ppc.x * ppc.y;
+                int k = 0;
+                for( int n = 0; n < vol * npc; n++ ) {
+                    int const pidx = n / vol, cidx = n % vol;
+                    int const i1 = pidx / ppc.x, i0 = pidx % ppc.x;
+                    int const cell[2] = { cidx % row + r0[0], cidx / row + r0[1] };
+                    float2 const pos = make_float2(
+                        std::fma( 1.0 / ppc.x, i0 + 0.5, -0.5 ),
+                        std::fma( 1.0 / ppc.y, i1 + 0.5, -0.5 ) );
+                    if ( ! pc.h( shift, cell, pos, dx ) ) continue;
+                    host_part h;
+                    h.gtile = g[1] * (int) ntiles.x + g[0];
+                    h.idx = k++;
+                    for( int a = 0; a < 2; a++ ) h.cell[a] = shift[a] + cell[a];
+                    h.x = pos; h.u = make_float3( 0, 0, 0 );
+                    ref.push_back( h );
+                }
+                ref_count[t] = k;
+            }
+
+            CHECK( np_count == ref_count, "%s / %s: np_inject() counts differ from host model", pc.name, rc.name );
+            CHECK( hp.size() == ref.size(), "%s / %s: injected %zu particles, expected %zu", pc.name, rc.name, hp.size(), ref.size() );
+            if ( hp.size() == ref.size() ) {
+                size_t bad = 0;
+                for( size_t i = 0; i < hp.size(); i++ ) if ( part_hash( hp[i] ) != part_hash( ref[i] ) ) bad++;
+                CHECK( bad == 0, "%s / %s: %zu particles differ from host model", pc.name, rc.name, bad );
+            }
+
+            // Partition independence
+            uint64_t const h = global_part_hash( hp, parallel.get_comm() );
+            if ( first ) { ref_hash = h; first = false; }
+            CHECK( h == ref_hash, "%s / %s: particle data depends on partition (%u,%u)", pc.name, rc.name, dims.x, dims.y );
+            nconfig++;
+        });
+    }
+
+    // Velocity distributions (full uniform injection)
+    {
+        uint64_t ref_th = 0;
+        std::map< std::pair<int,int>, std::array<float,3> > ref_tc;
+        bool first = true;
+        double max_mean = 0, max_std = 0, max_cell = 0, max_tc = 0;
+        for_all_partitions( [&]( uint2 const dims ) {
+            if ( ntiles.x < dims.x || ntiles.y < dims.y ) return;
+            mpi::cart2d parallel( dims, make_int2( 1, 1 ) );
+            part2d::particles part( ntiles, tile_dims, 1, parallel );
+            uint2 const ln = part.get_local_ntiles();
+            int const nlt  = ln.x * ln.y;
+            em2d::density::uniform den( 1.0 );
+            int * d_np = gpu::device::malloc<int>( nlt );
+            den.np_inject( part, ppc, dx, make_float2( 0, 0 ), part.local_range(), d_np );
+            int const total = gpu::device::exscan_reduce_add( part.get_tile_offset(), d_np, nlt );
+            part.grow_buffer( total );
+            den.inject( part, ppc, dx, make_float2( 0, 0 ), part.local_range() );
+            gpu::device::free( d_np );
+
+            float3 const uth = make_float3( 0.1, 0.2, 0.3 );
+            float3 const ufl = make_float3( 0.5, -0.25, 0.125 );
+
+            // cold
+            em2d::udist::cold( ufl ).set( part, 7 );
+            {
+                auto hp = host_particles( part );
+                size_t bad = 0;
+                for( auto const & h : hp ) bad += ( h.u.x != ufl.x || h.u.y != ufl.y || h.u.z != ufl.z );
+                CHECK( bad == 0, "udist::cold: %zu particles with wrong u", bad );
+            }
+
+            // thermal: global moments
+            em2d::udist::thermal( uth, ufl ).set( part, 7 );
+            auto hp = host_particles( part );
+            double m[7] = { 0 };
+            for( auto const & h : hp ) {
+                m[0] += h.u.x; m[1] += h.u.y; m[2] += h.u.z;
+                m[3] += (h.u.x - ufl.x) * (h.u.x - ufl.x); m[4] += (h.u.y - ufl.y) * (h.u.y - ufl.y); m[5] += (h.u.z - ufl.z) * (h.u.z - ufl.z);
+                m[6] += 1;
+            }
+            MPI_Allreduce( MPI_IN_PLACE, m, 7, MPI_DOUBLE, MPI_SUM, parallel.get_comm() );
+            double const N = m[6];
+            double const mean[3] = { m[0] / N - ufl.x, m[1] / N - ufl.y, m[2] / N - ufl.z };
+            double const sd[3] = { std::sqrt( m[3] / N ) / uth.x - 1, std::sqrt( m[4] / N ) / uth.y - 1, std::sqrt( m[5] / N ) / uth.z - 1 };
+            double const ut[3] = { uth.x, uth.y, uth.z };
+            for( int a = 0; a < 3; a++ ) {
+                max_mean = std::max( max_mean, std::abs( mean[a] ) / ut[a] * std::sqrt( N ) );
+                max_std  = std::max( max_std, std::abs( sd[a] ) * std::sqrt( 2 * N ) );
+            }
+            uint64_t const hth = global_part_hash( hp, parallel.get_comm() );
+
+            // thermal_corr: cell fluid velocity is exactly ufl
+            em2d::udist::thermal_corr( uth, ufl, 2 ).set( part, 7 );
+            hp = host_particles( part );
+            std::map< std::array<int,2>, std::array<double,4> > cells;
+            for( auto const & h : hp ) {
+                auto & c = cells[ { h.cell[0], h.cell[1] } ];
+                c[0] += h.u.x; c[1] += h.u.y; c[2] += h.u.z; c[3] += 1;
+            }
+            for( auto const & [key, c] : cells ) {
+                max_cell = std::max( { max_cell, std::abs( c[0] / c[3] - ufl.x ), std::abs( c[1] / c[3] - ufl.y ), std::abs( c[2] / c[3] - ufl.z ) } );
+            }
+            // The cell averages are accumulated with (shared memory) atomics, so
+            // thermal_corr values are only reproducible to round-off on the GPU:
+            // gather all values (keyed by global tile / index) and compare
+            // with the first partition using a tolerance
+            std::map< std::pair<int,int>, std::array<float,3> > tc;
+            {
+                std::vector<float> loc;
+                for( auto const & h : hp ) loc.insert( loc.end(), { (float) h.gtile, (float) h.idx, h.u.x, h.u.y, h.u.z } );
+                int cnt = loc.size(), size = parallel.get_size();
+                std::vector<int> cnts( size ), displ( size, 0 );
+                MPI_Allgather( &cnt, 1, MPI_INT, cnts.data(), 1, MPI_INT, parallel.get_comm() );
+                for( int r = 1; r < size; r++ ) displ[r] = displ[r-1] + cnts[r-1];
+                std::vector<float> all( displ[size-1] + cnts[size-1] );
+                MPI_Allgatherv( loc.data(), cnt, MPI_FLOAT, all.data(), cnts.data(), displ.data(), MPI_FLOAT, parallel.get_comm() );
+                for( size_t i = 0; i < all.size(); i += 5 )
+                    tc[ { (int) all[i], (int) all[i+1] } ] = { all[i+2], all[i+3], all[i+4] };
+            }
+
+            if ( first ) { ref_th = hth; ref_tc = tc; first = false; }
+            CHECK( hth == ref_th, "udist::thermal depends on partition (%u,%u)", dims.x, dims.y );
+            CHECK( tc.size() == ref_tc.size(), "udist::thermal_corr number of particles depends on partition (%u,%u)", dims.x, dims.y );
+            double tc_err = 0;
+            for( auto const & [key, v] : tc ) {
+                auto const r = ref_tc.find( key );
+                if ( r == ref_tc.end() ) { tc_err = 1; break; }
+                for( int a = 0; a < 3; a++ ) tc_err = std::max<double>( tc_err, std::abs( v[a] - r -> second[a] ) );
+            }
+            CHECK( tc_err < 1e-5, "udist::thermal_corr depends on partition (%u,%u), max difference %g", dims.x, dims.y, tc_err );
+            max_tc = std::max( max_tc, tc_err );
+            nconfig++;
+        });
+        // Moments within 5 sigma
+        CHECK( max_mean < 5, "udist::thermal mean deviation %g sigma", max_mean );
+        CHECK( max_std < 5, "udist::thermal uth deviation %g sigma", max_std );
+        CHECK( max_cell < 1e-6, "udist::thermal_corr cell fluid velocity error %g", max_cell );
+        if ( mpi::rank() == 0 ) printf( "  thermal: mean %.2f sigma, uth %.2f sigma, hash %016llx; thermal_corr: cell mean %.1e, partition difference %.1e\n",
+            max_mean, max_std, (unsigned long long) ref_th, max_cell, max_tc );
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Host version of the Boris / Euler-Rodrigues pushers (double precision)
+ */
+void host_push( bool const euler, double const alpha, double const e[3], double const b[3], double u[3], double & energy ) {
+    double ut[3] = { u[0] + alpha * e[0], u[1] + alpha * e[1], u[2] + alpha * e[2] };
+    double const utsq = ut[0]*ut[0] + ut[1]*ut[1] + ut[2]*ut[2];
+    double const gamma = std::sqrt( 1 + utsq );
+    energy += utsq / ( gamma + 1 );
+    if ( ! euler ) {
+        double bb[3] = { b[0] * alpha / gamma, b[1] * alpha / gamma, b[2] * alpha / gamma };
+        double const v[3] = {
+            ut[0] + ut[1] * bb[2] - ut[2] * bb[1],
+            ut[1] + ut[2] * bb[0] - ut[0] * bb[2],
+            ut[2] + ut[0] * bb[1] - ut[1] * bb[0] };
+        double const otsq = 2 / ( 1 + bb[0]*bb[0] + bb[1]*bb[1] + bb[2]*bb[2] );
+        for( int a = 0; a < 3; a++ ) bb[a] *= otsq;
+        double const w[3] = {
+            ut[0] + v[1] * bb[2] - v[2] * bb[1],
+            ut[1] + v[2] * bb[0] - v[0] * bb[2],
+            ut[2] + v[0] * bb[1] - v[1] * bb[0] };
+        for( int a = 0; a < 3; a++ ) u[a] = w[a] + alpha * e[a];
+    } else {
+        // Rotation of ut about b by angle phi = 2 alpha |b| / gamma
+        double const bb[3] = { 2 * b[0] * alpha / gamma, 2 * b[1] * alpha / gamma, 2 * b[2] * alpha / gamma };
+        double const phi = std::sqrt( bb[0]*bb[0] + bb[1]*bb[1] + bb[2]*bb[2] );
+        double n[3] = { 0, 0, 0 };
+        if ( phi > 0 ) for( int a = 0; a < 3; a++ ) n[a] = bb[a] / phi;
+        double const c = std::cos( phi ), s = std::sin( phi );
+        double const ndu = n[0]*ut[0] + n[1]*ut[1] + n[2]*ut[2];
+        double const uxn[3] = { ut[1]*n[2] - ut[2]*n[1], ut[2]*n[0] - ut[0]*n[2], ut[0]*n[1] - ut[1]*n[0] };
+        for( int a = 0; a < 3; a++ ) u[a] = ut[a] * c + uxn[a] * s + n[a] * ndu * ( 1 - c ) + alpha * e[a];
+    }
+}
+
+/**
+ * @brief Tests field interpolation and the particle pushers
+ * 
+ * @details E and B are set (on all cells, including guard cells) to linear
+ *          functions of the position of each Yee component, which bilinear
+ *          interpolation reproduces exactly. Particle positions are
+ *          randomized by free streaming a thermal distribution. The momenta
+ *          after a single push() (no move, so the particle order and
+ *          positions are unchanged) are compared with a host (double
+ *          precision) version of the pushers, using the analytic field
+ *          values at the particle positions. The time centered energy is
+ *          also checked.
+ */
+int test_push() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint2 const tile_dims = make_uint2( 4, 4 );
+    uint2 const ntiles    = make_uint2( 4, 3 );
+    uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const box      = make_float2( 0.5 * gdims.x, 0.4 * gdims.y );
+    double const dt       = 0.1;
+
+    // Yee component positions (cell units), E: [c][a], B: [c][a]
+    double const Eoff[3][2] = { { 0.5, 0 }, { 0, 0.5 }, { 0, 0 } };
+    double const Boff[3][2] = { { 0, 0.5 }, { 0.5, 0 }, { 0.5, 0.5 } };
+
+    // Linear fields F_c = f0 + sum_a g[a] X_a
+    double const Ef0[3] = { 0.3, -0.2, 0.15 };
+    double const Eg[3][2] = { { 0.11, -0.07 }, { -0.04, 0.09 }, { 0.06, 0.03 } };
+    double const Bf0[3] = { -0.5, 0.8, 0.35 };
+    double const Bg[3][2] = { { 0.08, 0.05 }, { -0.03, 0.07 }, { 0.10, -0.09 } };
+    auto field = []( double const f0[3], double const g[3][2], int c, double const X[2] ) {
+        return f0[c] + g[c][0] * X[0] + g[c][1] * X[1];
+    };
+
+    double max_err = 0, max_eerr = 0;
+
+    for_all_partitions( [&]( uint2 const dims ) {
+        if ( ntiles.x < dims.x || ntiles.y < dims.y ) return;
+        mpi::cart2d parallel( dims, make_int2( 1, 1 ) );
+
+        // case: 0 - E only (boris), 1 - B only (boris), 2 - E and B (boris), 3 - E and B (euler)
+        for( int cs = 0; cs < 4; cs++ ) {
+            bool const useE = ( cs != 1 ), useB = ( cs != 0 );
+            bool const euler = ( cs == 3 );
+
+            em2d::species s( "electrons", -1.0, make_uint2( 2, 2 ) );
+            s.set_udist( em2d::udist::thermal( make_float3( 0.4, 0.4, 0.4 ) ) );
+            s.push_type = euler ? em2d::species::pusher::euler : em2d::species::pusher::boris;
+            s.initialize( box, ntiles, tile_dims, dt, 0, parallel );
+
+            // Randomize positions
+            for( int i = 0; i < 3; i++ ) s.advance();
+
+            // Set initial velocity
+            float3 const u0 = make_float3( 0.3, -0.5, 0.7 );
+            set_u( s.get_particles(), [&]( host_part const & h ) {
+                // Small variation with position
+                return make_float3( u0.x + 0.01f * ( h.cell[0] % 3 ), u0.y, u0.z - 0.02f * ( h.cell[1] % 2 ) );
+            } );
+            auto hp0 = host_particles( s.get_particles() );
+
+            em2d::emf emf( ntiles, tile_dims, box, dt, parallel );
+            fill_all( * emf.E, [&]( int c, int i, int j, bool ) {
+                double const X[2] = { i + Eoff[c][0], j + Eoff[c][1] };
+                return useE ? (float) field( Ef0, Eg, c, X ) : 0.0f;
+            } );
+            fill_all( * emf.B, [&]( int c, int i, int j, bool ) {
+                double const X[2] = { i + Boff[c][0], j + Boff[c][1] };
+                return useB ? (float) field( Bf0, Bg, c, X ) : 0.0f;
+            } );
+
+            s.push( * emf.E, * emf.B );
+            auto hp1 = host_particles( s.get_particles() );
+
+            double const alpha = 0.5 * dt / s.m_q;
+            double err = 0, energy = 0;
+            CHECK( hp0.size() == hp1.size(), "push changed the number of particles" );
+            for( size_t i = 0; i < hp0.size() && i < hp1.size(); i++ ) {
+                double X[2] = { hp0[i].X(0), hp0[i].X(1) };
+                double e[3], b[3];
+                for( int c = 0; c < 3; c++ ) {
+                    e[c] = useE ? field( Ef0, Eg, c, X ) : 0;
+                    b[c] = useB ? field( Bf0, Bg, c, X ) : 0;
+                }
+                double u[3] = { hp0[i].u.x, hp0[i].u.y, hp0[i].u.z };
+                host_push( euler, alpha, e, b, u, energy );
+                double const d = std::abs( u[0] - hp1[i].u.x ) + std::abs( u[1] - hp1[i].u.y ) + std::abs( u[2] - hp1[i].u.z );
+                err = std::max( err, d );
+            }
+
+            // Energy: device value is normalized by q m_q dA
+            double ene[2] = { s.get_energy(), energy };
+            MPI_Allreduce( MPI_IN_PLACE, ene, 2, MPI_DOUBLE, MPI_SUM, parallel.get_comm() );
+            float2 const dxv = make_float2( box.x / gdims.x, box.y / gdims.y );
+            double const norm = s.get_q() * s.m_q * dxv.x * dxv.y;
+            double const eerr = std::abs( ene[0] / ( norm * ene[1] ) - 1 );
+
+            CHECK( err < 1e-5, "case %d: max velocity error %g (pdims %u,%u)", cs, err, dims.x, dims.y );
+            CHECK( eerr < 1e-5, "case %d: energy relative error %g (pdims %u,%u)", cs, eerr, dims.x, dims.y );
+            max_err = std::max( max_err, err );
+            max_eerr = std::max( max_eerr, eerr );
+            nconfig++;
+        }
+    });
+
+    if ( mpi::rank() == 0 ) printf( "  max velocity error %.1e, max energy error %.1e\n", max_err, max_eerr );
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Species run configuration (species, current and emf boundaries)
+ */
+struct species_config {
+    char const * name;
+    // per axis: 0 - periodic, 1 - pec walls, 2 - pmc walls, 3 - open; [axis][lower/upper]
+    int bnd[2][2];
+    // Use a moving window (requires open x boundaries)
+    bool mov_window = false;
+};
+
+/**
+ * @brief Number of window moves after `niter` iterations, see
+ *        moving_window::needs_move()
+ */
+unsigned int host_n_move( int const niter, double const dt, double const dx ) {
+    unsigned int n = 0;
+    for( int it = 1; it <= niter; it++ ) if ( it * dt > dx * ( n + 1 ) ) n++;
+    return n;
+}
+
+/**
+ * @brief Runs a 2 species thermal plasma with the given boundaries and checks
+ *        Gauss's law, charge conservation and the charge deposit
+ * 
+ * @details Electrons and ions are injected at the same positions, so the
+ *          initial charge density and fields are zero. After each iteration
+ *          (push, move / deposit, boundaries and tile sort, current and field
+ *          advance) div E must equal the charge density of the particles
+ *          (with image charges on the wall nodes); nodes near open
+ *          boundaries are skipped. The device charge deposit is compared
+ *          with a host deposit. After every iteration all particles must be
+ *          inside the box and inside their tile.
+ * 
+ *          With a moving window (`c.mov_window`) the electrons have a small
+ *          temperature and a negative x drift, so that particles injected
+ *          in the rightmost cell never leave through the upper x edge
+ *          before the next window move (the injected electron / ion pairs
+ *          are neutral, so Gauss's law then also holds on the injected
+ *          layer). The Gauss's law residual must remain small on all nodes
+ *          except the open edge margins, which checks that the field, the
+ *          particle shift and the current deposit (on unshifted indices)
+ *          are kept in sync.
+ */
+void test_species_config( uint2 const pdims, uint2 const tile_dims, uint2 const gdims,
+    species_config const & c, double & max_gauss, double & max_rho )
+{
+    using sbc = em2d::species::bc;
+    using cbc = em2d::current::bc;
+    using ebc = em2d::emf::bc;
+
+    em2d::species::bc_type sb;
+    em2d::current::bc_type cb;
+    em2d::emf::bc_type eb;
+    int periodic[2];
+    sbc::type sl[2], su[2];
+    cbc::type cl[2], cu[2];
+    ebc::type el[2], eu[2];
+    for( int a = 0; a < 2; a++ ) {
+        periodic[a] = ( c.bnd[a][0] == 0 );
+        for( int s = 0; s < 2; s++ ) {
+            sbc::type st; cbc::type ct; ebc::type et;
+            switch( c.bnd[a][s] ) {
+                case 0: st = sbc::periodic;   ct = cbc::periodic; et = ebc::periodic; break;
+                case 1: st = sbc::reflecting; ct = cbc::pec;      et = ebc::pec; break;
+                case 2: st = sbc::reflecting; ct = cbc::pmc;      et = ebc::pmc; break;
+                default: st = sbc::open;      ct = cbc::none;     et = ebc::none; break;
+            }
+            ( s ? su : sl )[a] = st; ( s ? cu : cl )[a] = ct; ( s ? eu : el )[a] = et;
+        }
+    }
+    sb.x = { sl[0], su[0] }; sb.y = { sl[1], su[1] };
+    cb.x = { cl[0], cu[0] }; cb.y = { cl[1], cu[1] };
+    eb.x = { el[0], eu[0] }; eb.y = { el[1], eu[1] };
+
+    mpi::cart2d parallel( pdims, make_int2( periodic[0], periodic[1] ) );
+    uint2 const ntiles = make_uint2( gdims.x / tile_dims.x, gdims.y / tile_dims.y );
+    int const n[2] = { (int) gdims.x, (int) gdims.y };
+    double const dxv[2] = { 0.5, 0.4 };
+    float2 const box = make_float2( dxv[0] * n[0], dxv[1] * n[1] );
+    double const dt = 0.9 / std::sqrt( 1/(dxv[0]*dxv[0]) + 1/(dxv[1]*dxv[1]) );
+
+    em2d::emf emf( ntiles, tile_dims, box, dt, parallel );
+    emf.set_bc( eb );
+    em2d::current cur( ntiles, tile_dims, box, dt, parallel );
+    cur.set_bc( cb );
+
+    em2d::species elec( "electrons", -1.0, make_uint2( 1, 2 ) );
+    if ( c.mov_window ) {
+        elec.set_udist( em2d::udist::thermal( make_float3( 0.05, 0.05, 0.05 ), make_float3( -0.1, 0.05, 0.05 ) ) );
+    } else {
+        elec.set_udist( em2d::udist::thermal( make_float3( 0.3, 0.25, 0.35 ), make_float3( 0.1, -0.05, 0.08 ) ) );
+    }
+    elec.set_bc( sb );
+    elec.initialize( box, ntiles, tile_dims, dt, 0, parallel );
+
+    em2d::species ions( "ions", 4.0, make_uint2( 1, 2 ) );
+    ions.set_udist( em2d::udist::thermal( make_float3( 0.1, 0.1, 0.1 ) ) );
+    ions.set_bc( sb );
+    ions.initialize( box, ntiles, tile_dims, dt, 1, parallel );
+
+    if ( c.mov_window ) {
+        emf.set_moving_window();
+        cur.set_moving_window();
+        elec.set_moving_window();
+        ions.set_moving_window();
+    }
+
+    // Charge grid
+    bounds_2d<unsigned int> gc;
+    gc.x = { 0, 1 }; gc.y = { 0, 1 };
+    grid::tiled2d<float> charge( ntiles, tile_dims, gc, parallel );
+
+    bool const has_open = ( c.bnd[0][0] == 3 || c.bnd[1][0] == 3 || c.bnd[0][1] == 3 || c.bnd[1][1] == 3 );
+    uint64_t const np0 = elec.global_np( true ) + ions.global_np( true );
+
+    // Nodes checked
+    int lo_m[2], hi_m[2];
+    for( int a = 0; a < 2; a++ ) {
+        lo_m[a] = ( c.bnd[a][0] == 3 ) ? 2 : 0;
+        hi_m[a] = ( c.bnd[a][1] == 3 ) ? n[a] - 2 : ( periodic[a] ? n[a] - 1 : n[a] );
+    }
+    auto image_factor = [&]( int const m[2] ) {
+        double f = 1;
+        for( int a = 0; a < 2; a++ ) {
+            if ( m[a] == 0 && ( c.bnd[a][0] == 1 || c.bnd[a][0] == 2 ) )    f *= ( c.bnd[a][0] == 2 ) ? 2 : 0;
+            if ( m[a] == n[a] && ( c.bnd[a][1] == 1 || c.bnd[a][1] == 2 ) ) f *= ( c.bnd[a][1] == 2 ) ? 2 : 0;
+        }
+        return f;
+    };
+
+    int const niter = c.mov_window ? 24 : 8;
+    for( int it = 0; it < niter; it++ ) {
+        cur.zero();
+        if ( c.mov_window ) {
+            elec.advance_mov_window( emf, cur );
+            ions.advance_mov_window( emf, cur );
+        } else {
+            elec.advance( emf, cur );
+            ions.advance( emf, cur );
+        }
+        cur.advance();
+        emf.advance( cur );
+
+        // Particles inside the simulation box, positions inside cell, and
+        // particles inside their tile after the tile sort
+        int const gt[2] = { (int) ntiles.x, (int) ntiles.y };
+        int const td[2] = { (int) tile_dims.x, (int) tile_dims.y };
+        for( auto * sp : { &elec, &ions } ) {
+            size_t bad = 0, bad_tile = 0;
+            for( auto const & h : host_particles( sp -> get_particles() ) ) {
+                float const xv[2] = { h.x.x, h.x.y };
+                int const t[2] = { h.gtile % gt[0], h.gtile / gt[0] };
+                for( int a = 0; a < 2; a++ ) {
+                    bad += ( h.cell[a] < 0 || h.cell[a] >= n[a] || xv[a] < -0.5f || xv[a] >= 0.5f || ! std::isfinite( xv[a] ) );
+                    int const ix = h.cell[a] - t[a] * td[a];
+                    bad_tile += ( ix < 0 || ix >= td[a] );
+                }
+            }
+            CHECK( bad == 0, "%s: %s, %zu invalid particle positions (it %d)", c.name, sp -> name.c_str(), bad, it );
+            CHECK( bad_tile == 0, "%s: %s, %zu particles outside their tile (it %d)", c.name, sp -> name.c_str(), bad_tile, it );
+        }
+
+        if ( it != 2 && it != niter - 1 && ! ( c.mov_window && it % 6 == 5 ) ) continue;
+
+        // Host charge density (all nodes 0..n)
+        global2 rho( gdims );
+        for( auto * sp : { &elec, &ions } ) {
+            double const q = sp -> get_q();
+            for( auto const & h : host_particles( sp -> get_particles() ) ) {
+                double w[2]; int c0[2];
+                for( int a = 0; a < 2; a++ ) { c0[a] = h.cell[a]; w[a] = h.X(a) - c0[a]; }
+                for( int j = 0; j < 2; j++ ) for( int i = 0; i < 2; i++ ) {
+                    int m[2] = { c0[0] + i, c0[1] + j };
+                    for( int a = 0; a < 2; a++ ) if ( periodic[a] ) m[a] %= n[a];
+                    rho.at( 0, m ) += q * ( i ? w[0] : 1 - w[0] ) * ( j ? w[1] : 1 - w[1] );
+                }
+            }
+        }
+        MPI_Allreduce( MPI_IN_PLACE, rho.v.data(), rho.v.size(), MPI_DOUBLE, MPI_SUM, parallel.get_comm() );
+
+        // Device charge density (inner nodes)
+        charge.zero();
+        elec.deposit_charge( charge );
+        ions.deposit_charge( charge );
+        charge.add_from_gc();
+        {
+            uint2 const ld = charge.get_local_dims();
+            uint2 const ts = charge.get_local_tile_start();
+            size_t const size = (size_t) ld.x * ld.y;
+            float * d_buf = gpu::device::malloc<float>( size );
+            charge.gather( d_buf );
+            std::vector<float> h( size );
+            gpu::device::memcpy_tohost( h.data(), d_buf, size );
+            gpu::device::free( d_buf );
+            global2 drho( gdims );
+            for( unsigned j = 0; j < ld.y; j++ ) for( unsigned i = 0; i < ld.x; i++ )
+                drho.at( 0, ts.x * tile_dims.x + i, ts.y * tile_dims.y + j ) = h[ j * ld.x + i ];
+            MPI_Allreduce( MPI_IN_PLACE, drho.v.data(), drho.v.size(), MPI_DOUBLE, MPI_SUM, parallel.get_comm() );
+            double err = 0;
+            for( int j = 0; j < n[1]; j++ ) for( int i = 0; i < n[0]; i++ ) {
+                err = std::max( err, std::abs( drho.at( 0, i, j ) - rho.at( 0, i, j ) ) );
+            }
+            // The net charge density is the difference of 2 O(1) values
+            err /= std::abs( elec.get_q() );
+            CHECK( err < 1e-5, "%s: charge deposit error %g (it %d, pdims %u,%u)", c.name, err, it, pdims.x, pdims.y );
+            max_rho = std::max( max_rho, err );
+        }
+
+        // Gauss's law
+        global2 E = gather_global( * emf.E, parallel.get_comm() );
+        auto Ew = [&]( int comp, int m[2] ) {
+            int mm[2] = { m[0], m[1] };
+            for( int a = 0; a < 2; a++ ) if ( periodic[a] ) mm[a] = ( mm[a] + n[a] ) % n[a];
+            return E.at( comp, mm );
+        };
+        double gauss = 0, dmax = 1e-30;
+        for( int j = lo_m[1]; j <= hi_m[1]; j++ ) for( int i = lo_m[0]; i <= hi_m[0]; i++ ) {
+            int m[2] = { i, j };
+            double div = 0;
+            for( int a = 0; a < 2; a++ ) {
+                int mm[2] = { i, j }; mm[a] -= 1;
+                div += ( Ew( a, m ) - Ew( a, mm ) ) / dxv[a];
+            }
+            dmax = std::max( dmax, std::abs( div ) );
+            gauss = std::max( gauss, std::abs( div - image_factor( m ) * rho.at( 0, m ) ) );
+        }
+        gauss /= dmax;
+        CHECK( gauss < 1e-4, "%s: Gauss's law residual %g (it %d, pdims %u,%u tile %u,%u)", c.name, gauss, it,
+            pdims.x, pdims.y, tile_dims.x, tile_dims.y );
+        max_gauss = std::max( max_gauss, gauss );
+    }
+
+    // Number of particles
+    uint64_t const np1 = elec.global_np( true ) + ions.global_np( true );
+    if ( c.mov_window ) {
+        // All objects moved the window the same number of times
+        unsigned int const nm = host_n_move( niter, dt, dxv[0] );
+        CHECK( nm > 0, "%s: no window moves", c.name );
+        unsigned int const got[4] = { emf.get_moving_window().n_move(), cur.get_moving_window().n_move(),
+            elec.get_moving_window().n_move(), ions.get_moving_window().n_move() };
+        CHECK( got[0] == nm && got[1] == nm && got[2] == nm && got[3] == nm,
+            "%s: window moves emf %u, current %u, electrons %u, ions %u, expected %u",
+            c.name, got[0], got[1], got[2], got[3], nm );
+    } else if ( has_open ) {
+        CHECK( np1 <= np0, "%s: number of particles increased", c.name );
+    } else {
+        CHECK( np1 == np0, "%s: number of particles changed (%llu -> %llu)", c.name, (unsigned long long) np0, (unsigned long long) np1 );
+    }
+}
+
+/**
+ * @brief Tests species advance with several boundary conditions, see
+ *        test_species_config()
+ */
+int test_species() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint2 const gdims = make_uint2( 16, 12 );
+    uint2 const tiles[] = { make_uint2( 4, 4 ), make_uint2( 8, 4 ) };
+
+    species_config const configs[] = {
+        { "periodic",                   { { 0, 0 }, { 0, 0 } } },
+        { "x pec, y pmc",               { { 1, 1 }, { 2, 2 } } },
+        { "x pmc/pec, y pec/pmc",       { { 2, 1 }, { 1, 2 } } },
+        { "x open, y pec",              { { 3, 3 }, { 1, 1 } } },
+        { "x per, y pmc/open",          { { 0, 0 }, { 2, 3 } } },
+        { "x mov. window, y per",       { { 3, 3 }, { 0, 0 } }, true },
+        { "x mov. window, y pec",       { { 3, 3 }, { 1, 1 } }, true },
+    };
+
+    for( auto const & c : configs ) {
+        int n = 0;
+        double gauss = 0, rho = 0;
+        for_all_partitions( [&]( uint2 const dims ) {
+            for( auto const & td : tiles ) {
+                if ( gdims.x / td.x < dims.x || gdims.y / td.y < dims.y ) continue;
+                test_species_config( dims, td, gdims, c, gauss, rho );
+                n++;
+            }
+        });
+        if ( mpi::rank() == 0 ) printf( "  %-30s %3d configs, Gauss %.1e, charge %.1e\n", c.name, n, gauss, rho );
+        nconfig += n;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Tests reflecting particle boundaries
+ * 
+ * @details Free streaming (no fields) particles in a box with reflecting
+ *          walls on all sides, with and without current deposition
+ *          (`advance( current )` / `advance()`). Each particle has a unique
+ *          set of |u| components, and after every iteration the position
+ *          and velocity of every particle are compared with the host
+ *          solution (the unfolded trajectory X0 + v t folded into [0, L],
+ *          with the velocity sign flipped on every reflection).
+ */
+int test_reflect() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint2 const tile_dims = make_uint2( 4, 4 );
+    uint2 const ntiles    = make_uint2( 2, 3 );
+    uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    double const dxv[2]   = { 0.5, 0.4 };
+    float2 const box      = make_float2( dxv[0] * gdims.x, dxv[1] * gdims.y );
+    double const dt       = 0.9 / std::sqrt( 1/(dxv[0]*dxv[0]) + 1/(dxv[1]*dxv[1]) );
+    int const n[2] = { (int) gdims.x, (int) gdims.y };
+    int const niter = 40;
+
+    double max_xerr = 0;
+    for_all_partitions( [&]( uint2 const dims ) {
+        if ( ntiles.x < dims.x || ntiles.y < dims.y ) return;
+        for( int deposit = 0; deposit < 2; deposit++ ) {
+            mpi::cart2d parallel( dims, make_int2( 0, 0 ) );
+
+            em2d::current cur( ntiles, tile_dims, box, dt, parallel );
+            cur.set_bc( em2d::current::bc_type( em2d::current::bc::pec ) );
+
+            em2d::species s( "electrons", -1.0, make_uint2( 1, 1 ) );
+            s.set_bc( em2d::species::bc_type( em2d::species::bc::reflecting ) );
+            s.initialize( box, ntiles, tile_dims, dt, 0, parallel );
+
+            // Unique |u| components, random signs
+            set_u( s.get_particles(), [&]( host_part const & h ) {
+                uint64_t const k = hash64( (uint64_t) h.cell[1] * 1000 + h.cell[0] );
+                float u[3];
+                for( int a = 0; a < 3; a++ ) {
+                    uint64_t const r = hash64( k + a );
+                    u[a] = ( 0.05 + 1.5 * ( r >> 40 ) * 0x1p-24 ) * ( ( r & 1 ) ? 1 : -1 );
+                }
+                return make_float3( u[0], u[1], u[2] );
+            } );
+
+            // Initial positions, indexed by |u|
+            std::map< std::array<float,3>, std::array<double,5> > init;
+            {
+                auto hp = host_particles( s.get_particles() );
+                std::vector<double> loc;
+                for( auto const & h : hp ) {
+                    loc.insert( loc.end(), { h.X(0), h.X(1), h.u.x, h.u.y, h.u.z } );
+                }
+                // All ranks need all particles
+                int cnt = loc.size(), size = parallel.get_size();
+                std::vector<int> cnts( size ), displ( size, 0 );
+                MPI_Allgather( &cnt, 1, MPI_INT, cnts.data(), 1, MPI_INT, parallel.get_comm() );
+                for( int r = 1; r < size; r++ ) displ[r] = displ[r-1] + cnts[r-1];
+                std::vector<double> all( displ[size-1] + cnts[size-1] );
+                MPI_Allgatherv( loc.data(), cnt, MPI_DOUBLE, all.data(), cnts.data(), displ.data(), MPI_DOUBLE, parallel.get_comm() );
+                for( size_t i = 0; i < all.size(); i += 5 ) {
+                    std::array<float,3> key = { std::abs( (float) all[i+2] ), std::abs( (float) all[i+3] ), std::abs( (float) all[i+4] ) };
+                    CHECK( init.count( key ) == 0, "non unique particle velocities" );
+                    init[ key ] = { all[i], all[i+1], all[i+2], all[i+3], all[i+4] };
+                }
+            }
+            uint64_t const np0 = s.global_np( true );
+
+            double xerr = 0;
+            size_t bad_u = 0, missing = 0;
+            for( int it = 1; it <= niter; it++ ) {
+                if ( deposit ) {
+                    cur.zero();
+                    s.advance( cur );
+                } else {
+                    s.advance();
+                }
+                for( auto const & h : host_particles( s.get_particles() ) ) {
+                    float const uv[3] = { h.u.x, h.u.y, h.u.z };
+                    std::array<float,3> const key = { std::abs( uv[0] ), std::abs( uv[1] ), std::abs( uv[2] ) };
+                    auto f = init.find( key );
+                    if ( f == init.end() ) { missing++; continue; }
+                    auto const & p0 = f -> second;
+                    double const u0[3] = { p0[2], p0[3], p0[4] };
+                    double const rg = 1 / std::sqrt( 1 + u0[0]*u0[0] + u0[1]*u0[1] + u0[2]*u0[2] );
+                    for( int a = 0; a < 2; a++ ) {
+                        double const L = n[a];
+                        double const p = p0[a] + it * ( dt / dxv[a] ) * u0[a] * rg;
+                        double const m = p - 2 * L * std::floor( p / ( 2 * L ) );
+                        double const X = ( m <= L ) ? m : 2 * L - m;
+                        double const sgn = ( m <= L ) ? 1 : -1;
+                        // Skip particles too close to a wall
+                        if ( std::abs( X ) < 1e-3 || std::abs( X - L ) < 1e-3 ) continue;
+                        xerr = std::max( xerr, std::abs( h.X(a) - X ) );
+                        bad_u += ( uv[a] != (float)( sgn * u0[a] ) );
+                    }
+                    // The out of plane velocity is never reflected
+                    bad_u += ( uv[2] != (float) u0[2] );
+                }
+            }
+            MPI_Allreduce( MPI_IN_PLACE, &xerr, 1, MPI_DOUBLE, MPI_MAX, parallel.get_comm() );
+            CHECK( xerr < 1e-3, "position error %g (deposit %d, pdims %u,%u)", xerr, deposit, dims.x, dims.y );
+            CHECK( bad_u == 0, "%zu wrong velocity signs (deposit %d, pdims %u,%u)", bad_u, deposit, dims.x, dims.y );
+            CHECK( missing == 0, "%zu particles not found (deposit %d, pdims %u,%u)", missing, deposit, dims.x, dims.y );
+            CHECK( s.global_np( true ) == np0, "number of particles changed (deposit %d)", deposit );
+            max_xerr = std::max( max_xerr, xerr );
+            nconfig++;
+        }
+    });
+    if ( mpi::rank() == 0 ) printf( "  max position error %.1e cells\n", max_xerr );
+
+    return test_result( __func__, nconfig );
+}
+
+/**
  * @brief Cold plasma (Langmuir) oscillation along each direction
  *
  * @details Electrons with a sinusoidal velocity perturbation along `axis`,
@@ -3881,6 +4729,10 @@ int main( int argc, char *argv[] ) {
     errors += test_gaussian();
     errors += test_dep_current();
     errors += test_current();
+    errors += test_inject();
+    errors += test_push();
+    errors += test_species();
+    errors += test_reflect();
     errors += test_count_seg();
     errors += test_plasma_osc();
     errors += test_energy();
