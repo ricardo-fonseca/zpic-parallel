@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <iostream>
 #include <string>
+#include <type_traits>
 
 #include "core/gpu.cuh"
 #include "grid/tiled2d.cuh"
@@ -132,6 +133,443 @@ void species::initialize( float2 const box_, uint2 const global_ntiles, uint2 co
     // Set inital velocity distribution
     udist -> set( *particles, id );
 }
+
+
+namespace dep {
+
+/*
+ * Charge conserving current deposition (2D, linear interpolation)
+ *
+ * Grid layout (cell units, particle positions x ∈ [-0.5, 0.5) measured from
+ * the cell center): node (i,j) is the lower corner of cell (i,j), and the
+ * current components are stored at
+ *
+ *      Jx (i+½, j), Jy (i, j+½), Jz (i, j)
+ *
+ * i.e. at the same positions as the E field components.
+ *
+ * Particle trajectories are split into segments that start and end in the
+ * same cell (at most 3 segments, for a particle crossing cell boundaries
+ * along x and y in the same time step), and the in plane current of each
+ * segment is deposited with the Villasenor-Buneman scheme, which satisfies
+ * the discrete continuity equation exactly (to round-off) for the linear
+ * (CIC) charge density. The out of plane current (Jz) of each segment is
+ * q vz times the fraction of the time step spent on the segment, times the
+ * time average of the (bilinear) particle shape along the segment.
+ *
+ * Two trajectory splitters are available (see species::splitter):
+ * dep_current_cases() (case by case split, x first then y) and
+ * dep_current_ordered() (crossings in time order, single unrolled loop).
+ * Both give the same segments, up to round-off.
+ */
+
+/**
+ * @brief Deposit (charge conserving) current for 1 segment inside a cell
+ * 
+ * @param ix        Particle cell
+ * @param x0        Initial particle position
+ * @param x1        Final particle position
+ * @param qnx       Normalization values for in plane current deposition
+ * @param qvz       Out of plane current, q vz / 3 (times the fraction of
+ *                  the time step spent on this segment)
+ * @param J         current(J) grid (should be in shared memory)
+ * @param stride    current(J) grid stride
+ */
+__device__ 
+inline void dep_current_seg(
+    const int2 ix, const float2 x0, const float2 x1,
+    const float2 qnx, const float qvz,
+    float3 * __restrict__ J, const int stride )
+{
+    const float S0x0 = 0.5f - x0.x;
+    const float S0x1 = 0.5f + x0.x;
+
+    const float S1x0 = 0.5f - x1.x;
+    const float S1x1 = 0.5f + x1.x;
+
+    const float S0y0 = 0.5f - x0.y;
+    const float S0y1 = 0.5f + x0.y;
+
+    const float S1y0 = 0.5f - x1.y;
+    const float S1y1 = 0.5f + x1.y;
+
+    const float wl1 = qnx.x * (x1.x - x0.x);
+    const float wl2 = qnx.y * (x1.y - x0.y);
+    
+    const float wp10 = 0.5f*(S0y0 + S1y0);
+    const float wp11 = 0.5f*(S0y1 + S1y1);
+    
+    const float wp20 = 0.5f*(S0x0 + S1x0);
+    const float wp21 = 0.5f*(S0x1 + S1x1);
+
+    float * __restrict__ const Js = (float *) (&J[ix.x   + stride* ix.y]);
+    int const stride3 = 3 * stride;
+
+    // Jz weights are the time average of Sx(t) Sy(t) along the segment:
+    //   (S0x S0y + S1x S1y)/3 + (S0x S1y + S1x S0y)/6
+    // The factor 1/3 is included in qvz
+
+    // Reorder for linear access
+    //                   y    x  fc
+
+    gpu::block::atomic_fetch_add( &Js[       0 + 0 + 0 ], wl1 * wp10 );
+    gpu::block::atomic_fetch_add( &Js[       0 + 0 + 1 ], wl2 * wp20 );
+    gpu::block::atomic_fetch_add( &Js[       0 + 0 + 2 ], qvz * ( S0x0 * S0y0 + S1x0 * S1y0 + (S0x0 * S1y0 + S1x0 * S0y0)/2.0f ));
+
+    gpu::block::atomic_fetch_add( &Js[       0 + 3 + 1 ], wl2 * wp21 );
+    gpu::block::atomic_fetch_add( &Js[       0 + 3 + 2 ], qvz * ( S0x1 * S0y0 + S1x1 * S1y0 + (S0x1 * S1y0 + S1x1 * S0y0)/2.0f ));
+
+    gpu::block::atomic_fetch_add( &Js[ stride3 + 0 + 0 ], wl1 * wp11 );
+    gpu::block::atomic_fetch_add( &Js[ stride3 + 0 + 2 ], qvz * ( S0x0 * S0y1 + S1x0 * S1y1 + (S0x0 * S1y1 + S1x0 * S0y1)/2.0f ));
+    gpu::block::atomic_fetch_add( &Js[ stride3 + 3 + 2 ], qvz * ( S0x1 * S0y1 + S1x1 * S1y1 + (S0x1 * S1y1 + S1x1 * S0y1)/2.0f ));
+}
+
+/**
+ * @brief Deposit current for a particle trajectory, splitting it into
+ *        segments that start and end in the same cell (case by case split)
+ *
+ * @note The trajectory is split along x first, and the resulting segments
+ *       are then split along y (switch on the cell crossings, x / y / both).
+ *       Each segment gets the fraction of the out of plane current (qvz)
+ *       corresponding to the fraction of the displacement along the split
+ *       direction.
+ *
+ * @param ix0       Initial cell
+ * @param x0        Initial position, x0 ∈ [-0.5, 0.5)
+ * @param delta     Particle displacement
+ * @param x1        Final position, x0 + delta (not corrected for the cell
+ *                  crossing)
+ * @param deltai    Cell crossing, -1, 0 or +1 along each direction, i.e.
+ *                  (x1 >= 0.5) - (x1 < -0.5)
+ * @param qnx       Normalization values for in plane current deposition,
+ *                  q Δx_i / Δt
+ * @param qvz       Out of plane current, q vz / 3 (the 1/3 factor of the Jz
+ *                  weights is included here, see dep_current_seg())
+ * @param J         Current density grid, pointer to cell (0,0) (typically in
+ *                  shared memory)
+ * @param ystride   J grid y stride
+ */
+__device__
+inline void dep_current_cases(
+    int2 const ix0, float2 const x0, float2 const delta, float2 const x1, int2 const deltai,
+    float2 const qnx, float const qvz, float3 * __restrict__ J, int const ystride )
+{
+    // Split trajectories:
+    int nvp = 1;
+    int2 v0_ix; float2 v0_x0, v0_x1; float v0_qvz;
+    int2 v1_ix; float2 v1_x0, v1_x1; float v1_qvz;
+    int2 v2_ix; float2 v2_x0, v2_x1; float v2_qvz;
+
+    float eps, xint, yint;
+
+    // Initial position is the same on all cases
+    v0_ix = ix0; v0_x0 = x0;
+
+    switch( 2*(deltai.x != 0) + (deltai.y != 0) )
+    {
+    case(0): // no splits
+        v0_x1 = x1; v0_qvz = qvz;
+        break;
+
+    case(1): // only y crossing
+        nvp++;
+
+        yint = 0.5f * deltai.y;
+        eps  = ( yint - x0.y ) / delta.y;
+        xint = x0.x + delta.x * eps;
+
+        v0_x1  = make_float2(xint,yint);
+        v0_qvz = qvz * eps;
+
+        v1_ix = make_int2( ix0.x, ix0.y  + deltai.y );
+        v1_x0 = make_float2(xint,-yint);
+        v1_x1 = make_float2( x1.x, x1.y  - deltai.y );
+        v1_qvz = qvz * (1-eps);
+
+        break;
+
+    case(2): // only x crossing
+    case(3): // x-y crossing
+        
+        // handle x cross
+        nvp++;
+        xint = 0.5f * deltai.x;
+        eps  = ( xint - x0.x ) / delta.x;
+        yint = x0.y + delta.y * eps;
+
+        v0_x1 = make_float2(xint,yint);
+        v0_qvz = qvz * eps;
+
+        v1_ix = make_int2( ix0.x + deltai.x, ix0.y);
+        v1_x0 = make_float2(-xint,yint);
+        v1_x1 = make_float2( x1.x - deltai.x, x1.y );
+        v1_qvz = qvz * (1-eps);
+
+        // handle additional y-cross, if need be
+        if ( deltai.y ) {
+            float yint2 = 0.5f * deltai.y;
+            nvp++;
+
+            if ( yint >= -0.5f && yint < 0.5f ) {
+                // y crosssing on 2nd vp
+                eps   = (yint2 - yint) / (x1.y - yint );
+                float xint2 = -xint + (x1.x - xint ) * eps;
+                
+                v2_ix = make_int2( v1_ix.x, v1_ix.y + deltai.y );
+                v2_x0 = make_float2(xint2,-yint2);
+                v2_x1 = make_float2( v1_x1.x, v1_x1.y - deltai.y );
+                v2_qvz = v1_qvz * (1-eps);
+
+                // Correct other particle
+                v1_x1 = make_float2(xint2,yint2);
+                v1_qvz *= eps;
+            } else {
+                // y crossing on 1st vp
+                eps   = (yint2 - x0.y) / ( yint - x0.y );
+                float xint2 = x0.x + ( xint - x0.x ) * eps;
+
+                v2_ix = make_int2( v0_ix.x, v0_ix.y + deltai.y );
+                v2_x0 = make_float2( xint2,-yint2);
+                v2_x1 = make_float2( v0_x1.x, v0_x1.y - deltai.y );
+                v2_qvz = v0_qvz * (1-eps);
+
+                // Correct other particles
+                v0_x1 = make_float2(xint2,yint2);
+                v0_qvz *= eps;
+
+                v1_ix.y += deltai.y;
+                v1_x0.y -= deltai.y;
+                v1_x1.y -= deltai.y;
+            }
+        }
+        break;
+    }
+
+    // Deposit vp current
+                   dep_current_seg( v0_ix, v0_x0, v0_x1, qnx, v0_qvz, J, ystride );
+    if ( nvp > 1 ) dep_current_seg( v1_ix, v1_x0, v1_x1, qnx, v1_qvz, J, ystride );
+    if ( nvp > 2 ) dep_current_seg( v2_ix, v2_x0, v2_x1, qnx, v2_qvz, J, ystride );
+}
+
+/**
+ * @brief Deposit current for a particle trajectory, splitting it into
+ *        segments that start and end in the same cell (time ordered split)
+ *
+ * @note The crossing times along each direction (as fractions of the
+ *       displacement) are t_i = ( ±0.5 - x0_i ) / Δ_i. The trajectory is
+ *       split at these times, in increasing order, and each segment is
+ *       deposited as soon as it is found, so only 1 segment is kept at a
+ *       time. Each segment gets the fraction of the out of plane current
+ *       (qvz) given by its time interval. This gives the same segments as
+ *       the case by case split (dep_current_cases()), with a single code
+ *       path for all crossing combinations (port of em3d::dep::dep_current()).
+ *
+ * @note The coordinate along the crossing direction is set exactly to
+ *       ±0.5 at the end of a segment and ∓0.5 at the start of the next one,
+ *       and the other coordinate is copied from the end of the previous
+ *       segment, so consecutive segments are exactly continuous; the last
+ *       segment ends exactly at the final particle position, x1 - deltai.
+ *       Crossings at the same time (through a cell corner) produce zero
+ *       length segments, which deposit no current.
+ *
+ * @param ix0       Initial cell
+ * @param x0        Initial position, x0 ∈ [-0.5, 0.5)
+ * @param x1        Final position, x0 + Δ (not corrected for the cell
+ *                  crossing), with |Δ| < 1
+ * @param deltai    Cell crossing, -1, 0 or +1 along each direction, i.e.
+ *                  (x1 >= 0.5) - (x1 < -0.5)
+ * @param qnx       Normalization values for in plane current deposition,
+ *                  q Δx_i / Δt
+ * @param qvz       Out of plane current, q vz / 3 (see dep_current_seg())
+ * @param J         Current density grid, pointer to cell (0,0) (typically in
+ *                  shared memory)
+ * @param ystride   J grid y stride
+ */
+__device__
+inline void dep_current_ordered(
+    int2 const ix0, float2 const x0, float2 const x1, int2 const deltai,
+    float2 const qnx, float const qvz, float3 * __restrict__ J, int const ystride )
+{
+    const float2 delta = make_float2( x1.x - x0.x, x1.y - x0.y );
+
+    // Crossing times (fraction of the displacement), 2 means no crossing
+    constexpr float none = 2.0f;
+    float tx = ( deltai.x ) ? fminf( ( 0.5f * deltai.x - x0.x ) / delta.x, 1.0f ) : none;
+    float ty = ( deltai.y ) ? fminf( ( 0.5f * deltai.y - x0.y ) / delta.y, 1.0f ) : none;
+
+    int2   cell  = ix0;                         // Cell of current segment
+    float2 xs    = x0;                          // Start of current segment
+    float2 shift = make_float2( 0.0f, 0.0f );   // Accumulated cell shift
+    float  ts    = 0;                           // Start time of current segment
+
+    // At most 2 crossings, i.e. 3 segments
+    //
+    // Note: the loop must be fully unrolled for performance (in em3d the
+    // compiler otherwise keeps the loop, with a single copy of the segment
+    // deposit inside it)
+    #pragma unroll
+    for( int k = 0; k < 3; k++ ) {
+        const float tn = fminf( tx, ty );
+
+        // Crossing direction for this segment (-1 for the last segment)
+        const int axis = ( tn == none ) ? -1 : ( ( tn == tx ) ? 0 : 1 );
+
+        // Segment end (position and time)
+        float2 xe;
+        float  te;
+        if ( axis < 0 ) {
+            // Last segment, ends at the final particle position
+            xe = make_float2( x1.x - shift.x, x1.y - shift.y );
+            te = 1.0f;
+        } else {
+            // Segment ends at the next crossing
+            xe = make_float2(
+                fmaf( delta.x, tn, x0.x ) - shift.x,
+                fmaf( delta.y, tn, x0.y ) - shift.y
+            );
+            if ( axis == 0 ) xe.x = 0.5f * deltai.x;
+            if ( axis == 1 ) xe.y = 0.5f * deltai.y;
+            te = tn;
+        }
+
+        dep_current_seg( cell, xs, xe, qnx, qvz * ( te - ts ), J, ystride );
+
+        if ( axis < 0 ) break;
+
+        // Next segment starts on the opposite face of the next cell
+        xs = xe;
+        ts = te;
+        if ( axis == 0 ) { xs.x = - xe.x; cell.x += deltai.x; shift.x += deltai.x; tx = none; }
+        if ( axis == 1 ) { xs.y = - xe.y; cell.y += deltai.y; shift.y += deltai.y; ty = none; }
+    }
+}
+
+/**
+ * @brief Deposit current for a particle trajectory using the trajectory
+ *        splitter `S` (see species::splitter)
+ *
+ * @tparam S        Trajectory splitter
+ * @param ix0       Initial cell
+ * @param x0        Initial position
+ * @param delta     Particle displacement (only used by the case by case split,
+ *                  which must give the same results as before the split
+ *                  was moved here)
+ * @param x1        Final position, x0 + delta (not corrected for the cell crossing)
+ * @param deltai    Cell crossing
+ * @param qnx       Normalization values for in plane current deposition
+ * @param qvz       Out of plane current, q vz / 3
+ * @param J         Current density grid, pointer to cell (0,0)
+ * @param ystride   J grid y stride
+ */
+template< species::splitter S >
+__device__ inline void dep_current(
+    int2 const ix0, float2 const x0, float2 const delta, float2 const x1, int2 const deltai,
+    float2 const qnx, float const qvz, float3 * __restrict__ J, int const ystride )
+{
+    if constexpr ( S == species::splitter::cases )   dep_current_cases( ix0, x0, delta, x1, deltai, qnx, qvz, J, ystride );
+    if constexpr ( S == species::splitter::ordered ) dep_current_ordered( ix0, x0, x1, deltai, qnx, qvz, J, ystride );
+}
+
+/**
+ * @brief Kernel for test_deposit(), 1 block per grid
+ *
+ * @note Each grid is accumulated in shared memory (grid_stride nodes), and
+ *       then added to the global grid
+ */
+template< species::splitter S >
+__global__
+void test_deposit_kernel( int const ngrids, int const * __restrict__ off, int2 const * __restrict__ cell,
+    float2 const * __restrict__ x0, float2 const * __restrict__ x1, float2 const * __restrict__ qnx,
+    float const * __restrict__ qvz, float3 * __restrict__ J, int const grid_stride, int const offset,
+    int const ystride )
+{
+    float3 * __restrict__ const buf = gpu::block::shared_mem<float3>();
+
+    for( int g = blockIdx.x; g < ngrids; g += gridDim.x ) {
+        gpu::block::zero( buf, grid_stride );
+        gpu::block::sync();
+
+        float3 * const Jg = & buf[ offset ];
+        for( int p = off[g] + gpu::block::thread_rank(); p < off[g+1]; p += gpu::block::num_threads() ) {
+            float2 const xn = x1[p];
+            int2 const deltai = make_int2(
+                ( xn.x >= 0.5f ) - ( xn.x < -0.5f ),
+                ( xn.y >= 0.5f ) - ( xn.y < -0.5f )
+            );
+            float2 const delta = make_float2( xn.x - x0[p].x, xn.y - x0[p].y );
+            dep_current<S>( cell[p], x0[p], delta, xn, deltai, qnx[p], qvz[p], Jg, ystride );
+        }
+        gpu::block::sync();
+
+        float * const dev = reinterpret_cast<float *>( & J[ g * grid_stride ] );
+        float const * const shm = reinterpret_cast<float const *>( buf );
+        for( int i = gpu::block::thread_rank(); i < 3 * grid_stride; i += gpu::block::num_threads() )
+            dev[i] += shm[i];
+        gpu::block::sync();
+    }
+}
+
+/**
+ * @brief Helper function to dispatch the trajectory splitter as a compile
+ *        time constant
+ *
+ * @note The lambda function should be declared as [&] ( auto sc ), and start
+ *       with
+ *           constexpr auto S = decltype(sc)::value;
+ *       Templated kernels can then be called as kernel<S>(...)
+ *
+ * @tparam F    Generic lambda function type
+ * @param s     Trajectory splitter
+ * @param f     Lambda function that launches the kernel
+ */
+template < typename F >
+inline void dispatch_splitter( species::splitter s, F && f ) {
+    switch( s ) {
+    case species::splitter::cases:   f( std::integral_constant< species::splitter, species::splitter::cases >{} ); break;
+    case species::splitter::ordered: f( std::integral_constant< species::splitter, species::splitter::ordered >{} ); break;
+    }
+}
+
+/**
+ * @brief Deposits the current of particle trajectories on a set of grids
+ *        (used by the unit tests, see test_dep_current() and test_current()
+ *        in test.cu)
+ * 
+ * @note Grid g holds particles [ off[g], off[g+1] ), and is deposited by a
+ *       single thread block, accumulating the current in shared memory, so
+ *       the grids must not overlap. Tiled grids can be used directly, with
+ *       grid_stride = tile_vol and offset = inner_offset. The current is
+ *       added to the existing values.
+ * 
+ * @param split         Trajectory splitter
+ * @param ngrids        Number of grids
+ * @param off           (device) Particle offsets per grid, ngrids + 1 values
+ * @param cell          (device) Initial cell of each particle
+ * @param x0            (device) Initial positions
+ * @param x1            (device) Final positions (not corrected for the cell crossing)
+ * @param qnx           (device) Normalization values, q Δx_i / Δt
+ * @param qvz           (device) Out of plane current, q vz / 3
+ * @param J             (device) Current density grids
+ * @param grid_stride   Distance between consecutive grids
+ * @param offset        Position of cell (0,0) inside each grid
+ * @param ystride       Grid y stride
+ */
+void test_deposit( species::splitter const split, int const ngrids, int const * const off, int2 const * const cell,
+    float2 const * const x0, float2 const * const x1, float2 const * const qnx, float const * const qvz,
+    float3 * const J, int const grid_stride, int const offset, int const ystride )
+{
+    if ( ngrids <= 0 ) return;
+    int const nblocks = ( ngrids < 65535 ) ? ngrids : 65535;
+    dispatch_splitter( split, [&] ( auto sc ) {
+        constexpr auto S = decltype(sc)::value;
+        size_t const shm_size = grid_stride * sizeof( float3 );
+        gpu::block::set_shmem_size( test_deposit_kernel<S>, shm_size );
+        test_deposit_kernel<S> <<< nblocks, 64, shm_size >>> ( ngrids, off, cell, x0, x1, qnx, qvz,
+            J, grid_stride, offset, ystride );
+    });
+}
+
+} // namespace dep
 
 
 namespace kernel {
@@ -382,67 +820,6 @@ inline float3 dudt_boris_euler( const float alpha, float3 e, float3 b, float3 u,
 }
 
 /**
- * @brief Deposit (charge conserving) current for 1 segment inside a cell
- * 
- * @param ix        Particle cell
- * @param x0        Initial particle position
- * @param x1        Final particle position
- * @param qnx       Normalization values for in plane current deposition
- * @param qvz       Out of plane current, q vz / 3 (times the fraction of
- *                  the time step spent on this segment)
- * @param J         current(J) grid (should be in shared memory)
- * @param stride    current(J) grid stride
- */
-__device__ 
-inline void dep_current_seg(
-    const int2 ix, const float2 x0, const float2 x1,
-    const float2 qnx, const float qvz,
-    float3 * __restrict__ J, const int stride )
-{
-    const float S0x0 = 0.5f - x0.x;
-    const float S0x1 = 0.5f + x0.x;
-
-    const float S1x0 = 0.5f - x1.x;
-    const float S1x1 = 0.5f + x1.x;
-
-    const float S0y0 = 0.5f - x0.y;
-    const float S0y1 = 0.5f + x0.y;
-
-    const float S1y0 = 0.5f - x1.y;
-    const float S1y1 = 0.5f + x1.y;
-
-    const float wl1 = qnx.x * (x1.x - x0.x);
-    const float wl2 = qnx.y * (x1.y - x0.y);
-    
-    const float wp10 = 0.5f*(S0y0 + S1y0);
-    const float wp11 = 0.5f*(S0y1 + S1y1);
-    
-    const float wp20 = 0.5f*(S0x0 + S1x0);
-    const float wp21 = 0.5f*(S0x1 + S1x1);
-
-    float * __restrict__ const Js = (float *) (&J[ix.x   + stride* ix.y]);
-    int const stride3 = 3 * stride;
-
-    // Jz weights are the time average of Sx(t) Sy(t) along the segment:
-    //   (S0x S0y + S1x S1y)/3 + (S0x S1y + S1x S0y)/6
-    // The factor 1/3 is included in qvz
-
-    // Reorder for linear access
-    //                   y    x  fc
-
-    gpu::block::atomic_fetch_add( &Js[       0 + 0 + 0 ], wl1 * wp10 );
-    gpu::block::atomic_fetch_add( &Js[       0 + 0 + 1 ], wl2 * wp20 );
-    gpu::block::atomic_fetch_add( &Js[       0 + 0 + 2 ], qvz * ( S0x0 * S0y0 + S1x0 * S1y0 + (S0x0 * S1y0 + S1x0 * S0y0)/2.0f ));
-
-    gpu::block::atomic_fetch_add( &Js[       0 + 3 + 1 ], wl2 * wp21 );
-    gpu::block::atomic_fetch_add( &Js[       0 + 3 + 2 ], qvz * ( S0x1 * S0y0 + S1x1 * S1y0 + (S0x1 * S1y0 + S1x1 * S0y0)/2.0f ));
-
-    gpu::block::atomic_fetch_add( &Js[ stride3 + 0 + 0 ], wl1 * wp11 );
-    gpu::block::atomic_fetch_add( &Js[ stride3 + 0 + 2 ], qvz * ( S0x0 * S0y1 + S1x0 * S1y1 + (S0x0 * S1y1 + S1x0 * S0y1)/2.0f ));
-    gpu::block::atomic_fetch_add( &Js[ stride3 + 3 + 2 ], qvz * ( S0x1 * S0y1 + S1x1 * S1y1 + (S0x1 * S1y1 + S1x1 * S0y1)/2.0f ));
-}
-
-/**
  * @brief kernel for moving particles (no current/charge deposition)
  * 
  * @param part      particle data
@@ -533,7 +910,10 @@ void move(
  * @param qnx               Normalization values for in plane current deposition
  * @param shift             Cell index shift applied after the move
  * @param d_nmove           (out) Number of particles pushed (for performance metrics)
+ *
+ * @tparam S                Trajectory splitter (see species::splitter)
  */
+template< species::splitter S >
 __global__ __launch_bounds__(opt_move_block)
 void move_deposit(
     part2d::particles_view const part,
@@ -597,103 +977,11 @@ void move_deposit(
             ((x1.y >= 0.5f) - (x1.y < -0.5f))
         );
 
-        // Split trajectories:
-        int nvp = 1;
-        int2 v0_ix; float2 v0_x0, v0_x1; float v0_qvz;
-        int2 v1_ix; float2 v1_x0, v1_x1; float v1_qvz;
-        int2 v2_ix; float2 v2_x0, v2_x1; float v2_qvz;
-
-        float eps, xint, yint;
         // Out of plane current, includes the 1/3 factor of the Jz weights
-        float qvz = q * pu.z * rg * (1.0f / 3.0f);
+        float const qvz = q * pu.z * rg * (1.0f / 3.0f);
 
-        // Initial position is the same on all cases
-        v0_ix = ix0; v0_x0 = x0;
-
-        switch( 2*(deltai.x != 0) + (deltai.y != 0) )
-        {
-        case(0): // no splits
-            v0_x1 = x1; v0_qvz = qvz;
-            break;
-
-        case(1): // only y crossing
-            nvp++;
-
-            yint = 0.5f * deltai.y;
-            eps  = ( yint - x0.y ) / delta.y;
-            xint = x0.x + delta.x * eps;
-
-            v0_x1  = make_float2(xint,yint);
-            v0_qvz = qvz * eps;
-
-            v1_ix = make_int2( ix0.x, ix0.y  + deltai.y );
-            v1_x0 = make_float2(xint,-yint);
-            v1_x1 = make_float2( x1.x, x1.y  - deltai.y );
-            v1_qvz = qvz * (1-eps);
-
-            break;
-
-        case(2): // only x crossing
-        case(3): // x-y crossing
-            
-            // handle x cross
-            nvp++;
-            xint = 0.5f * deltai.x;
-            eps  = ( xint - x0.x ) / delta.x;
-            yint = x0.y + delta.y * eps;
-
-            v0_x1 = make_float2(xint,yint);
-            v0_qvz = qvz * eps;
-
-            v1_ix = make_int2( ix0.x + deltai.x, ix0.y);
-            v1_x0 = make_float2(-xint,yint);
-            v1_x1 = make_float2( x1.x - deltai.x, x1.y );
-            v1_qvz = qvz * (1-eps);
-
-            // handle additional y-cross, if need be
-            if ( deltai.y ) {
-                float yint2 = 0.5f * deltai.y;
-                nvp++;
-
-                if ( yint >= -0.5f && yint < 0.5f ) {
-                    // y crosssing on 2nd vp
-                    eps   = (yint2 - yint) / (x1.y - yint );
-                    float xint2 = -xint + (x1.x - xint ) * eps;
-                    
-                    v2_ix = make_int2( v1_ix.x, v1_ix.y + deltai.y );
-                    v2_x0 = make_float2(xint2,-yint2);
-                    v2_x1 = make_float2( v1_x1.x, v1_x1.y - deltai.y );
-                    v2_qvz = v1_qvz * (1-eps);
-
-                    // Correct other particle
-                    v1_x1 = make_float2(xint2,yint2);
-                    v1_qvz *= eps;
-                } else {
-                    // y crossing on 1st vp
-                    eps   = (yint2 - x0.y) / ( yint - x0.y );
-                    float xint2 = x0.x + ( xint - x0.x ) * eps;
-
-                    v2_ix = make_int2( v0_ix.x, v0_ix.y + deltai.y );
-                    v2_x0 = make_float2( xint2,-yint2);
-                    v2_x1 = make_float2( v0_x1.x, v0_x1.y - deltai.y );
-                    v2_qvz = v0_qvz * (1-eps);
-
-                    // Correct other particles
-                    v0_x1 = make_float2(xint2,yint2);
-                    v0_qvz *= eps;
-
-                    v1_ix.y += deltai.y;
-                    v1_x0.y -= deltai.y;
-                    v1_x1.y -= deltai.y;
-                }
-            }
-            break;
-        }
-
-        // Deposit vp current
-                       dep_current_seg( v0_ix, v0_x0, v0_x1, qnx, v0_qvz, J, ystride );
-        if ( nvp > 1 ) dep_current_seg( v1_ix, v1_x0, v1_x1, qnx, v1_qvz, J, ystride );
-        if ( nvp > 2 ) dep_current_seg( v2_ix, v2_x0, v2_x1, qnx, v2_qvz, J, ystride );
+        // Split trajectory and deposit current
+        dep::dep_current<S>( ix0, x0, delta, x1, deltai, qnx, qvz, J, ystride );
 
         // Correct position and store
         x1.x -= deltai.x;
@@ -1051,10 +1339,15 @@ void species::move( grid::tiled2d_vec3<float> & J, const int2 shift )
     size_t shm_size = J.tile_vol * sizeof(float3);
 
     auto block = opt_move_block;
-    gpu::block::set_shmem_size( kernel::move_deposit, shm_size );
-    kernel::move_deposit <<< grid, block, shm_size >>> ( 
-        particles -> view(), J.view(), dt_dx, q, qnx, shift, d_nmove
-    );
+
+    // Launch the move / deposit kernel for the trajectory splitter
+    dep::dispatch_splitter( split_type, [&] ( auto sc ) {
+        constexpr auto S = decltype(sc)::value;
+        gpu::block::set_shmem_size( kernel::move_deposit<S>, shm_size );
+        kernel::move_deposit<S> <<< grid, block, shm_size >>> ( 
+            particles -> view(), J.view(), dt_dx, q, qnx, shift, d_nmove
+        );
+    });
 }
 
 /**

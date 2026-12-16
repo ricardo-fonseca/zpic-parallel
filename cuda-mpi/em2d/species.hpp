@@ -60,6 +60,19 @@ public:
     enum class pusher{ boris = 0, euler };
 
     /**
+     * @brief Trajectory splitter used by the current deposit (see
+     *        em2d::dep in species.cu)
+     *
+     * - cases:   case by case split (switch on the cell crossings, x first
+     *            then y)
+     * - ordered: crossings in time order, single fully unrolled loop (as
+     *            em3d::dep::dep_current())
+     *
+     * Both give the same trajectory segments, up to round-off.
+     */
+    enum class splitter { cases = 0, ordered };
+
+    /**
      * @brief Boundary condition types
      * 
      * @note Reflecting boundaries must be used together with emf / current
@@ -276,6 +289,10 @@ public:
     /// @brief Type of particle pusher to use
     species::pusher push_type;
 
+    /// @brief Trajectory splitter used by the current deposit (defaults to
+    ///        splitter::cases)
+    species::splitter split_type;
+
     /**
      * @brief Construct a new Species object
      * 
@@ -303,6 +320,7 @@ public:
         // Upon initialization, open boundaries on periodic domains will be replaced
         global_bc = species::bc_type (species::bc::open);
         push_type = species::pusher::boris;
+        split_type = species::splitter::cases;
 
         // Nullify pointers to data structures
         particles = nullptr;

@@ -37,6 +37,8 @@
 #include "emf.hpp"
 #include "filter.hpp"
 #include "laser.hpp"
+#include "current.hpp"
+#include "species.hpp"
 
 /// @brief Number of failed checks on the local process
 static int nerr = 0;
@@ -1929,6 +1931,875 @@ int test_gaussian() {
     return test_result( __func__, nconfig );
 }
 
+// -----------------------------------------------------------------------------
+// Current deposit
+// -----------------------------------------------------------------------------
+
+/**
+ * @brief Host reference trajectory split (port of the OSIRIS split2D
+ *        routine, x first, then y), in double precision
+ *
+ * @param xo    Initial position, cell (0,0)
+ * @param xn    Final position (x0 + Δ, not corrected for the cell crossing)
+ * @return      Segments: x0[2], x1[2] (cell coordinates), cell c[2]
+ */
+struct ref_segment { double x0[2], x1[2]; int c[2]; };
+
+std::vector<ref_segment> ref_split( double const xo[2], double const xn[2] ) {
+    double x0[3], x1[3], y0[3], y1[3];
+    int ix[3], iy[3];
+    int const dix = ( xn[0] >= 0.5 ) - ( xn[0] < -0.5 );
+    int const diy = ( xn[1] >= 0.5 ) - ( xn[1] < -0.5 );
+
+    x0[0] = xo[0]; y0[0] = xo[1];
+    x1[0] = xn[0]; y1[0] = xn[1];
+    ix[0] = iy[0] = 0;
+
+    int const k = 0;
+    int np = 1;
+    double xint, yint, xint2, yint2, delta;
+    int const cross = abs( dix ) + 2 * abs( diy );
+
+    switch( cross ) {
+    case 0: break;
+    case 1:
+        xint = 0.5 * dix; delta = ( xint - x0[k] ) / ( x1[k] - x0[k] );
+        yint = y0[k] + ( y1[k] - y0[k] ) * delta;
+        x0[np] = -xint; x1[np] = x1[k] - dix; y0[np] = yint; y1[np] = y1[k];
+        ix[np] = ix[k] + dix; iy[np] = iy[k]; np++;
+        x1[k] = xint; y1[k] = yint;
+        break;
+    case 2:
+        yint = 0.5 * diy; delta = ( yint - y0[k] ) / ( y1[k] - y0[k] );
+        xint = x0[k] + ( x1[k] - x0[k] ) * delta;
+        x0[np] = xint; x1[np] = x1[k]; y0[np] = -yint; y1[np] = y1[k] - diy;
+        ix[np] = ix[k]; iy[np] = iy[k] + diy; np++;
+        x1[k] = xint; y1[k] = yint;
+        break;
+    case 3:
+        xint = 0.5 * dix; delta = ( xint - x0[k] ) / ( x1[k] - x0[k] );
+        yint = y0[k] + ( y1[k] - y0[k] ) * delta;
+        if ( yint >= -0.5 && yint < 0.5 ) {
+            yint2 = 0.5 * diy; delta = ( yint2 - yint ) / ( y1[k] - yint );
+            xint2 = -xint + ( x1[k] - xint ) * delta;
+            x0[np] = -xint; x1[np] = xint2; y0[np] = yint; y1[np] = yint2;
+            ix[np] = ix[k] + dix; iy[np] = iy[k]; np++;
+            x0[np] = xint2; x1[np] = x1[k] - dix; y0[np] = -yint2; y1[np] = y1[k] - diy;
+            ix[np] = ix[k] + dix; iy[np] = iy[k] + diy; np++;
+            x1[k] = xint; y1[k] = yint;
+        } else {
+            yint2 = 0.5 * diy; delta = ( yint2 - y0[k] ) / ( yint - y0[k] );
+            xint2 = x0[k] + ( xint - x0[k] ) * delta;
+            x0[np] = xint2; x1[np] = xint; y0[np] = -yint2; y1[np] = yint - diy;
+            ix[np] = ix[k]; iy[np] = iy[k] + diy; np++;
+            x0[np] = -xint; x1[np] = x1[k] - dix; y0[np] = yint - diy; y1[np] = y1[k] - diy;
+            ix[np] = ix[k] + dix; iy[np] = iy[k] + diy; np++;
+            x1[k] = xint2; y1[k] = yint2;
+        }
+        break;
+    }
+
+    std::vector<ref_segment> seg( np );
+    for( int i = 0; i < np; i++ ) {
+        seg[i] = ref_segment{ { x0[i], y0[i] }, { x1[i], y1[i] }, { ix[i], iy[i] } };
+    }
+    return seg;
+}
+
+/**
+ * @brief Host reference current deposit of a particle trajectory (double
+ *        precision), see em2d::dep
+ *
+ * @details In plane current: Villasenor-Buneman deposit of each segment of
+ *          the reference split (ref_split()). Out of plane current: q vz
+ *          times the fraction of the time step spent on the segment (from
+ *          the segment displacement along the direction of largest motion)
+ *          times the time average of the bilinear shape along the segment,
+ *          (S0x S0y + S1x S1y)/3 + (S0x S1y + S1x S0y)/6.
+ *
+ * @param xo    Initial position, cell (0,0)
+ * @param xn    Final position (not corrected for the cell crossing)
+ * @param qnx   q Δx_i / Δt
+ * @param qvz   q vz
+ * @param f     Function f( comp, i, j, value ) called for every contribution
+ * @return      Number of segments
+ */
+template< class F >
+int ref_deposit( double const xo[2], double const xn[2], double const qnx[2], double const qvz, F f ) {
+    auto seg = ref_split( xo, xn );
+    double const dtot[2] = { xn[0] - xo[0], xn[1] - xo[1] };
+    int const a = ( std::abs( dtot[0] ) >= std::abs( dtot[1] ) ) ? 0 : 1;
+    for( auto & s : seg ) {
+        double d[2], m[2], w[2][2], S0[2][2], S1[2][2];
+        for( int c = 0; c < 2; c++ ) {
+            d[c] = s.x1[c] - s.x0[c]; m[c] = 0.5 * ( s.x0[c] + s.x1[c] );
+            w[c][0]  = 0.5 - m[c];       w[c][1]  = 0.5 + m[c];
+            S0[c][0] = 0.5 - s.x0[c];    S0[c][1] = 0.5 + s.x0[c];
+            S1[c][0] = 0.5 - s.x1[c];    S1[c][1] = 0.5 + s.x1[c];
+        }
+        double const frac = ( dtot[a] != 0 ) ? d[a] / dtot[a] : 1.0;
+        for( int u = 0; u < 2; u++ ) {
+            // Jx at (i+½, j+u), Jy at (i+u, j+½)
+            f( 0, s.c[0],     s.c[1] + u, qnx[0] * d[0] * w[1][u] );
+            f( 1, s.c[0] + u, s.c[1],     qnx[1] * d[1] * w[0][u] );
+        }
+        for( int v = 0; v < 2; v++ ) for( int u = 0; u < 2; u++ ) {
+            double const wz = ( S0[0][u] * S0[1][v] + S1[0][u] * S1[1][v] ) / 3 +
+                              ( S0[0][u] * S1[1][v] + S1[0][u] * S0[1][v] ) / 6;
+            f( 2, s.c[0] + u, s.c[1] + v, qvz * frac * wz );
+        }
+    }
+    return seg.size();
+}
+
+/// @brief Local grid used by test_dep_current(): 4 x 4 nodes, cell (0,0) at node (1,1)
+constexpr int dep_n = 4;
+inline int dep_idx( int i, int j ) { return ( j + 1 ) * dep_n + ( i + 1 ); }
+
+/// @brief Deposits the current of particle trajectories on a set of grids (species.cu)
+namespace em2d { namespace dep {
+void test_deposit( species::splitter split, int ngrids, int const * off, int2 const * cell,
+    float2 const * x0, float2 const * x1, float2 const * qnx, float const * qvz,
+    float3 * J, int grid_stride, int offset, int ystride );
+} }
+
+/// @brief Trajectory splitters tested by test_dep_current() / test_current()
+struct { em2d::species::splitter type; char const * name; } const dep_splitters[] = {
+    { em2d::species::splitter::cases, "cases" }, { em2d::species::splitter::ordered, "ordered" }
+};
+
+/**
+ * @brief Tests the 2D charge conserving current deposition (em2d::dep)
+ *
+ * @details Deposits the current of random and special case trajectories
+ *          (all cell crossing combinations, both directions, y crossing
+ *          before x, crossings at the same time, trajectories starting /
+ *          ending on cell faces, zero displacements, |Δ| close to 1), each
+ *          particle on its own local grid, and checks:
+ *          - the discrete continuity equation, (ρ1 - ρ0) + Σ_i Δt/Δx_i
+ *            ( J_i(n) - J_i(n - e_i) ) = 0 on every node, with ρ the linear
+ *            (CIC) charge density of the initial and final positions
+ *          - the deposited current, including the out of plane Jz, against
+ *            a double precision host reference (ref_deposit())
+ *          - that both trajectory splitters give the same current, up to
+ *            round-off
+ *
+ *          Repeated for all trajectory splitters (species::splitter).
+ */
+int test_dep_current() {
+    test_header( __func__ );
+
+    std::vector<float2> x0, x1, qnx;
+    std::vector<float> q, vz, qvz;
+
+    // Cell size and time step (non uniform, to check the normalization)
+    double const dx[2] = { 0.5, 0.8 };
+    double const dt    = 0.3;
+
+    auto add = [&]( float2 a, float2 d, float qp, float v ) {
+        x0.push_back( a );
+        x1.push_back( make_float2( a.x + d.x, a.y + d.y ) );
+        q.push_back( qp );
+        vz.push_back( v );
+        qnx.push_back( make_float2( qp * dx[0] / dt, qp * dx[1] / dt ) );
+        qvz.push_back( qp * v * ( 1.0f / 3.0f ) );
+    };
+
+    // Special cases
+    add( make_float2( 0.1f, -0.2f ), make_float2( 0, 0 ), 1, 0.7f );            // no motion
+    add( make_float2( 0.1f, 0.1f ), make_float2( 0.8f, 0.8f ), 1, 0.3f );       // x, y cross at the same time
+    add( make_float2( -0.1f, -0.1f ), make_float2( -0.8f, -0.8f ), -1, -0.5f ); // same, negative
+    add( make_float2( 0.3f, -0.3f ), make_float2( 0.4f, -0.4f ), 1, 0.2f );     // x, y at the same time (corner)
+    add( make_float2( -0.5f, 0.0f ), make_float2( -0.3f, 0.2f ), 1, 0.4f );     // starts on face, leaves through it
+    add( make_float2( 0.25f, 0.25f ), make_float2( 0.25f, 0.25f ), 1, -0.6f );  // ends on (x, y) faces
+    add( make_float2( 0.0f, 0.0f ), make_float2( 0.999f, -0.999f ), 2, 0.9f );  // large displacement
+    add( make_float2( 0.49f, -0.5f ), make_float2( 0.02f, -0.3f ), 1, 0.1f );
+    add( make_float2( 0.0f, 0.4f ), make_float2( 0.6f, 0.3f ), 1, 0.8f );       // y crossing before x
+    add( make_float2( 0.4f, 0.0f ), make_float2( 0.3f, -0.6f ), -1, 0.5f );     // x crossing before y
+    // All crossing combinations, both directions
+    for( int c = 1; c < 4; c++ ) for( int s = -1; s <= 1; s += 2 ) {
+        float2 d = make_float2( ( c & 1 ) ? 0.7f * s : 0.1f * s, ( c & 2 ) ? 0.6f * s : -0.05f * s );
+        add( make_float2( 0.2f * s, 0.3f * s ), d, s, 0.3f * s );
+    }
+
+    // Random trajectories
+    uint64_t state = 12345;
+    auto rnd = [&]() {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<float>( ( state >> 40 ) * ( 1.0 / 16777216.0 ) );
+    };
+    for( int i = 0; i < 20000; i++ ) {
+        float2 a = make_float2( rnd() - 0.5f, rnd() - 0.5f );
+        // Mix of small and large displacements, some components 0
+        float2 d;
+        float * const dd = &d.x;
+        for( int c = 0; c < 2; c++ ) {
+            float const r = rnd();
+            dd[c] = ( r < 0.1f ) ? 0.0f : 0.998f * ( 2 * rnd() - 1 ) * ( ( r < 0.5f ) ? 1.0f : 0.3f );
+        }
+        float const v = ( rnd() < 0.1f ) ? 0.0f : 2 * rnd() - 1;
+        add( a, d, 2 * rnd() - 1, v );
+    }
+
+    int const np = x0.size();
+    int const nloc = dep_n * dep_n;
+
+    float2 * d_x0  = gpu::device::malloc<float2>( np );
+    float2 * d_x1  = gpu::device::malloc<float2>( np );
+    float2 * d_qnx = gpu::device::malloc<float2>( np );
+    float  * d_qvz = gpu::device::malloc<float>( np );
+    float3 * d_J   = gpu::device::malloc<float3>( np * nloc );
+    gpu::device::memcpy_todevice( d_x0, x0.data(), np );
+    gpu::device::memcpy_todevice( d_x1, x1.data(), np );
+    gpu::device::memcpy_todevice( d_qnx, qnx.data(), np );
+    gpu::device::memcpy_todevice( d_qvz, qvz.data(), np );
+
+    // 1 particle per grid, starting in cell (0,0)
+    int  * d_off  = gpu::device::malloc<int>( np + 1 );
+    int2 * d_cell = gpu::device::malloc<int2>( np );
+    {
+        std::vector<int> off( np + 1 );
+        for( int p = 0; p <= np; p++ ) off[p] = p;
+        std::vector<int2> cell( np, make_int2( 0, 0 ) );
+        gpu::device::memcpy_todevice( d_off, off.data(), np + 1 );
+        gpu::device::memcpy_todevice( d_cell, cell.data(), np );
+    }
+
+    int nseg[4] = {0};
+    std::vector<float3> Jfirst;
+
+    for( auto const & sp : dep_splitters ) {
+        gpu::device::zero( d_J, np * nloc );
+        em2d::dep::test_deposit( sp.type, np, d_off, d_cell, d_x0, d_x1, d_qnx, d_qvz, d_J, nloc, dep_idx( 0, 0 ), dep_n );
+
+        std::vector<float3> J( np * nloc );
+        gpu::device::memcpy_tohost( J.data(), d_J, J.size() );
+
+        double max_cont = 0, max_ref = 0, max_jz = 0, max_split = 0;
+        bool const first = ( &sp == &dep_splitters[0] );
+
+        for( int p = 0; p < np; p++ ) {
+            double const xo[2] = { x0[p].x, x0[p].y };
+            double const xn[2] = { x1[p].x, x1[p].y };
+            int di[2];
+            for( int c = 0; c < 2; c++ ) di[c] = ( xn[c] >= 0.5 ) - ( xn[c] < -0.5 );
+
+            // Linear (CIC) charge density of the initial and final positions
+            double rho0[ dep_n * dep_n ] = {0}, rho1[ dep_n * dep_n ] = {0};
+            for( int a = 0; a < 2; a++ ) for( int b = 0; b < 2; b++ ) {
+                auto w = []( double x, int s ) { return s ? 0.5 + x : 0.5 - x; };
+                // Final position in the final cell (same float operations as the particle push)
+                double const xf[2] = { (double)( x1[p].x - di[0] ), (double)( x1[p].y - di[1] ) };
+                rho0[ dep_idx( a, b ) ] += q[p] * w( xo[0], a ) * w( xo[1], b );
+                rho1[ dep_idx( di[0] + a, di[1] + b ) ] += q[p] * w( xf[0], a ) * w( xf[1], b );
+            }
+
+            // Continuity equation on all nodes
+            float3 const * Jp = & J[ p * nloc ];
+            auto Jc = [&]( int c, int i, int j ) -> double {
+                if ( i < -1 || i >= dep_n - 1 || j < -1 || j >= dep_n - 1 ) return 0;
+                float3 const v = Jp[ dep_idx( i, j ) ];
+                return ( c == 0 ) ? v.x : ( ( c == 1 ) ? v.y : v.z );
+            };
+            for( int j = -1; j < dep_n - 1; j++ ) for( int i = -1; i < dep_n - 1; i++ ) {
+                double const div = dt / dx[0] * ( Jc( 0, i, j ) - Jc( 0, i-1, j ) ) +
+                                   dt / dx[1] * ( Jc( 1, i, j ) - Jc( 1, i, j-1 ) );
+                double const res = rho1[ dep_idx( i, j ) ] - rho0[ dep_idx( i, j ) ] + div;
+                max_cont = std::max( max_cont, std::abs( res ) / std::max( 1e-3, (double) std::abs( q[p] ) ) );
+            }
+
+            // Host reference
+            double Jr[ 3 * dep_n * dep_n ] = {0};
+            double const qn[2] = { q[p] * dx[0] / dt, q[p] * dx[1] / dt };
+            int const ns = ref_deposit( xo, xn, qn, (double) q[p] * vz[p], [&]( int c, int i, int j, double v ) {
+                Jr[ 3 * dep_idx( i, j ) + c ] += v;
+            });
+            if ( first ) nseg[ ns ]++;
+            double const jnorm = std::max( 1e-3, std::abs( q[p] ) * 4.0 );
+            for( int i = 0; i < nloc; i++ ) {
+                float const * v = &Jp[i].x;
+                for( int c = 0; c < 3; c++ ) {
+                    double const e = std::abs( v[c] - Jr[ 3 * i + c ] ) / jnorm;
+                    max_ref = std::max( max_ref, e );
+                    if ( c == 2 ) max_jz = std::max( max_jz, e );
+                }
+            }
+        }
+
+        // Splitters must agree (up to round-off)
+        if ( first ) Jfirst = J;
+        else {
+            for( int p = 0; p < np; p++ ) {
+                double const jnorm = std::max( 1e-3, std::abs( q[p] ) * 4.0 );
+                for( int i = 0; i < nloc; i++ ) {
+                    float3 const a = J[ p * nloc + i ], b = Jfirst[ p * nloc + i ];
+                    max_split = std::max( max_split, std::max( std::abs( a.x - b.x ),
+                        std::max( std::abs( a.y - b.y ), std::abs( a.z - b.z ) ) ) / jnorm );
+                }
+            }
+        }
+
+        if ( mpi::root() ) {
+            if ( first ) printf( "  %d trajectories (%d / %d / %d with 1 / 2 / 3 segments)\n",
+                                 np, nseg[1], nseg[2], nseg[3] );
+            printf( "  %-8s max. continuity residual %.2e, max. difference vs. reference %.2e (Jz %.2e)",
+                    sp.name, max_cont, max_ref, max_jz );
+            if ( ! first ) printf( ", vs. %s %.2e", dep_splitters[0].name, max_split );
+            printf( "\n" );
+        }
+
+        CHECK( max_cont < 1e-6, "%s: continuity equation residual %g", sp.name, max_cont );
+        CHECK( max_ref  < 1e-6, "%s: difference vs. reference deposit %g", sp.name, max_ref );
+        CHECK( max_split < 1e-6, "%s: difference vs. %s splitter %g", sp.name, dep_splitters[0].name, max_split );
+    }
+
+    gpu::device::free( d_cell ); gpu::device::free( d_off );
+    gpu::device::free( d_J ); gpu::device::free( d_qvz ); gpu::device::free( d_qnx );
+    gpu::device::free( d_x1 ); gpu::device::free( d_x0 );
+
+    return test_result( __func__, np );
+}
+
+/**
+ * @brief Global grid (including 1 lower and 2 upper guard cells) gathered
+ *        from a tiled vector grid on all ranks, see gather_global()
+ */
+struct global2 {
+    int n[2];
+    std::vector<double> v;      // 3 components per cell
+    global2( uint2 const g ) : n{ (int) g.x, (int) g.y }, v( 3 * (size_t) ( g.x + 3 ) * ( g.y + 3 ), 0. ) {}
+    size_t id( int i, int j ) const {
+        return (size_t) ( j + 1 ) * ( n[0] + 3 ) + ( i + 1 );
+    }
+    double & at( int c, int i, int j ) { return v[ 3 * id( i, j ) + c ]; }
+    double & at( int c, int const m[2] ) { return at( c, m[0], m[1] ); }
+    double & at( int c, std::array<int,2> const & m ) { return at( c, m[0], m[1] ); }
+};
+
+/**
+ * @brief Gathers a tiled vector grid (all ranks) into a global grid with
+ *        guard cells, on all ranks
+ *
+ * @note Each global position is written by a single tile: the tile holding
+ *       it inside, or, for positions outside the global grid, the edge tile
+ *       along those directions
+ */
+global2 gather_global( grid::tiled2d_vec3<float> & g, MPI_Comm comm ) {
+    global2 out( g.get_global_dims() );
+    auto v = g.view();
+    std::vector<float3> h( v.buffer_size() );
+    gpu::device::memcpy_tohost( h.data(), v.d_buffer, h.size() );
+
+    uint2 const ext = v.tile_ext_dims;
+    int const gnt[2]  = { (int) g.global_ntiles.x, (int) g.global_ntiles.y };
+    int const dims[2] = { (int) v.tile_dims.x, (int) v.tile_dims.y };
+    int const gcl[2]  = { (int) v.gc.x.lower, (int) v.gc.y.lower };
+    int const ex[2]   = { (int) ext.x, (int) ext.y };
+
+    for( unsigned ty = 0; ty < v.local_ntiles.y; ty++ )
+    for( unsigned tx = 0; tx < v.local_ntiles.x; tx++ ) {
+        int const t[2] = { (int)( v.local_tile_start.x + tx ), (int)( v.local_tile_start.y + ty ) };
+        size_t const t0 = ( static_cast<size_t>( ty ) * v.local_ntiles.x + tx ) * v.tile_vol;
+        for( int j = 0; j < ex[1]; j++ ) for( int i = 0; i < ex[0]; i++ ) {
+            int const l[2] = { i, j };
+            int m[2];
+            bool owned = true;
+            for( int a = 0; a < 2; a++ ) {
+                m[a] = t[a] * dims[a] + l[a] - gcl[a];
+                bool const inner = ( l[a] >= gcl[a] && l[a] < gcl[a] + dims[a] );
+                bool const low   = ( m[a] < 0 && t[a] == 0 );
+                bool const high  = ( m[a] >= out.n[a] && t[a] == gnt[a] - 1 );
+                owned = owned && ( inner || low || high ) && m[a] >= -1 && m[a] <= out.n[a] + 1;
+            }
+            if ( ! owned ) continue;
+            float3 const val = h[ t0 + j * ext.x + i ];
+            out.at( 0, m ) = val.x; out.at( 1, m ) = val.y; out.at( 2, m ) = val.z;
+        }
+    }
+    MPI_Allreduce( MPI_IN_PLACE, out.v.data(), out.v.size(), MPI_DOUBLE, MPI_SUM, comm );
+    return out;
+}
+
+/// @brief Current test configuration (see test_current())
+struct current_config {
+    char const * name;
+    em2d::current::bc_type bc;
+};
+
+/**
+ * @brief Host model of current::process_bc( false ) (image currents) on a
+ *        global grid: sets the guard cells (and the tangential current on
+ *        pec wall nodes) of all wall faces, directions processed in order
+ *
+ * @note The tangential components for walls normal to axis a are the other
+ *       in plane component and Jz
+ */
+void host_current_images( global2 & G, em2d::current::bc_type const bc ) {
+    using cbc = em2d::current::bc;
+    cbc::type const lo[2] = { bc.x.lower, bc.y.lower };
+    cbc::type const up[2] = { bc.x.upper, bc.y.upper };
+    auto wall = []( cbc::type t ) { return t == cbc::pec || t == cbc::pmc || t == cbc::pec_absorbing; };
+    for( int a = 0; a < 2; a++ ) {
+        int const a1 = 1 - a, a2 = 2, n = G.n[a];
+        for( int side = 0; side < 2; side++ ) {
+            cbc::type const t = side ? up[a] : lo[a];
+            if ( ! wall( t ) ) continue;
+            bool const pec = ( t != cbc::pmc );
+            double const pn = pec ? 1 : -1, pt = -pn;
+            for( int u = -1; u <= G.n[a1] + 1; u++ ) {
+                auto P = [&]( int w ) { std::array<int,2> m; m[a] = w; m[a1] = u; return m; };
+                if ( side == 0 ) {
+                    if ( pec ) { G.at( a1, P(0) ) = 0; G.at( a2, P(0) ) = 0; }
+                    G.at( a,  P(-1) ) = pn * G.at( a,  P(0) );
+                    G.at( a1, P(-1) ) = pt * G.at( a1, P(1) );
+                    G.at( a2, P(-1) ) = pt * G.at( a2, P(1) );
+                } else {
+                    if ( pec ) { G.at( a1, P(n) ) = 0; G.at( a2, P(n) ) = 0; }
+                    G.at( a,  P(n) )   = pn * G.at( a,  P(n-1) );
+                    G.at( a,  P(n+1) ) = pn * G.at( a,  P(n-2) );
+                    G.at( a1, P(n+1) ) = pt * G.at( a1, P(n-1) );
+                    G.at( a2, P(n+1) ) = pt * G.at( a2, P(n-1) );
+                }
+            }
+        }
+    }
+}
+
+/**
+ * @brief Tests the current class (and emf::advance( current )), single
+ *        configuration
+ *
+ * @details Deposits the current of random particles (many crossing the
+ *          domain boundaries, with random vz) on the tiled grid, calls
+ *          current::advance() and checks:
+ *          - the discrete continuity equation on every node not affected by
+ *            open boundaries, for the charge density of the real particles
+ *            plus their images (pec: opposite sign, pmc: same sign), with
+ *            the final positions reflected on pec / pmc walls, removed on
+ *            pec_absorbing walls and wrapped on periodic boundaries
+ *          - all 3 components (Jz is not constrained by the continuity
+ *            equation in 2D) against a host reference: reference deposit of
+ *            every trajectory on a global grid, with the current beyond walls
+ *            mirrored back into the domain, wall node rules and images
+ *          - that the guard cells beyond walls hold the image currents (all
+ *            3 components)
+ *          - Gauss's law after one field advance from E = B = 0,
+ *            emf::advance( current ): div E = Δρ
+ *          - (walls / periodic only) that the filtered current matches a
+ *            host model of the filter passes with image refresh
+ *          The current is deposited with the case by case trajectory split
+ *          (species::splitter::cases); a final deposit with the time ordered
+ *          split (species::splitter::ordered) must give the same current up
+ *          to roundoff.
+ */
+void test_current_config( uint2 const pdims, uint2 const tile_dims, uint2 const gdims,
+    current_config const & c, double & max_cont, double & max_img, double & max_gauss, double & max_filt,
+    double & max_split, double & max_ref ) {
+
+    using cbc = em2d::current::bc;
+    em2d::current::bc_type const bc = c.bc;
+    cbc::type const lo[2] = { bc.x.lower, bc.y.lower };
+    cbc::type const up[2] = { bc.x.upper, bc.y.upper };
+
+    int2 const periodic = make_int2( lo[0] == cbc::periodic, lo[1] == cbc::periodic );
+    mpi::cart2d parallel( pdims, periodic );
+    uint2 const ntiles = make_uint2( gdims.x / tile_dims.x, gdims.y / tile_dims.y );
+    int const n[2] = { (int) gdims.x, (int) gdims.y };
+    int const per[2] = { periodic.x, periodic.y };
+
+    double const dxv[2] = { 0.5, 0.8 };
+    float2 const dx  = make_float2( dxv[0], dxv[1] );
+    float2 const box = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+    double const dt  = 0.3;
+
+    // Particles (same on all ranks): global cell coordinates X ∈ [0, n)
+    struct particle { double X0[2], d[2], q, vz; };
+    std::vector<particle> part;
+    uint64_t state = 987654321;
+    auto rnd = [&]() {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return ( state >> 11 ) * ( 1.0 / 9007199254740992.0 );
+    };
+    for( int i = 0; i < 3000; i++ ) {
+        particle p;
+        for( int a = 0; a < 2; a++ ) {
+            p.X0[a] = rnd() * n[a];
+            p.d[a]  = 0.95 * ( 2 * rnd() - 1 );
+        }
+        // 40% close to a face
+        if ( rnd() < 0.4 ) {
+            int const a = std::min( 1, (int)( 2 * rnd() ) );
+            p.X0[a] = ( rnd() < 0.5 ) ? rnd() * 0.999 : n[a] - 1e-3 - rnd() * 0.998;
+        }
+        // float positions are used on the device
+        for( int a = 0; a < 2; a++ ) {
+            int const c0 = std::floor( p.X0[a] );
+            float const xf = (float)( p.X0[a] - c0 - 0.5 );
+            p.X0[a] = c0 + 0.5 + xf;
+            p.d[a] = (float) p.d[a];
+        }
+        p.q  = 2 * rnd() - 1;
+        p.vz = 2 * rnd() - 1;
+        part.push_back( p );
+    }
+
+    em2d::current cur( ntiles, tile_dims, box, dt, parallel );
+    cur.set_bc( bc );
+
+    // Sort particles by local tile
+    uint2 const ts = cur.J -> get_local_tile_start();
+    uint2 const ln = cur.J -> get_local_ntiles();
+    int const nlt = ln.x * ln.y;
+    std::vector< std::vector<int> > lists( nlt );
+    for( int i = 0; i < (int) part.size(); i++ ) {
+        int t[2];
+        bool local = true;
+        int const tsv[2] = { (int) ts.x, (int) ts.y }, lnv[2] = { (int) ln.x, (int) ln.y };
+        int const td[2] = { (int) tile_dims.x, (int) tile_dims.y };
+        for( int a = 0; a < 2; a++ ) {
+            t[a] = (int) std::floor( part[i].X0[a] ) / td[a] - tsv[a];
+            local = local && t[a] >= 0 && t[a] < lnv[a];
+        }
+        if ( local ) lists[ t[1] * ln.x + t[0] ].push_back( i );
+    }
+    std::vector<int> off( nlt + 1, 0 );
+    std::vector<int2> cell; std::vector<float2> x0, x1, qnx; std::vector<float> qvz;
+    for( int t = 0; t < nlt; t++ ) {
+        off[t] = cell.size();
+        for( int i : lists[t] ) {
+            auto const & p = part[i];
+            int c0[2]; float xs[2];
+            for( int a = 0; a < 2; a++ ) { c0[a] = std::floor( p.X0[a] ); xs[a] = (float)( p.X0[a] - c0[a] - 0.5 ); }
+            cell.push_back( make_int2( c0[0] % tile_dims.x, c0[1] % tile_dims.y ) );
+            x0.push_back( make_float2( xs[0], xs[1] ) );
+            x1.push_back( make_float2( xs[0] + (float) p.d[0], xs[1] + (float) p.d[1] ) );
+            qnx.push_back( make_float2( p.q * dxv[0] / dt, p.q * dxv[1] / dt ) );
+            qvz.push_back( p.q * p.vz / 3 );
+        }
+    }
+    off[nlt] = cell.size();
+    int const np = std::max<int>( 1, cell.size() );
+
+    int * d_off = gpu::device::malloc<int>( nlt + 1 );
+    int2 * d_cell = gpu::device::malloc<int2>( np );
+    float2 * d_x0 = gpu::device::malloc<float2>( np );
+    float2 * d_x1 = gpu::device::malloc<float2>( np );
+    float2 * d_qnx = gpu::device::malloc<float2>( np );
+    float * d_qvz = gpu::device::malloc<float>( np );
+    gpu::device::memcpy_todevice( d_off, off.data(), nlt + 1 );
+    if ( cell.size() ) {
+        gpu::device::memcpy_todevice( d_cell, cell.data(), cell.size() );
+        gpu::device::memcpy_todevice( d_x0, x0.data(), cell.size() );
+        gpu::device::memcpy_todevice( d_x1, x1.data(), cell.size() );
+        gpu::device::memcpy_todevice( d_qnx, qnx.data(), cell.size() );
+        gpu::device::memcpy_todevice( d_qvz, qvz.data(), cell.size() );
+    }
+
+    auto deposit = [&]( em2d::species::splitter const split = em2d::species::splitter::cases ) {
+        cur.zero();
+        auto const Jv = cur.J -> view();
+        em2d::dep::test_deposit( split, nlt, d_off, d_cell, d_x0, d_x1, d_qnx, d_qvz,
+            Jv.tile_buffer( 0u ), Jv.tile_vol, Jv.inner_offset, Jv.tile_ystride() );
+        cur.advance();
+    };
+
+    deposit();
+    global2 G = gather_global( * cur.J, parallel.get_comm() );
+
+    // Last case by case deposit (compared with the time ordered deposit below)
+    global2 Glast = G;
+
+    // Charge density (real + image charges) of the initial and final positions
+    auto wall = []( cbc::type t ) { return t == cbc::pec || t == cbc::pmc || t == cbc::pec_absorbing; };
+    global2 rho( gdims );     // component 0: initial, component 1: final
+    for( auto const & p : part ) {
+        for( int f = 0; f < 2; f++ ) {
+            double X[2];
+            bool alive = true;
+            for( int a = 0; a < 2; a++ ) {
+                X[a] = p.X0[a] + ( f ? p.d[a] : 0 );
+                if ( X[a] < 0 || X[a] >= n[a] ) {
+                    cbc::type const t = ( X[a] < 0 ) ? lo[a] : up[a];
+                    if ( t == cbc::periodic ) X[a] += ( X[a] < 0 ) ? n[a] : -n[a];
+                    else if ( t == cbc::pec || t == cbc::pmc ) X[a] = ( X[a] < 0 ) ? -X[a] : 2.0 * n[a] - X[a];
+                    else alive = false;   // absorbed / leaves through open boundary
+                }
+            }
+            if ( ! alive ) continue;
+            int c0[2]; double w[2];
+            for( int a = 0; a < 2; a++ ) { c0[a] = std::floor( X[a] ); w[a] = X[a] - c0[a]; }
+            for( int j = 0; j < 2; j++ ) for( int i = 0; i < 2; i++ ) {
+                int m[2] = { c0[0] + i, c0[1] + j };
+                for( int a = 0; a < 2; a++ ) if ( per[a] ) m[a] %= n[a];
+                rho.at( f, m ) += p.q * ( i ? w[0] : 1 - w[0] ) * ( j ? w[1] : 1 - w[1] );
+            }
+        }
+    }
+
+    // Image charges on the wall nodes
+    auto image_factor = [&]( int const m[2] ) {
+        double f = 1;
+        for( int a = 0; a < 2; a++ ) {
+            if ( m[a] == 0 && wall( lo[a] ) )    f *= ( lo[a] == cbc::pmc ) ? 2 : 0;
+            if ( m[a] == n[a] && wall( up[a] ) ) f *= ( up[a] == cbc::pmc ) ? 2 : 0;
+        }
+        return f;
+    };
+
+    // Nodes checked: open (none) boundaries affect the 2 nearest nodes
+    int lo_m[2], hi_m[2];
+    for( int a = 0; a < 2; a++ ) {
+        lo_m[a] = ( lo[a] == cbc::none ) ? 2 : 0;
+        hi_m[a] = ( up[a] == cbc::none ) ? n[a] - 2 : ( up[a] == cbc::periodic ? n[a] - 1 : n[a] );
+    }
+    auto Jw = [&]( global2 & g, int comp, int m[2] ) {
+        int mm[2] = { m[0], m[1] };
+        for( int a = 0; a < 2; a++ ) if ( lo[a] == cbc::periodic ) mm[a] = ( mm[a] + n[a] ) % n[a];
+        return g.at( comp, mm );
+    };
+
+    double jmax = 1e-30;
+    for( double v : G.v ) jmax = std::max( jmax, std::abs( v ) );
+
+    double cont = 0;
+    for( int j = lo_m[1]; j <= hi_m[1]; j++ ) for( int i = lo_m[0]; i <= hi_m[0]; i++ ) {
+        int m[2] = { i, j };
+        double div = 0;
+        for( int a = 0; a < 2; a++ ) {
+            int mm[2] = { i, j }; mm[a] -= 1;
+            div += dt / dxv[a] * ( Jw( G, a, m ) - Jw( G, a, mm ) );
+        }
+        double const f = image_factor( m );
+        double const res = f * ( rho.at( 1, m ) - rho.at( 0, m ) ) + div;
+        cont = std::max( cont, std::abs( res ) );
+    }
+
+    // Image currents in the guard cells
+    global2 Gi = G;
+    host_current_images( Gi, bc );
+    double img = 0;
+    for( size_t i = 0; i < G.v.size(); i++ ) img = std::max( img, std::abs( G.v[i] - Gi.v[i] ) );
+
+    // Host reference of all 3 components (Jz is not constrained by the
+    // continuity equation in 2D): reference deposit of every trajectory on a
+    // global grid, with the current deposited beyond a wall mirrored back
+    // into the domain (reflected particles; normal component reversed,
+    // dropped on pec_absorbing walls), wrapped on periodic boundaries, then
+    // the wall nodes (tangential current doubled on pmc walls, 0 on pec
+    // walls) and the image currents
+    double ref = 0;
+    {
+        global2 R( gdims );
+        for( auto const & p : part ) {
+            int c0[2]; double xo[2], xn[2];
+            for( int a = 0; a < 2; a++ ) {
+                c0[a] = std::floor( p.X0[a] );
+                float const xs = (float)( p.X0[a] - c0[a] - 0.5 );
+                xo[a] = xs;
+                xn[a] = (double)( xs + (float) p.d[a] );   // same float sum as the device positions
+            }
+            double const qn[2] = { p.q * dxv[0] / dt, p.q * dxv[1] / dt };
+            ref_deposit( xo, xn, qn, (double)(float)( p.q * p.vz / 3 ) * 3, [&]( int comp, int i, int j, double v ) {
+                int m[2] = { c0[0] + i, c0[1] + j };
+                for( int a = 0; a < 2; a++ ) {
+                    bool const normal = ( comp == a );      // half integer position along a
+                    if ( per[a] ) { m[a] = ( m[a] + n[a] ) % n[a]; continue; }
+                    // Lower wall: positions < 0, upper wall: positions > n
+                    bool const below = ( m[a] < 0 );
+                    bool const above = normal ? ( m[a] >= n[a] ) : ( m[a] > n[a] );
+                    cbc::type const t = below ? lo[a] : up[a];
+                    if ( ( below || above ) && wall( t ) ) {
+                        if ( t == cbc::pec_absorbing ) return;
+                        if ( normal ) { m[a] = below ? -m[a] - 1 : 2 * n[a] - m[a] - 1; v = -v; }
+                        else          { m[a] = below ? -m[a]     : 2 * n[a] - m[a]; }
+                    }
+                }
+                R.at( comp, m ) += v;
+            });
+        }
+        // Wall nodes (tangential components)
+        for( int a = 0; a < 2; a++ ) {
+            int const a1 = 1 - a;
+            for( int side = 0; side < 2; side++ ) {
+                cbc::type const t = side ? up[a] : lo[a];
+                if ( ! wall( t ) ) continue;
+                double const f = ( t == cbc::pmc ) ? 2 : 0;
+                for( int u = -1; u <= n[a1] + 1; u++ ) {
+                    std::array<int,2> m; m[a] = side ? n[a] : 0; m[a1] = u;
+                    R.at( a1, m ) *= f;
+                    R.at( 2,  m ) *= f;
+                }
+            }
+        }
+        host_current_images( R, bc );
+
+        // Compare all components: periodic directions [0,n), walls [-1,n+1]
+        // (images included), open boundaries away from the 2 nearest nodes
+        int rlo[2], rhi[2];
+        for( int a = 0; a < 2; a++ ) {
+            rlo[a] = per[a] ? 0 : ( lo[a] == cbc::none ? 2 : -1 );
+            rhi[a] = per[a] ? n[a] - 1 : ( up[a] == cbc::none ? n[a] - 2 : n[a] + 1 );
+        }
+        for( int j = rlo[1]; j <= rhi[1]; j++ ) for( int i = rlo[0]; i <= rhi[0]; i++ )
+            for( int comp = 0; comp < 3; comp++ )
+                ref = std::max( ref, std::abs( G.at( comp, i, j ) - R.at( comp, i, j ) ) );
+    }
+
+    // Gauss's law after one field advance from E = B = 0
+    em2d::emf::bc_type ebc;
+    auto to_emf = []( cbc::type t ) {
+        switch( t ) {
+            case cbc::periodic: return em2d::emf::bc::periodic;
+            case cbc::pmc:      return em2d::emf::bc::pmc;
+            case cbc::pec:
+            case cbc::pec_absorbing: return em2d::emf::bc::pec;
+            default:            return em2d::emf::bc::none;
+        }
+    };
+    ebc.x.lower = to_emf( lo[0] ); ebc.x.upper = to_emf( up[0] );
+    ebc.y.lower = to_emf( lo[1] ); ebc.y.upper = to_emf( up[1] );
+    em2d::emf emf( ntiles, tile_dims, box, dt, parallel );
+    emf.set_bc( ebc );
+    emf.advance( cur );
+    global2 E = gather_global( * emf.E, parallel.get_comm() );
+    double gauss = 0, emax = 1e-30;
+    for( double v : E.v ) emax = std::max( emax, std::abs( v ) );
+    for( int j = lo_m[1]; j <= hi_m[1]; j++ ) for( int i = lo_m[0]; i <= hi_m[0]; i++ ) {
+        int m[2] = { i, j };
+        double div = 0;
+        for( int a = 0; a < 2; a++ ) {
+            int mm[2] = { i, j }; mm[a] -= 1;
+            div += ( Jw( E, a, m ) - Jw( E, a, mm ) ) / dxv[a];
+        }
+        double const res = div - image_factor( m ) * ( rho.at( 1, m ) - rho.at( 0, m ) );
+        gauss = std::max( gauss, std::abs( res ) );
+    }
+
+    // Filter (walls / periodic only): compensated filter along x and y
+    double filt = 0;
+    bool const has_open = ( lo[0] == cbc::none || lo[1] == cbc::none ||
+                            up[0] == cbc::none || up[1] == cbc::none );
+    if ( ! has_open ) {
+        cur.set_filter( em2d::filter::compensated( em2d::filter::axis::xy, 1 ) );
+        deposit();
+        global2 Gf = gather_global( * cur.J, parallel.get_comm() );
+        Glast = Gf;
+
+        // Host model: passes along x and y (interior and first upper guard
+        // cell), then guard cell update (periodic) and image currents
+        global2 H = G;
+        auto pass = [&]( double ka, double kb, double kc ) {
+            for( int a = 0; a < 2; a++ ) {
+                global2 T = H;
+                for( int j = -1; j <= n[1] + 1; j++ ) for( int i = -1; i <= n[0] + 1; i++ ) {
+                    int m[2] = { i, j };
+                    if ( m[a] < 0 || m[a] > n[a] ) continue;
+                    int mm[2] = { i, j }, mp[2] = { i, j };
+                    mm[a]--; mp[a]++;
+                    bool ok = true;
+                    for( int b = 0; b < 2; b++ ) ok = ok && mm[b] >= -1 && mp[b] <= n[b] + 1;
+                    if ( ! ok ) continue;
+                    for( int comp = 0; comp < 3; comp++ )
+                        T.at( comp, m ) = ka * H.at( comp, mm ) + kb * H.at( comp, m ) + kc * H.at( comp, mp );
+                }
+                H = T;
+            }
+            // Periodic guard cells
+            for( int a = 0; a < 2; a++ ) {
+                if ( lo[a] != cbc::periodic ) continue;
+                for( int j = -1; j <= n[1] + 1; j++ ) for( int i = -1; i <= n[0] + 1; i++ ) {
+                    int m[2] = { i, j };
+                    if ( m[a] >= 0 && m[a] < n[a] ) continue;
+                    int s[2] = { i, j }; s[a] = ( m[a] + n[a] ) % n[a];
+                    for( int comp = 0; comp < 3; comp++ ) H.at( comp, m ) = H.at( comp, s );
+                }
+            }
+            host_current_images( H, bc );
+        };
+        pass( 0.25, 0.5, 0.25 );
+        pass( -0.25, 1.5, -0.25 );
+        for( int j = -1; j <= n[1] + 1; j++ ) for( int i = -1; i <= n[0] + 1; i++ )
+            for( int comp = 0; comp < 3; comp++ )
+                filt = std::max( filt, std::abs( Gf.at( comp, i, j ) - H.at( comp, i, j ) ) );
+        filt /= jmax;
+    }
+
+    // The time ordered split must give the same current, up to float roundoff
+    double split = 0;
+    {
+        deposit( em2d::species::splitter::ordered );
+        global2 const Go = gather_global( * cur.J, parallel.get_comm() );
+        for( size_t i = 0; i < Go.v.size(); i++ ) split = std::max( split, std::abs( Go.v[i] - Glast.v[i] ) );
+        split /= jmax;
+    }
+
+    gpu::device::free( d_qvz ); gpu::device::free( d_qnx ); gpu::device::free( d_x1 ); gpu::device::free( d_x0 );
+    gpu::device::free( d_cell ); gpu::device::free( d_off );
+
+    cont /= jmax; img /= jmax; gauss /= emax; ref /= jmax;
+
+    CHECK( cont < 1e-5, "%s: continuity residual %g (pdims %u,%u tile %u,%u)", c.name, cont, pdims.x, pdims.y, tile_dims.x, tile_dims.y );
+    CHECK( ref < 1e-5, "%s: difference vs. host reference current %g (pdims %u,%u tile %u,%u)", c.name, ref, pdims.x, pdims.y, tile_dims.x, tile_dims.y );
+    CHECK( img < 1e-6, "%s: image currents error %g (pdims %u,%u tile %u,%u)", c.name, img, pdims.x, pdims.y, tile_dims.x, tile_dims.y );
+    CHECK( gauss < 1e-5, "%s: Gauss's law residual %g (pdims %u,%u tile %u,%u)", c.name, gauss, pdims.x, pdims.y, tile_dims.x, tile_dims.y );
+    CHECK( filt < 1e-5, "%s: filtered current error %g (pdims %u,%u tile %u,%u)", c.name, filt, pdims.x, pdims.y, tile_dims.x, tile_dims.y );
+    CHECK( split < 1e-5, "%s: ordered vs cases splitter difference %g (pdims %u,%u tile %u,%u)", c.name, split, pdims.x, pdims.y, tile_dims.x, tile_dims.y );
+
+    max_cont = std::max( max_cont, cont ); max_img = std::max( max_img, img );
+    max_gauss = std::max( max_gauss, gauss ); max_filt = std::max( max_filt, filt );
+    max_split = std::max( max_split, split ); max_ref = std::max( max_ref, ref );
+}
+
+/**
+ * @brief Tests the current class: guard cell accumulation, wall folding and
+ *        image currents, filtering, and emf::advance( current ), on all
+ *        partitions, for several tile sizes
+ *
+ * @details See test_current_config()
+ */
+int test_current() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    using cbc = em2d::current::bc;
+    uint2 const gdims = make_uint2( 24, 16 );
+    // Walls require tile_dims >= 4
+    uint2 const tiles[] = { make_uint2( 4, 4 ), make_uint2( 6, 8 ) };
+
+    auto make_bc = []( cbc::type xl, cbc::type xu, cbc::type yl, cbc::type yu ) {
+        em2d::current::bc_type b;
+        b.x.lower = xl; b.x.upper = xu;
+        b.y.lower = yl; b.y.upper = yu;
+        return b;
+    };
+
+    current_config const configs[] = {
+        { "periodic",               make_bc( cbc::periodic, cbc::periodic, cbc::periodic, cbc::periodic ) },
+        { "x pec, y pmc",           make_bc( cbc::pec, cbc::pec, cbc::pmc, cbc::pmc ) },
+        { "x pmc/pec, y pec/pmc",   make_bc( cbc::pmc, cbc::pec, cbc::pec, cbc::pmc ) },
+        { "x pec_abs, y per",       make_bc( cbc::pec_absorbing, cbc::pec_absorbing, cbc::periodic, cbc::periodic ) },
+        { "x per, y pec/pec_abs",   make_bc( cbc::periodic, cbc::periodic, cbc::pec, cbc::pec_absorbing ) },
+        { "x none, y pec/pmc",      make_bc( cbc::none, cbc::none, cbc::pec, cbc::pmc ) },
+    };
+
+    for( auto const & c : configs ) {
+        int n = 0;
+        double cont = 0, img = 0, gauss = 0, filt = 0, split = 0, ref = 0;
+        for_all_partitions( [&]( uint2 const dims ) {
+            for( auto const & td : tiles ) {
+                if ( ! tiles_fit( gdims, td, dims ) ) continue;
+                test_current_config( dims, td, gdims, c, cont, img, gauss, filt, split, ref );
+                n++;
+            }
+        });
+        if ( mpi::rank() == 0 ) printf( "  %-24s %3d configs, continuity %.1e, reference %.1e, images %.1e, Gauss %.1e, filter %.1e, ordered %.1e\n",
+            c.name, n, cont, ref, img, gauss, filt, split );
+        nconfig += n;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
 int main( int argc, char *argv[] ) {
 
     // Initialize the MPI environment
@@ -1945,6 +2816,8 @@ int main( int argc, char *argv[] ) {
     errors += test_filter();
     errors += test_laser();
     errors += test_gaussian();
+    errors += test_dep_current();
+    errors += test_current();
 
     if ( mpi::root() ) {
         std::cout << ansi::bold << ( errors ? ansi::red + "Some tests failed" : ansi::green + "All tests passed" )
