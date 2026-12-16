@@ -1005,6 +1005,30 @@ namespace device {
     }
 
     /**
+     * @brief Enables the optional launch checks, see check_launch_if_enabled()
+     *
+     * @note Off by default (production runs); the unit tests turn it on
+     */
+    inline bool launch_checks = false;
+
+    /**
+     * @brief Checks for synchronous (launch) errors, only if launch_checks
+     *        is set
+     *
+     * @note Meant to be placed after kernel launches in production code:
+     *       when disabled the only cost is testing a host flag. When enabled
+     *       see check_launch() (cudaPeekAtLastError(), no synchronization);
+     *       note that a pending error from an earlier unchecked call is also
+     *       reported here.
+     */
+    inline void check_launch_if_enabled(
+        const std::source_location location =
+            std::source_location::current() )
+    {
+        if ( launch_checks ) check_launch( location );
+    }
+
+    /**
     * @brief Checks if there are any synchronous or asynchronous errors from CUDA calls
     * 
     * @note If any errors are found the routine will print out the error messages and exit

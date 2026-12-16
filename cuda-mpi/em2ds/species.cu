@@ -1014,6 +1014,7 @@ void species::move( grid::tiled2d_vec3<float> & J, grid::tiled2d<float> & rho )
         kernel::move_deposit<A> <<< grid, block, shm_size >>> (
             particles -> view(), J.view(), rho.view(), dt_dx, q, deposit_max_np, d_nmove
         );
+        gpu::device::check_launch_if_enabled();
     });
 }
 
@@ -1223,6 +1224,7 @@ bool species::push_move( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3
                         particles -> view(), E.cview(), B.cview(), alpha, J.view(), rho.view(),
                         dt_dx, q, deposit_max_np, d_energy, d_nmove, exit
                     );
+                    gpu::device::check_launch_if_enabled();
                 };
                 if ( track ) launch( std::true_type{} );
                 else         launch( std::false_type{} );

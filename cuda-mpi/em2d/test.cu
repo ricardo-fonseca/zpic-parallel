@@ -6057,6 +6057,10 @@ int main( int argc, char *argv[] ) {
     // Initialize the gpu device
     gpu::parallel_init( MPI_COMM_WORLD );
 
+    // Report kernel launch failures where they happen (see
+    // gpu::device::check_launch_if_enabled())
+    gpu::device::launch_checks = true;
+
     int errors = 0;
     errors += test_cart2d();
     errors += test_tiled2d();
