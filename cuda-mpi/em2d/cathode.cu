@@ -561,11 +561,8 @@ void cathode::advance( emf const & emf, current & current ) {
     // Check field / current boundaries at the injection wall
     validate_fld_bc( &emf, current );
 
-    // Advance momenta
-    push( * emf.E, * emf.B );
-
-    // Advance positions and deposit current
-    move( * current.J );
+    // Advance momenta, advance positions and deposit current
+    push_move( * emf.E, * emf.B, * current.J );
 
     // Process physical boundary conditions
     process_bc();

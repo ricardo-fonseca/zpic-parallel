@@ -314,6 +314,33 @@ public:
     static constexpr int opt_move_sm_blocks = 5;
 
     /**
+     * @brief Block size for the fused push / move / deposit kernel (see
+     *        push_move()): 256, 384 or 512, or 0 (default) to use
+     *        opt_push_block( deposit_type )
+     */
+    int push_block;
+
+    /**
+     * @brief Default block size for the fused push / move / deposit kernel,
+     *        per accumulator type
+     *
+     * @note Shared memory use (E, B and current tiles) limits the kernel to
+     *       2 (fixed64) or 3 (fp32) blocks per SM, see species.cu. Weibel
+     *       benchmark on an A100 (16 x 16 tiles of 32 x 32, case by case
+     *       split), block size 256 / 384 / 512:
+     *       - fixed64: 9.81 / 11.37 / 11.92 GPart/s (512: 64 registers, no
+     *         spills)
+     *       - fp32:    9.04 / 10.39 /  9.97 GPart/s (512: 40 registers,
+     *         ~100 bytes of spills)
+     *
+     * @param d     Current deposit accumulator
+     * @return      Block size
+     */
+    static constexpr int opt_push_block( deposit const d ) {
+        return ( d == deposit::fixed64 ) ? 512 : 384;
+    }
+
+    /**
      * @brief Construct a new Species object
      * 
      * @param name  Name for the species object (used for diagnostics)
@@ -345,6 +372,7 @@ public:
         deposit_type   = species::deposit::fixed64;
         deposit_max_np = acc::fixed64::max_np;
         move_min_blocks = opt_move_sm_blocks;
+        push_block      = 0;
 
         // Nullify pointers to data structures
         particles = nullptr;
@@ -565,12 +593,21 @@ public:
     }
 
     /**
-     * @brief Advance particle velocities
-     * 
-     * @param E     Electric field
-     * @param B     Magnetic field
+     * @brief Advance particle momenta, move particles, deposit current and
+     *        (optionally) shift particle cell indices in a single (fused)
+     *        kernel
+     *
+     * @note The current is deposited using the unshifted cell indices. The
+     *       particle energy (time centered) is computed in the push, see
+     *       get_energy()
+     *
+     * @param E         Electric field
+     * @param B         Magnetic field
+     * @param current   Electric current density (accumulated on existing data)
+     * @param shift     (optional) Cell index shift applied after the move
      */
-    void push( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3<float> const & B );
+    void push_move( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3<float> const & B,
+        grid::tiled2d_vec3<float> & current, int2 const shift = make_int2(0,0) );
 
     /**
      * @brief Move particles (advance positions) and deposit current/charge
@@ -637,21 +674,18 @@ public:
     * @brief Advance particles 1 iteration
     * 
     * This routine will:
-    * 1. Advance momenta
-    * 2. Advance positions and deposit current
-    * 3. Process boundary conditions
-    * 4. Sort particles according to tiles
+    * 1. Advance momenta, advance positions and deposit current (fused
+    *    kernel, see push_move())
+    * 2. Process boundary conditions
+    * 3. Sort particles according to tiles
     * 
     * @param emf       EM fields
     * @param current   Electric current density
     */
     virtual void advance( emf const &emf, current &current ){
 
-        // Advance momenta
-        push( * emf.E, * emf.B );
-
-        // Advance positions and deposit current
-        move( * current.J );
+        // Advance momenta, advance positions and deposit current
+        push_move( * emf.E, * emf.B, * current.J );
 
         // Process physical boundary conditions
         process_bc();
@@ -667,11 +701,12 @@ public:
     * @brief Advance particles 1 iteration
     * 
     * This routine will:
-    * 1. Advance momenta
-    * 2. Advance positions and deposit current
-    * 3. Process boundary conditions
-    * 4. Handle moving window algorithm
-    * 5. Sort particles according to tiles
+    * 1. Advance momenta, advance positions and deposit current (fused
+    *    kernel, see push_move()), shifting particles 1 cell left if a window
+    *    move is due
+    * 2. Process boundary conditions
+    * 3. Handle moving window algorithm
+    * 4. Sort particles according to tiles
     * 
     * @note The window move is checked at time (iter+1)*dt, i.e. the same
     *       time used by emf::advance() and current::advance() after their
@@ -682,12 +717,10 @@ public:
     */
     virtual void advance_mov_window( emf const &emf, current &current ){
 
-        // Advance momenta
-        push( * emf.E, * emf.B );
-
         if ( mov_window.needs_move((iter+1) * dt ) ) {
-            // Advance positions, deposit current and shift particles
-            move( * current.J, make_int2(-1,0) );
+            // Advance momenta, advance positions, deposit current and shift
+            // particles
+            push_move( * emf.E, * emf.B, * current.J, make_int2(-1,0) );
 
             // Process boundary conditions
             process_bc();
@@ -717,8 +750,8 @@ public:
             }
 
         } else {
-            // Advance positions and deposit current
-            move( * current.J );
+            // Advance momenta, advance positions and deposit current
+            push_move( * emf.E, * emf.B, * current.J );
 
             // Process physical boundary conditions
             process_bc();
@@ -744,7 +777,7 @@ public:
     /**
      * @brief Returns total time centered kinetic energy
      * 
-     * @note The energy is computed during push(); the value refers to the
+     * @note The energy is computed during push_move(); the value refers to the
      *       last push and is not updated by advance( current & )
      * 
      * @return double 

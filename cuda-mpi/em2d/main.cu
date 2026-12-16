@@ -52,6 +52,14 @@ std::string blocks_name( int const min_blocks ) {
 }
 
 /**
+ * @brief Description of the fused push / move / deposit block size (-k option)
+ */
+std::string push_block_name( int const push_block, em2d::species::deposit const d ) {
+    if ( push_block <= 0 ) return std::to_string( em2d::species::opt_push_block( d ) ) + " (default)";
+    return std::to_string( push_block );
+}
+
+/**
  * @brief Name of a current deposit mode (-m option)
  */
 char const * deposit_name( em2d::species::deposit const d ) {
@@ -85,6 +93,8 @@ struct run_options {
     bool count_seg = false;
     /// @brief Minimum number of move / deposit blocks per SM (0 - compiler default)
     int min_blocks = -1;
+    /// @brief Block size of the fused push / move / deposit kernel (0 - species default)
+    int push_block = 0;
 
     /// @brief Sets the current deposit options of a species
     void set_deposit( em2d::species & sp ) const {
@@ -92,6 +102,7 @@ struct run_options {
         sp.deposit_type    = deposit;
         sp.count_seg       = count_seg;
         if ( min_blocks >= 0 ) sp.move_min_blocks = min_blocks;
+        if ( push_block > 0 ) sp.push_block = push_block;
     }
 
     /// @brief Global number of tiles, using `def` if not set
@@ -196,6 +207,7 @@ void test_weibel( run_options const & opt ) {
         std::cout << "Iterations       : " << imax << '\n';
         std::cout << "Splitter         : " << splitter_name( opt.split ) << '\n';
         std::cout << "Deposit          : " << deposit_name( opt.deposit ) << '\n';
+        std::cout << "Push block size  : " << push_block_name( opt.push_block, opt.deposit ) << '\n';
         std::cout << "Deposit blocks/SM: " << blocks_name( opt.min_blocks ) << '\n';
         std::cout << "Diagnostics      : ";
         if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
@@ -311,6 +323,7 @@ void test_lwfa( run_options const & opt ) {
         std::cout << "Iterations       : " << imax << '\n';
         std::cout << "Splitter         : " << splitter_name( opt.split ) << '\n';
         std::cout << "Deposit          : " << deposit_name( opt.deposit ) << '\n';
+        std::cout << "Push block size  : " << push_block_name( opt.push_block, opt.deposit ) << '\n';
         std::cout << "Deposit blocks/SM: " << blocks_name( opt.min_blocks ) << '\n';
         std::cout << "Diagnostics      : ";
         if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
@@ -428,6 +441,7 @@ void test_gc( run_options const & opt ) {
 void cli_help( char * argv0 ) {
     std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-p px,py] [-g nx,ny] [-T tx,ty]\n";
     std::cerr << "       [-n iter] [-d ndump] [-x splitter] [-m mode] [-c] [-b blocks]\n";
+    std::cerr << "       [-k threads]\n";
     std::cerr << '\n';
     std::cerr << "Options:\n";
     std::cerr << "  -h              Display this message and exit\n";
@@ -446,7 +460,7 @@ void cli_help( char * argv0 ) {
     std::cerr << "                  'cases' (default, case by case split) or 'ordered'\n";
     std::cerr << "                  (crossings in time order, unrolled loop), see\n";
     std::cerr << "                  species::splitter\n";
-    std::cerr << "  -m <mode>       Current accumulation in the move / deposit kernel:\n";
+    std::cerr << "  -m <mode>       Current accumulation in the push / move / deposit kernels:\n";
     std::cerr << "                  'fixed64' (default, 64 bit fixed point with 2 x 32 bit atomics\n";
     std::cerr << "                  and carry, contributions >= 1.5e-8 |q| are summed exactly) or\n";
     std::cerr << "                  'float' (float atomics), see species::deposit\n";
@@ -455,7 +469,11 @@ void cli_help( char * argv0 ) {
     std::cerr << "  -b <blocks>     Minimum number of move / deposit blocks per SM requested\n";
     std::cerr << "                  from the compiler (__launch_bounds__): 0 (compiler\n";
     std::cerr << "                  choice), 4, 5 or 6. Defaults to 5, see\n";
-    std::cerr << "                  species::opt_move_sm_blocks\n";
+    std::cerr << "                  species::opt_move_sm_blocks. Only used by the move only\n";
+    std::cerr << "                  kernel (no field push), not by weibel or lwfa\n";
+    std::cerr << "  -k <threads>    Block size of the fused push / move / deposit kernel:\n";
+    std::cerr << "                  256, 384 or 512. Defaults to 512 (fixed64) or 384\n";
+    std::cerr << "                  (float), see species::opt_push_block()\n";
     std::cerr << '\n';
     std::cerr << "Available tests: weibel, lwfa, gc\n";
 }
@@ -487,7 +505,7 @@ int main( int argc, char *argv[] ) {
     std::string test = "weibel";
     int silent = 0;
     int c;
-    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:x:m:cb:" ) ) != -1 ) {
+    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:x:m:cb:k:" ) ) != -1 ) {
         bool ok = true;
         switch ( c ) {
         case 't':
@@ -526,6 +544,10 @@ int main( int argc, char *argv[] ) {
         case 'b':
             opt.min_blocks = std::atoi( optarg );
             ok = opt.min_blocks == 0 || ( opt.min_blocks >= 4 && opt.min_blocks <= 6 );
+            break;
+        case 'k':
+            opt.push_block = std::atoi( optarg );
+            ok = opt.push_block == 256 || opt.push_block == 384 || opt.push_block == 512;
             break;
         case 's':
             silent = 1;

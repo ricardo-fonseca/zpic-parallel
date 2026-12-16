@@ -4026,11 +4026,12 @@ void host_push( bool const euler, double const alpha, double const e[3], double 
  *          functions of the position of each Yee component, which bilinear
  *          interpolation reproduces exactly. Particle positions are
  *          randomized by free streaming a thermal distribution. The momenta
- *          after a single push() (no move, so the particle order and
- *          positions are unchanged) are compared with a host (double
- *          precision) version of the pushers, using the analytic field
- *          values at the particle positions. The time centered energy is
- *          also checked.
+ *          after a single push_move() (fused push / move / deposit, no tile
+ *          sort, so the particle order is unchanged) are compared with a
+ *          host (double precision) version of the pushers, using the
+ *          analytic field values at the particle positions. The time
+ *          centered energy is also checked, and the particles must have
+ *          moved with the new momenta.
  */
 int test_push() {
     test_header( __func__ );
@@ -4055,7 +4056,7 @@ int test_push() {
         return f0[c] + g[c][0] * X[0] + g[c][1] * X[1];
     };
 
-    double max_err = 0, max_eerr = 0;
+    double max_err = 0, max_eerr = 0, max_xerr = 0;
 
     for_all_partitions( [&]( uint2 const dims ) {
         if ( ntiles.x < dims.x || ntiles.y < dims.y ) return;
@@ -4092,13 +4093,27 @@ int test_push() {
                 return useB ? (float) field( Bf0, Bg, c, X ) : 0.0f;
             } );
 
-            s.push( * emf.E, * emf.B );
+            // Fused push / move / deposit (no tile sort, so the particle
+            // order is unchanged)
+            em2d::current cur( ntiles, tile_dims, box, dt, parallel );
+            cur.zero();
+            s.push_move( * emf.E, * emf.B, * cur.J );
             auto hp1 = host_particles( s.get_particles() );
 
             double const alpha = 0.5 * dt / s.m_q;
-            double err = 0, energy = 0;
+            double const dt_dx[2] = { dt * gdims.x / box.x, dt * gdims.y / box.y };
+            double err = 0, xerr = 0, energy = 0;
             CHECK( hp0.size() == hp1.size(), "push changed the number of particles" );
             for( size_t i = 0; i < hp0.size() && i < hp1.size(); i++ ) {
+                // Move with the new momenta (global position, cell units)
+                {
+                    double const u1[3] = { hp1[i].u.x, hp1[i].u.y, hp1[i].u.z };
+                    double const rg = 1 / std::sqrt( 1 + u1[0]*u1[0] + u1[1]*u1[1] + u1[2]*u1[2] );
+                    for( int a = 0; a < 2; a++ ) {
+                        double const X1 = hp0[i].X(a) + dt_dx[a] * rg * u1[a];
+                        xerr = std::max( xerr, std::abs( hp1[i].X(a) - X1 ) );
+                    }
+                }
                 double X[2] = { hp0[i].X(0), hp0[i].X(1) };
                 double e[3], b[3];
                 for( int c = 0; c < 3; c++ ) {
@@ -4120,13 +4135,16 @@ int test_push() {
 
             CHECK( err < 1e-5, "case %d: max velocity error %g (pdims %u,%u)", cs, err, dims.x, dims.y );
             CHECK( eerr < 1e-5, "case %d: energy relative error %g (pdims %u,%u)", cs, eerr, dims.x, dims.y );
+            CHECK( xerr < 1e-5, "case %d: max position error %g (pdims %u,%u)", cs, xerr, dims.x, dims.y );
             max_err = std::max( max_err, err );
             max_eerr = std::max( max_eerr, eerr );
+            max_xerr = std::max( max_xerr, xerr );
             nconfig++;
         }
     });
 
-    if ( mpi::rank() == 0 ) printf( "  max velocity error %.1e, max energy error %.1e\n", max_err, max_eerr );
+    if ( mpi::rank() == 0 ) printf( "  max velocity error %.1e, max energy error %.1e, max position error %.1e\n",
+        max_err, max_eerr, max_xerr );
 
     return test_result( __func__, nconfig );
 }
@@ -4924,6 +4942,97 @@ int test_cathode_inj() {
 }
 
 /**
+ * @brief Tests the particle push of the cathode advance with fields,
+ *        cathode::advance( emf, current )
+ *
+ * @details Cold cathodes (u_y = 0 at injection) on both x walls, advanced
+ *          for `niter` iterations in a constant, uniform E_y field (B = 0,
+ *          the fields are not advanced). Each push adds exactly
+ *          du = Δt E_y / (m/q) to u_y and leaves u_x unchanged, so every
+ *          particle must have u_y = k du, with k the (integer) number of
+ *          pushes since injection, 0 <= k <= niter, and u_x = ufl. The
+ *          first particles are injected after the push of the first
+ *          iteration, so they must have been pushed exactly niter - 1
+ *          times.
+ */
+int test_cathode_push() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint2  const tile_dims = make_uint2( 4, 4 );
+    uint2  const gdims     = make_uint2( 32, 8 );
+    uint2  const ntiles    = make_uint2( gdims.x / tile_dims.x, gdims.y / tile_dims.y );
+    float2 const dx        = make_float2( 0.2, 0.4 );
+    float2 const box       = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+    double const dt        = 0.9 * em2d::emf::courant( dx );
+    int    const niter     = 12;
+    float  const Ey        = 0.25f;
+
+    double max_kerr = 0;
+    for_all_partitions( [&]( uint2 const dims ) {
+        if ( ntiles.x < dims.x || ntiles.y < dims.y || nconfig >= 3 ) return;
+
+        mpi::cart2d parallel( dims, make_int2( 0, 1 ) );
+
+        em2d::cathode lower( "cathode-lower", -1.0f, make_uint2( 2, 2 ), edge::lower, 1.5f );
+        em2d::cathode upper( "cathode-upper",  2.0f, make_uint2( 2, 3 ), edge::upper, 0.8f );
+        lower.initialize( box, ntiles, tile_dims, dt, 0, parallel );
+        upper.initialize( box, ntiles, tile_dims, dt, 1, parallel );
+
+        em2d::emf emf( ntiles, tile_dims, box, dt, parallel );
+        fill_all( * emf.E, [&]( int c, int, int, bool ) { return ( c == 1 ) ? Ey : 0.0f; } );
+        fill_all( * emf.B, [&]( int, int, int, bool ) { return 0.0f; } );
+        em2d::current cur( ntiles, tile_dims, box, dt, parallel );
+
+        for( int it = 0; it < niter; it++ ) {
+            cur.zero();
+            lower.advance( emf, cur );
+            upper.advance( emf, cur );
+        }
+
+        // [0] bad u_y, [1] bad u_x, [2] particles (summed); kmax: max. k
+        long long res[2][3] = {};
+        long long kmax[2] = { -1, -1 };
+        double kerr = 0;
+        for( int c = 0; c < 2; c++ ) {
+            em2d::cathode & cat = c ? upper : lower;
+            double const du  = dt * Ey / cat.m_q;
+            // ufl is the fluid velocity towards the box interior
+            double const ufl = c ? -cat.ufl : cat.ufl;
+            for( auto const & h : host_particles( cat.get_particles() ) ) {
+                double const k = h.u.y / du;
+                double const e = std::abs( k - std::round( k ) );
+                kerr = std::max( kerr, e );
+                res[c][0] += ( e > 1e-4 || std::round( k ) < 0 || std::round( k ) > niter );
+                res[c][1] += ( std::abs( h.u.x - ufl ) > 1e-6 * std::abs( ufl ) );
+                res[c][2]++;
+                kmax[c] = std::max<long long>( kmax[c], std::llround( k ) );
+            }
+        }
+        MPI_Allreduce( MPI_IN_PLACE, res, 6, MPI_LONG_LONG, MPI_SUM, parallel.get_comm() );
+        MPI_Allreduce( MPI_IN_PLACE, kmax, 2, MPI_LONG_LONG, MPI_MAX, parallel.get_comm() );
+
+        for( int c = 0; c < 2; c++ ) {
+            CHECK( res[c][2] > 0, "cathode %d: no particles injected (pdims %u,%u)", c, dims.x, dims.y );
+            CHECK( res[c][0] == 0, "cathode %d: %lld particles with u_y not a multiple of the push (pdims %u,%u)",
+                c, res[c][0], dims.x, dims.y );
+            CHECK( res[c][1] == 0, "cathode %d: %lld particles with u_x != ufl (pdims %u,%u)",
+                c, res[c][1], dims.x, dims.y );
+            CHECK( kmax[c] == niter - 1, "cathode %d: max. number of pushes %lld, expected %d (pdims %u,%u)",
+                c, kmax[c], niter - 1, dims.x, dims.y );
+        }
+        max_kerr = std::max( max_kerr, kerr );
+        if ( mpi::rank() == 0 && nconfig == 0 )
+            printf( "  %lld / %lld particles, max. pushes %lld / %lld\n", res[0][2], res[1][2], kmax[0], kmax[1] );
+        nconfig++;
+    });
+
+    if ( mpi::rank() == 0 ) printf( "  max. u_y error %.1e (push units)\n", max_kerr );
+
+    return test_result( __func__, nconfig );
+}
+
+/**
  * @brief Cathode beam uniform along y, compared with the exact E_x
  * 
  * @details A cold, low density beam is injected from `wall`. With no y
@@ -5552,13 +5661,18 @@ int test_plasma_osc() {
  * @details Particles with velocities set from their position (up to ~0.75
  *          cells per step) are moved once with species::move( J ), for both
  *          splitters, all species::move_min_blocks values and the fixed64
- *          (also in sets of 7 particles) and float accumulators. The particles
+ *          (also in sets of 7 particles) and float accumulators, or with the
+ *          fused species::push_move() (uniform E and B fields), for all
+ *          species::push_block values. The particles
  *          are not sorted, so they keep their buffer order, and the number of
  *          segments must be exactly 1 per particle plus 1 per cell crossing
  *          (cell index change along x / y). Without count_seg the counter
- *          must stay at 0. The current deposited by the move (all 3
+ *          must stay at 0. The particle push counter (species::get_nmove())
+ *          must equal the number of particles. The current deposited by the move (all 3
  *          components, after adding the guard cells) must match a host
- *          reference deposit (ref_deposit()) of the particle trajectories.
+ *          reference deposit (ref_deposit()) of the particle trajectories,
+ *          using the momenta after the move (changed by the push in the
+ *          fused kernel).
  */
 int test_count_seg() {
     test_header( __func__ );
@@ -5576,11 +5690,19 @@ int test_count_seg() {
         int const n[2] = { 16, 16 };
         double const dxv[2] = { box.x / n[0], box.y / n[1] };
 
+        // Uniform fields for the fused kernel
+        em2d::emf emf( ntiles, tile_dims, box, dt, parallel );
+        fill_all( * emf.E, [&]( int c, int, int, bool ) { return 0.2f - 0.1f * c; } );
+        fill_all( * emf.B, [&]( int c, int, int, bool ) { return 0.3f + 0.2f * c; } );
+
         for( auto split : { em2d::species::splitter::cases, em2d::species::splitter::ordered } )
-        for( int mb : { 0, 4, 5, 6 } )
+        for( bool fused : { false, true } )
+        for( int mb : { 0, 4, 5, 6 } )          // move: min. blocks; fused: block size 256, 384, 512 (0, 4, 5)
         for( int dep : { 0, 1, 2 } )            // 0 - fixed64, 1 - fixed64 in sets of 7, 2 - float
         for( bool count : { true, false } ) {
             if ( ! count && ( mb != 0 || dep != 0 ) ) continue;
+            if ( fused && mb == 6 ) continue;
+            int const push_block = ( mb == 0 ) ? 256 : ( ( mb == 4 ) ? 384 : 512 );
 
             em2d::current cur( ntiles, tile_dims, box, dt, parallel );
             cur.zero();
@@ -5589,6 +5711,7 @@ int test_count_seg() {
             s.split_type      = split;
             s.count_seg       = count;
             s.move_min_blocks = mb;
+            s.push_block      = push_block;
             s.deposit_type    = ( dep == 2 ) ? em2d::species::deposit::fp32 : em2d::species::deposit::fixed64;
             if ( dep == 1 ) s.deposit_max_np = 7;
             s.initialize( box, ntiles, tile_dims, dt, 0, parallel );
@@ -5601,10 +5724,12 @@ int test_count_seg() {
             } );
 
             auto const before = host_particles( s.get_particles() );
-            s.move( * cur.J );
+            if ( fused ) s.push_move( * emf.E, * emf.B, * cur.J );
+            else         s.move( * cur.J );
             auto const after  = host_particles( s.get_particles() );
 
-            unsigned long long cnt[3] = { 0, 0, 0 };     // expected, crossings, counted
+            // expected segments, crossings, counted segments, particles, particle pushes (get_nmove())
+            unsigned long long cnt[5] = { 0, 0, 0, before.size(), s.get_nmove() };
             bool same = before.size() == after.size();
             if ( same ) {
                 cnt[0] = before.size();
@@ -5614,7 +5739,7 @@ int test_count_seg() {
                 }
             }
             cnt[2] = s.get_nseg();
-            MPI_Allreduce( MPI_IN_PLACE, cnt, 3, MPI_UNSIGNED_LONG_LONG, MPI_SUM, parallel.get_comm() );
+            MPI_Allreduce( MPI_IN_PLACE, cnt, 5, MPI_UNSIGNED_LONG_LONG, MPI_SUM, parallel.get_comm() );
 
             // Current: device (after adding the guard cells) vs. host reference
             double jerr = 0;
@@ -5629,7 +5754,7 @@ int test_count_seg() {
                     auto const & a = after[i];
                     double const xo[2] = { b.x.x, b.x.y };
                     double const xn[2] = { ( a.cell[0] - b.cell[0] ) + (double) a.x.x, ( a.cell[1] - b.cell[1] ) + (double) a.x.y };
-                    double const u[3] = { b.u.x, b.u.y, b.u.z };
+                    double const u[3] = { a.u.x, a.u.y, a.u.z };
                     double const vz = u[2] / std::sqrt( 1 + u[0]*u[0] + u[1]*u[1] + u[2]*u[2] );
                     ref_deposit( xo, xn, qn, q * vz, [&]( int c, int ii, int jj, double v ) {
                         H.at( c, ( b.cell[0] + ii + n[0] ) % n[0], ( b.cell[1] + jj + n[1] ) % n[1] ) += v;
@@ -5645,9 +5770,12 @@ int test_count_seg() {
             }
             max_jerr = std::max( max_jerr, jerr );
 
-            char const * sname = ( split == em2d::species::splitter::cases ) ? "cases" : "ordered";
+            char const * sname = ( split == em2d::species::splitter::cases ) ?
+                ( fused ? "cases (fused)" : "cases" ) : ( fused ? "ordered (fused)" : "ordered" );
             CHECK( same, "%s, min. blocks %d: number of particles changed in move", sname, mb );
             CHECK( cnt[1] > 0, "%s, min. blocks %d: no cell crossings", sname, mb );
+            CHECK( cnt[4] == cnt[3], "%s, min. blocks %d: %llu particle pushes counted, expected %llu (pdims %u,%u)",
+                sname, mb, cnt[4], cnt[3], dims.x, dims.y );
             if ( count ) {
                 CHECK( cnt[2] == cnt[0], "%s, min. blocks %d: %llu segments counted, expected %llu (pdims %u,%u)",
                     sname, mb, cnt[2], cnt[0], dims.x, dims.y );
@@ -5793,6 +5921,7 @@ int main( int argc, char *argv[] ) {
     errors += test_mov_window_emf();
     errors += test_mov_window_inj();
     errors += test_cathode_inj();
+    errors += test_cathode_push();
     errors += test_cathode_emf();
     errors += test_cathode_gauss();
     errors += test_gather();
