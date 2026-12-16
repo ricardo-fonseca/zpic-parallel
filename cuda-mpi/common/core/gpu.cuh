@@ -454,8 +454,17 @@ namespace block {
     }
 
     /**
-     * @brief Set the shared memory size for the specified kernel
-     * @note If requested memory is below 48kb (the default size) this call is silently ignored
+     * @brief Set the (dynamic) shared memory size for the specified kernel
+     *
+     * @note The default (non opt-in) limit of 48 kB applies to the total
+     *       shared memory of the kernel, static plus dynamic, so the maximum
+     *       dynamic shared memory size is only raised (opt-in) if the
+     *       requested size is larger than the current maximum for the
+     *       kernel (48 kB minus its static shared memory, unless raised
+     *       before); otherwise the call does nothing.
+     * @note Checking only the dynamic size against 48 kB is not enough: a
+     *       kernel with 48 bytes of static shared memory failed to launch
+     *       with 49120 bytes of dynamic shared memory.
      * 
      * @tparam T            Kernel type (const void)
      * @param entry         Kernel function
@@ -465,7 +474,13 @@ namespace block {
     template<class T>
     __host__ inline
     cudaError_t set_shmem_size( T *entry, size_t shm_size ) {
-        if ( shm_size > 49152 ) {
+        if ( shm_size == 0 ) return cudaSuccess;
+
+        cudaFuncAttributes attr;
+        cudaError_t err = cudaFuncGetAttributes( &attr, entry );
+        if ( err != cudaSuccess ) return err;
+
+        if ( shm_size > static_cast<size_t>( attr.maxDynamicSharedSizeBytes ) ) {
             return cudaFuncSetAttribute( 
                 entry, cudaFuncAttributeMaxDynamicSharedMemorySize, 
                 static_cast<int>( shm_size ));

@@ -552,6 +552,17 @@ void move_deposit(
 }
 
 /**
+ * @brief No-op replacement for part2d::tile_exit, used by the fused push /
+ *        move / deposit kernel when the particles leaving their tiles are not
+ *        tracked
+ */
+struct no_tile_exit {
+    __device__ no_tile_exit( part2d::tile_exit_view const &, int const ) {}
+    __device__ void check( int const, int2 const ) {}
+    __device__ void finish( int const ) {}
+};
+
+/**
  * @brief Fused kernel for advancing particle momenta, moving particles and
  *        depositing current and charge
  *
@@ -562,10 +573,14 @@ void move_deposit(
  *       ( 3 * current.tile_vol + charge.tile_vol ) * A::planes * 4 bytes of
  *       dynamic shared memory. E, B, current and charge must use the same
  *       tiling.
+ * @note If `track` is set, the particles leaving their tiles are tracked
+ *       (see part2d::tile_exit), so that the following tile_sort() can skip
+ *       bnd_check()
  *
  * @tparam type         Pusher type
  * @tparam A            Shared memory accumulator type (see acc::)
  * @tparam Block        Block size (__launch_bounds__)
+ * @tparam track        Track particles leaving their tiles
  * @param part          Particle data
  * @param E_grid        E field tiled grid view
  * @param B_grid        B field tiled grid view
@@ -577,8 +592,11 @@ void move_deposit(
  * @param max_np        Maximum number of particles per set (A::sets only)
  * @param d_energy      (out) Total particle energy (added)
  * @param d_nmove       (out) Number of particles pushed (for performance metrics)
+ * @param exit          (in/out) Tracking data for the particles leaving their
+ *                      tiles (see part2d::tile_exit), ignored if `track` is
+ *                      not set
  */
-template< species::pusher type, class A, int Block >
+template< species::pusher type, class A, int Block, bool track >
 __global__ __launch_bounds__(Block, opt_fused_sm_blocks<A>)
 void push_move_deposit(
     part2d::particles_view const part,
@@ -588,7 +606,8 @@ void push_move_deposit(
     grid::tiled2d_view<float> charge,
     float2 const dt_dx, float const q, int const max_np,
     double * __restrict__ d_energy,
-    unsigned long long * const __restrict__ d_nmove )
+    unsigned long long * const __restrict__ d_nmove,
+    part2d::tile_exit_view const exit )
 {
     const int tile_id   = blockIdx.x;
     const int tile_np   = part.tile_np[ tile_id ];
@@ -640,6 +659,9 @@ void push_move_deposit(
 
     double energy = 0;
 
+    // Particles leaving the tile (if tracked)
+    std::conditional_t< track, part2d::tile_exit, no_tile_exit > tracker( exit, tile_id );
+
     // Process particles in sets of at most set_np particles
     for( int set_begin = begin; set_begin < end; set_begin += set_np ) {
         const int set_end = ( set_begin + set_np < end ) ? set_begin + set_np : end;
@@ -669,6 +691,9 @@ void push_move_deposit(
             u[i]  = pu;
             x[i]  = px;
             ix[i] = pix;
+
+            // Check if particle left the tile (if tracked)
+            tracker.check( i, pix );
         }
 
         gpu::block::sync();
@@ -686,6 +711,9 @@ void push_move_deposit(
     if ( gpu::warp::thread_rank() == 0 ) {
         gpu::device::atomic_fetch_add( d_energy, energy );
     }
+
+    // Add the number of particles leaving the tile to the sort data
+    tracker.finish( end - begin );
 
     if ( gpu::block::thread_rank() == 0 && blockIdx.y == 0 ) {
         // Update total particle pushes counter (for performance metrics)
@@ -1131,13 +1159,17 @@ inline void dispatch_push_block( int const block, F && f ) {
  *
  * @note Current and charge are accumulated on existing data. The particle
  *       energy (time centered) is computed in the push.
+ * @note If track_exit() is true the kernel also tracks the particles leaving
+ *       their tiles, and the following tile_sort() must be called with
+ *       `bnd_checked = true` (the return value)
  *
  * @param E         Electric field
  * @param B         Magnetic field
  * @param J         Electric current density
  * @param rho       Electric charge density
+ * @return          `true` if the particles leaving their tiles were tracked
  */
-void species::push_move( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3<float> const & B,
+bool species::push_move( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3<float> const & B,
     grid::tiled2d_vec3<float> & J, grid::tiled2d<float> & rho )
 {
     // The shared memory buffers assume the same tiling for all grids
@@ -1169,7 +1201,12 @@ void species::push_move( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3
     if ( tile_blocks < 1 ) tile_blocks = 1;
     dim3 grid( nlt, tile_blocks );
 
-    // Launch the fused kernel for the pusher, accumulator and block size
+    // Track particles leaving their tiles (resets the sort data)
+    bool const track = track_exit();
+    auto const exit = particles -> tile_exit( *sort );
+
+    // Launch the fused kernel for the pusher, accumulator and block size,
+    // with or without tracking
     dispatch_pusher( push_type, [&] ( auto pc ) {
         constexpr auto type = decltype(pc)::value;
         acc::dispatch( deposit_type, [&] ( auto ac ) {
@@ -1179,14 +1216,21 @@ void species::push_move( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3
                 constexpr int Block = decltype(bc)::value;
                 size_t const shm_size = 2 * E.tile_vol * sizeof(float3) +
                     ( 3 * J.tile_vol + rho.tile_vol ) * A::planes * sizeof( typename A::word );
-                gpu::block::set_shmem_size( kernel::push_move_deposit<type, A, Block>, shm_size );
-                kernel::push_move_deposit<type, A, Block> <<< grid, Block, shm_size >>> (
-                    particles -> view(), E.cview(), B.cview(), alpha, J.view(), rho.view(),
-                    dt_dx, q, deposit_max_np, d_energy, d_nmove
-                );
+                auto launch = [&] ( auto tc ) {
+                    constexpr bool T = decltype(tc)::value;
+                    gpu::block::set_shmem_size( kernel::push_move_deposit<type, A, Block, T>, shm_size );
+                    kernel::push_move_deposit<type, A, Block, T> <<< grid, Block, shm_size >>> (
+                        particles -> view(), E.cview(), B.cview(), alpha, J.view(), rho.view(),
+                        dt_dx, q, deposit_max_np, d_energy, d_nmove, exit
+                    );
+                };
+                if ( track ) launch( std::true_type{} );
+                else         launch( std::false_type{} );
             });
         });
     });
+
+    return track;
 }
 
 namespace kernel {

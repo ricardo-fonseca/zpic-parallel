@@ -501,14 +501,36 @@ public:
      * @note Current and charge are accumulated on existing data. The particle
      *       energy (time centered) is computed in the push, see get_energy().
      *       E, B, current and charge must use the same tiling (guard cells).
+     * @note If track_exit() is true the kernel also tracks the particles
+     *       leaving their tiles (part2d::tile_exit), and the following
+     *       tile_sort() must be called with `bnd_checked = true`, i.e. with
+     *       the return value of this function
      *
      * @param E         Electric field
      * @param B         Magnetic field
      * @param current   Electric current density
      * @param charge    Electric charge density
+     * @return          `true` if the particles leaving their tiles were tracked
      */
-    void push_move( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3<float> const & B,
+    bool push_move( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3<float> const & B,
         grid::tiled2d_vec3<float> & current, grid::tiled2d<float> & charge );
+
+    /**
+     * @brief Checks if push_move() can track the particles leaving their
+     *        tiles (part2d::tile_exit), so that tile_sort() can skip
+     *        bnd_check()
+     *
+     * @note Not possible with reflecting boundaries: process_bc() changes the
+     *       cell of the reflected particles after the kernel. Uses the global
+     *       boundary conditions, so the result is the same on all nodes.
+     *
+     * @return  `true` if no boundary is species::bc::reflecting
+     */
+    bool track_exit() const {
+        auto const refl = []( bc::type const t ) { return t == bc::reflecting; };
+        return ! ( refl( global_bc.x.lower ) || refl( global_bc.x.upper ) ||
+                   refl( global_bc.y.lower ) || refl( global_bc.y.upper ) );
+    }
 
     /**
      * @brief Move particles (advance positions) and deposit current/charge
@@ -587,13 +609,13 @@ public:
     virtual void advance( emf const &emf, current &current, charge &charge ){
 
         // Advance momenta, advance positions and deposit current / charge
-        push_move( * emf.E, * emf.B, * current.J, * charge.rho );
+        bool const checked = push_move( * emf.E, * emf.B, * current.J, * charge.rho );
 
         // Process physical boundary conditions
         process_bc();
 
         // Sort particles according to tile
-        particles -> tile_sort( *tmp, *sort );
+        particles -> tile_sort( *tmp, *sort, nullptr, checked );
 
         // Increase internal iteration number
         iter++;
