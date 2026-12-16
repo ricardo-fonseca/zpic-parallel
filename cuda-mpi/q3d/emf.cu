@@ -1271,6 +1271,45 @@ void emf::save( emf::quantity const field, const fcomp::cyl fc, const int m ) co
 
 namespace kernel {
 
+/**
+ * @brief Adds the energy values of all threads in the block to the global
+ *        values
+ *
+ * @note Values are added inside each warp, then across warps using shared
+ *       memory, so that there is a single set of atomic operations per block.
+ *       Must be called by all threads in the block.
+ *
+ * @param ene       Energy values of the calling thread
+ * @param d_energy  Global energy values (6)
+ */
+__device__
+void block_add_energy( double ( & ene )[6], double * const __restrict__ d_energy ) {
+
+    // Add up energy inside each warp
+    for( int c = 0; c < 6; c++ ) ene[c] = gpu::warp::reduce_add( ene[c] );
+
+    /// @brief [shared] Warp partial sums
+    __shared__ double _warp_ene[ 32 ][ 6 ];
+
+    const int warp_id = gpu::block::thread_rank() / gpu::warp_size;
+    const int nwarps  = ( gpu::block::num_threads() + gpu::warp_size - 1 ) / gpu::warp_size;
+    if ( gpu::warp::thread_rank() == 0 ) {
+        for( int c = 0; c < 6; c++ ) _warp_ene[ warp_id ][ c ] = ene[c];
+    }
+    gpu::block::sync();
+
+    // Add up energy from all warps (first warp) and add the block total to
+    // the global values
+    if ( warp_id == 0 ) {
+        const int lane = gpu::warp::thread_rank();
+        for( int c = 0; c < 6; c++ ) {
+            double v = ( lane < nwarps ) ? _warp_ene[ lane ][ c ] : 0;
+            v = gpu::warp::reduce_add( v );
+            if ( lane == 0 ) gpu::device::atomic_fetch_add( & d_energy[c], v );
+        }
+    }
+}
+
 __global__
 void get_energy( 
     grid::tiled_cyl3_view<float> E_grid,
@@ -1314,25 +1353,18 @@ void get_energy(
         tile_ene_B.z += rc * bfld.z * bfld.z;
     }
 
-    // Add up energy from all warps
-    tile_ene_E.r  = gpu::warp::reduce_add( tile_ene_E.r );
-    tile_ene_E.th = gpu::warp::reduce_add( tile_ene_E.th );
-    tile_ene_E.z  = gpu::warp::reduce_add( tile_ene_E.z );
-    
-    tile_ene_B.r  = gpu::warp::reduce_add( tile_ene_B.r );
-    tile_ene_B.th = gpu::warp::reduce_add( tile_ene_B.th );
-    tile_ene_B.z  = gpu::warp::reduce_add( tile_ene_B.z );
+    // d_energy layout follows cyl3: (z, r, θ) for E, then (z, r, θ) for B
+    double ene[6] = { tile_ene_E.z, tile_ene_E.r, tile_ene_E.th,
+                      tile_ene_B.z, tile_ene_B.r, tile_ene_B.th };
+    block_add_energy( ene, d_energy );
+}
 
-    if ( gpu::warp::thread_rank() == 0 ) {
-       // d_energy layout follows cyl3: (z, r, θ) for E, then (z, r, θ) for B
-       gpu::device::atomic_fetch_add( &(d_energy[0]), tile_ene_E.z );
-       gpu::device::atomic_fetch_add( &(d_energy[1]), tile_ene_E.r );
-       gpu::device::atomic_fetch_add( &(d_energy[2]), tile_ene_E.th );
-
-       gpu::device::atomic_fetch_add( &(d_energy[3]), tile_ene_B.z );
-       gpu::device::atomic_fetch_add( &(d_energy[4]), tile_ene_B.r );
-       gpu::device::atomic_fetch_add( &(d_energy[5]), tile_ene_B.th );
-    }
+/**
+ * @brief |z|^2 in double precision
+ */
+__device__ inline
+double norm2( complex_t const z ) {
+    return static_cast<double>( z.real() ) * z.real() + static_cast<double>( z.imag() ) * z.imag();
 }
 
 __global__
@@ -1369,34 +1401,19 @@ void get_energy(
         auto efld = tile_E[ j * jstride + i ];
         auto bfld = tile_B[ j * jstride + i ];
 
-        tile_ene_E.r += rc * norm( efld.r );
-        tile_ene_E.th += rm * norm( efld.th );
-        tile_ene_E.z += rm * norm( efld.z );
+        tile_ene_E.r  += rc * norm2( efld.r );
+        tile_ene_E.th += rm * norm2( efld.th );
+        tile_ene_E.z  += rm * norm2( efld.z );
 
-        tile_ene_B.r += rm * norm( bfld.r );
-        tile_ene_B.th += rc * norm( bfld.th );
-        tile_ene_B.z += rc * norm( bfld.z );
+        tile_ene_B.r  += rm * norm2( bfld.r );
+        tile_ene_B.th += rc * norm2( bfld.th );
+        tile_ene_B.z  += rc * norm2( bfld.z );
     }
 
-    // Add up energy from all warps
-    tile_ene_E.r  = gpu::warp::reduce_add( tile_ene_E.r );
-    tile_ene_E.th = gpu::warp::reduce_add( tile_ene_E.th );
-    tile_ene_E.z  = gpu::warp::reduce_add( tile_ene_E.z );
-
-    tile_ene_B.r  = gpu::warp::reduce_add( tile_ene_B.r );
-    tile_ene_B.th = gpu::warp::reduce_add( tile_ene_B.th );
-    tile_ene_B.z  = gpu::warp::reduce_add( tile_ene_B.z );
-
-    if ( gpu::warp::thread_rank() == 0 ) {
-        // d_energy layout follows cyl3: (z, r, θ) for E, then (z, r, θ) for B
-        gpu::device::atomic_fetch_add( &(d_energy[0]), tile_ene_E.z );
-        gpu::device::atomic_fetch_add( &(d_energy[1]), tile_ene_E.r );
-        gpu::device::atomic_fetch_add( &(d_energy[2]), tile_ene_E.th );
-
-        gpu::device::atomic_fetch_add( &(d_energy[3]), tile_ene_B.z );
-        gpu::device::atomic_fetch_add( &(d_energy[4]), tile_ene_B.r );
-        gpu::device::atomic_fetch_add( &(d_energy[5]), tile_ene_B.th );
-    }
+    // d_energy layout follows cyl3: (z, r, θ) for E, then (z, r, θ) for B
+    double ene[6] = { tile_ene_E.z, tile_ene_E.r, tile_ene_E.th,
+                      tile_ene_B.z, tile_ene_B.r, tile_ene_B.th };
+    block_add_energy( ene, d_energy );
 }
 
 } // namespace kernel
@@ -1426,7 +1443,7 @@ void emf::get_energy( cyl_double3 & ene_E, cyl_double3 & ene_B, const int m ) co
     gpu::device::zero( d_energy, 6 );
 
     dim3 grid( ntiles.x, ntiles.y );
-    dim3 block( 1024 );
+    dim3 block( 256 );
 
     if ( m < 0 || m >= nmodes ) {
         util::fatal( "Invalid mode (" + std::to_string(m) + ") requested" );

@@ -83,6 +83,28 @@ class simulation {
     /// @brief number of iterations
     unsigned int iter = 0;
 
+    /// @brief Iteration of the stored energy diagnostic data (-1 if none),
+    ///        see advance( energy )
+    long energy_iter = -1;
+
+    /// @brief Field energy (local, per mode and component) at iteration
+    ///        energy_iter
+    std::vector< cyl_double3 > fld_ene_E, fld_ene_B;
+
+    /**
+     * @brief Stores the field energy of the current fields (energy
+     *        diagnostic), before the particle advance
+     *
+     * @note The particle energy is computed in the particle push, time
+     *       centered at the same time as the fields before the advance
+     */
+    void store_fld_energy() {
+        fld_ene_E.resize( nmodes );
+        fld_ene_B.resize( nmodes );
+        for( int m = 0; m < nmodes; m++ ) emf.get_energy( fld_ene_E[m], fld_ene_B[m], m );
+        energy_iter = iter;
+    }
+
     public:
 
     /// @brief Number of cylindrical modes
@@ -189,9 +211,18 @@ class simulation {
 
     /**
      * @brief Advance simulation 1 iteration
-     * 
+     *
+     * @param energy    (optional) Compute the energy diagnostic for this
+     *                  iteration: the field energy is computed before the
+     *                  field advance, at the same time as the (time
+     *                  centered) particle energy computed in the particle
+     *                  push. Use energy_info() / get_energy() after the
+     *                  advance. Defaults to false.
      */
-    void advance() {
+    void advance( bool const energy = false ) {
+
+        // Field energy (time n) for the energy diagnostic
+        if ( energy ) store_fld_energy();
 
         // Zero global current
         current.zero();
@@ -212,9 +243,14 @@ class simulation {
 
     /**
      * @brief Advance simulation 1 iteration using a moving window
-     * 
+     *
+     * @param energy    (optional) Compute the energy diagnostic for this
+     *                  iteration, see advance(). Defaults to false.
      */
-    void advance_mov_window() {
+    void advance_mov_window( bool const energy = false ) {
+
+        // Field energy (time n) for the energy diagnostic
+        if ( energy ) store_fld_energy();
 
         // Zero global current
         current.zero( );
@@ -248,64 +284,117 @@ class simulation {
     double get_t() const { return iter * double(dt); };
 
     /**
+     * @brief Checks if energy diagnostic data is available, i.e. if the last
+     *        iteration was advanced with advance( true ) (or
+     *        advance_mov_window( true ))
+     *
+     * @return true     Energy data is available
+     */
+    bool has_energy() const {
+        return energy_iter >= 0 && static_cast<unsigned long>( energy_iter ) + 1 == iter;
+    }
+
+    /**
+     * @brief Iteration of the energy diagnostic data (iter - 1, the time
+     *        level of the fields before the last particle advance)
+     *
+     * @return long     Iteration, -1 if no data is available
+     */
+    long get_energy_iter() const { return has_energy() ? energy_iter : -1; }
+
+    /**
+     * @brief Gets the global energy diagnostic data (particle energy per
+     *        species and field energy per mode and component), time
+     *        centered at iteration get_energy_iter()
+     *
+     * @note Requires the last iteration to be advanced with advance( true )
+     *       (or advance_mov_window( true )), calls util::fatal() otherwise
+     * @note Collective operation, must be called by all MPI nodes
+     *
+     * @param part_ene      (out) Particle energy of each species
+     * @param ene_E         (out) Electric field energy (per mode and component)
+     * @param ene_B         (out) Magnetic field energy (per mode and component)
+     */
+    void get_energy( std::vector<double> & part_ene,
+        std::vector< cyl_double3 > & ene_E, std::vector< cyl_double3 > & ene_B ) const {
+        if ( ! has_energy() ) {
+            util::fatal( "simulation::get_energy(): no energy data, the last iteration must be advanced with advance( true )" );
+        }
+
+        part_ene.resize( species.size() );
+        for( size_t i = 0; i < species.size(); i++ ) part_ene[i] = species[i] -> get_energy();
+        if ( part_ene.size() > 0 ) parallel.allreduce( part_ene.data(), part_ene.size(), mpi::sum );
+
+        // MPI does not natively support MPI_SUM for cyl_double3
+        std::vector<double> ene_fld( 6 * nmodes );
+        for( int m = 0; m < nmodes; m++ ) {
+            ene_fld[ 6*m + 0 ] = fld_ene_E[m].z; ene_fld[ 6*m + 1 ] = fld_ene_E[m].r; ene_fld[ 6*m + 2 ] = fld_ene_E[m].th;
+            ene_fld[ 6*m + 3 ] = fld_ene_B[m].z; ene_fld[ 6*m + 4 ] = fld_ene_B[m].r; ene_fld[ 6*m + 5 ] = fld_ene_B[m].th;
+        }
+        parallel.allreduce( ene_fld.data(), ene_fld.size(), mpi::sum );
+
+        ene_E.resize( nmodes );
+        ene_B.resize( nmodes );
+        for( int m = 0; m < nmodes; m++ ) {
+            ene_E[m] = cyl_double3{ ene_fld[ 6*m + 0 ], ene_fld[ 6*m + 1 ], ene_fld[ 6*m + 2 ] };
+            ene_B[m] = cyl_double3{ ene_fld[ 6*m + 3 ], ene_fld[ 6*m + 4 ], ene_fld[ 6*m + 5 ] };
+        }
+    }
+
+    /**
      * @brief Print global energy diagnostic
+     *
+     * @note The energies are time centered at the time level of the fields
+     *       before the last particle advance (n = iter - 1): the last
+     *       iteration must be advanced with advance( true ) (or
+     *       advance_mov_window( true ))
      * @note must be called by all MPI nodes
      */
     void energy_info() const {
-        if ( parallel.root() ) {
-            std::cout << "(*info*) Energy at n = " << iter << ", t = " << iter * double(dt)  << '\n';
-        }
-        
-        double part_ene = 0;
-        for ( auto sp : species ) {
-            double kin = sp->get_energy();
-            parallel.reduce( &kin, 1, mpi::sum );
-            
-            if ( parallel.root() )
-                std::cout << "(*info*) " << sp->name << " = " << kin << '\n';
-
-            part_ene += kin;
-        }
-
-        if ( species.size() > 1 && parallel.root() ) 
-            std::cout << "(*info*) Total particle energy = " << part_ene << '\n';
-
-        if ( parallel.root() )
-            std::cout << "(*info*) EMF energy\n";
-        
-        cyl_double3 ene_E, ene_B, total_E{}, total_B{};
-        for( int i = 0; i < nmodes; i++ ) {
-            emf.get_energy( ene_E, ene_B, i );
-            
-            double ene_fld[6] = {ene_E.z, ene_E.r, ene_E.th, ene_B.z, ene_B.r, ene_B.th};
-            parallel.reduce( ene_fld, 6, mpi::sum );
-
+        if ( ! has_energy() ) {
             if ( parallel.root() ) {
-                std::cout << "(*info*) Mode " << i << '\n'
-                          << "(*info*) Electric field("<< i << ") = " << ene_fld[0] + ene_fld[1] + ene_fld[2] << '\n'
-                          << "(*info*) Magnetic field("<< i << ") = " << ene_fld[3] + ene_fld[4] + ene_fld[5] << '\n';
-
-                total_E.z += ene_fld[0];
-                total_E.r += ene_fld[1];
-                total_E.th += ene_fld[2];
-
-                total_B.z += ene_fld[3];
-                total_B.r += ene_fld[4];
-                total_B.th += ene_fld[5];
+                std::cout << "(*warning*) energy_info(): no energy data at n = " << iter
+                          << ", use advance( true ) in the previous iteration\n";
             }
+            return;
         }
 
-        if ( nmodes > 1 && parallel.root() ) {
-            std::cout << "(*info*) Total (all modes)\n"
-                      << "(*info*) Electric field " << total_E.z + total_E.r + total_E.th << '\n'
-                      << "(*info*) Magnetic field " << total_B.z + total_B.r + total_B.th << '\n';
-        }
+        std::vector<double> part_ene;
+        std::vector< cyl_double3 > ene_E, ene_B;
+        get_energy( part_ene, ene_E, ene_B );
 
         if ( parallel.root() ) {
-            double total = part_ene + 
-                        total_E.z + total_E.r + total_E.th +
-                        total_B.z + total_B.r + total_B.th;
-            std::cout << "(*info*) total = " << total << '\n';
+            std::cout << "(*info*) Energy at n = " << energy_iter << ", t = " << energy_iter * double(dt)  << '\n';
+
+            double total_part = 0;
+            for( size_t i = 0; i < species.size(); i++ ) {
+                std::cout << "(*info*) " << species[i] -> name << " = " << part_ene[i] << '\n';
+                total_part += part_ene[i];
+            }
+
+            if ( species.size() > 1 )
+                std::cout << "(*info*) Total particle energy = " << total_part << '\n';
+
+            std::cout << "(*info*) EMF energy\n";
+
+            double total_E = 0, total_B = 0;
+            for( int m = 0; m < nmodes; m++ ) {
+                double const eE = ene_E[m].z + ene_E[m].r + ene_E[m].th;
+                double const eB = ene_B[m].z + ene_B[m].r + ene_B[m].th;
+                std::cout << "(*info*) Mode " << m << '\n'
+                          << "(*info*) Electric field("<< m << ") = " << eE << '\n'
+                          << "(*info*) Magnetic field("<< m << ") = " << eB << '\n';
+                total_E += eE;
+                total_B += eB;
+            }
+
+            if ( nmodes > 1 ) {
+                std::cout << "(*info*) Total (all modes)\n"
+                          << "(*info*) Electric field " << total_E << '\n'
+                          << "(*info*) Magnetic field " << total_B << '\n';
+            }
+
+            std::cout << "(*info*) total = " << total_part + total_E + total_B << '\n';
         }
     }
 

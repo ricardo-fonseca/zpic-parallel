@@ -808,6 +808,15 @@ public:
     }
 
     /**
+     * @brief Gets the particle data object
+     *
+     * @warning Used for debug / test purposes only
+     *
+     * @return cyl_part::particles&
+     */
+    cyl_part::particles & get_particles() const { return * particles; }
+
+    /**
      * @brief Validates particle data
      * 
      * @details In case of invalid particle data prints out an error message and aborts
