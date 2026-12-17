@@ -24,6 +24,10 @@
  *
  *          The accumulator type is chosen at run time (acc::type), and
  *          converted to a compile time type with acc::dispatch().
+ *
+ * @note For particles with different charges (e.g. q3d) `units()` is called
+ *       with the maximum particle charge q_max (> 0), and each particle adds
+ *       ( q / q_max ) qs * (displacement, weights)
  */
 
 #include "core/gpu.cuh"
@@ -33,7 +37,8 @@ namespace acc {
 /**
  * @brief Accumulator types
  *
- * - fixed64: 64 bit fixed point accumulator (acc::fixed64)
+ * - fixed64: 64 bit fixed point accumulator (acc::fixed64_t, acc::fixed64 by
+ *   default, see dispatch())
  * - fp32: float accumulator (acc::fp32)
  */
 enum class type { fixed64 = 0, fp32 };
@@ -64,6 +69,8 @@ struct fp32 {
  * @brief 64 bit fixed point accumulator, units of |q| 2^-bits, using two
  *        32 bit native atomics (acc::type::fixed64)
  *
+ * @tparam bits_    Number of fractional bits, in [33, 62]
+ *
  * @details Contributions are stored as llrint( value * 2^bits / |q| ). The
  *          low order word (unsigned) is added first; the carry is found from
  *          the value returned by the atomic operation, and added (with the
@@ -80,20 +87,22 @@ struct fp32 {
  *       contributes at most |q| to any value, i.e. at most 2^bits units, so
  *       that adding at most max_np particles cannot overflow.
  */
-struct fixed64 {
+template< int bits_ >
+struct fixed64_t {
     using word = unsigned int;
     static constexpr int planes = 2;
     static constexpr bool sets = true;
 
     /// @brief Number of fractional bits
-    static constexpr int bits = 50;
+    static constexpr int bits = bits_;
+    static_assert( bits >= 33 && bits <= 62, "acc::fixed64_t: bits must be in [33, 62]" );
 
     /**
      * @brief Maximum number of particles accumulated before adding the
      *        values to the global grids
      *
-     * @note 2^(63 - bits) - 1 = 8191 (no overflow), rounded down to a
-     *       multiple of the warp size (8160)
+     * @note 2^(63 - bits) - 1 (no overflow), rounded down to a multiple of
+     *       the warp size, e.g. 8160 for 50 bits
      */
     static constexpr int max_np = ( ( ( 1 << ( 63 - bits ) ) - 1 ) / 32 ) * 32;
 
@@ -115,6 +124,11 @@ struct fixed64 {
         return static_cast<float>( static_cast<double>( v ) * unit );
     }
 };
+
+/**
+ * @brief Default 64 bit fixed point accumulator (50 fractional bits)
+ */
+using fixed64 = fixed64_t<50>;
 
 /**
  * @brief Adds `n` accumulator values (shared memory) to a global float
@@ -158,14 +172,16 @@ template< class T > struct type_tag { using type = T; };
  *           using A = typename decltype(ac)::type;
  *       Templated kernels can then be called as kernel<A>(...)
  *
+ * @tparam Bits Number of fractional bits of the fixed point accumulator
+ *              (type::fixed64), defaults to acc::fixed64::bits
  * @tparam F    Generic lambda function type
  * @param t     Accumulator type
  * @param f     Lambda function that launches the kernel
  */
-template < typename F >
+template < int Bits = fixed64::bits, typename F >
 inline void dispatch( type const t, F && f ) {
     switch( t ) {
-    case type::fixed64: f( type_tag< fixed64 >{} ); break;
+    case type::fixed64: f( type_tag< fixed64_t< Bits > >{} ); break;
     case type::fp32:    f( type_tag< fp32 >{} ); break;
     }
 }
