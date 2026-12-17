@@ -52,15 +52,15 @@ struct run_options {
     int push_block = 0;
     /// @brief Use the fused push / move / deposit kernel (if possible)
     bool fused = true;
-    /// @brief Track the particles leaving their tiles in the move kernels
-    bool track = true;
+    /// @brief Tracking of the particles leaving their tiles in the move kernels
+    q3d::species::exit_track track = q3d::species::default_exit_track;
 
     /// @brief Sets the current deposit and push options of a species
     void set_deposit( q3d::species & sp ) const {
         sp.deposit_type = deposit;
         sp.push_block   = push_block;
         sp.fused_push   = fused;
-        sp.track_tile_exit = track;
+        sp.tile_exit_mode = track;
     }
 
     /// @brief Global number of tiles, using `def` if not set
@@ -208,8 +208,13 @@ void print_info( char const * name, q3d::simulation & sim, int const nmodes, uin
     else if ( nmodes > 2 ) std::cout << "push + move kernels (nmodes > 2)\n";
     else std::cout << "fused kernel, block " << ( ( opt.push_block > 0 ) ? opt.push_block :
         q3d::species::opt_push_block( opt.deposit ) ) << " (if it fits in shared memory)\n";
-    std::cout << "Tile exit        : " << ( opt.track ? "tracked in the move kernels (no reflecting boundaries)" :
-        "bnd_check() in the sort" ) << '\n';
+    std::cout << "Tile exit        : ";
+    switch( opt.track ) {
+        case q3d::species::exit_track::loop:  std::cout << "tracked in the particle loop"; break;
+        case q3d::species::exit_track::after: std::cout << "tracked after the particle loop"; break;
+        default: std::cout << "not tracked (bnd_check() in the sort)";
+    }
+    std::cout << " (always bnd_check() with reflecting boundaries)\n";
     std::cout << "Iterations       : " << imax << " (t = " << imax * double( dt ) << ")\n";
     std::cout << "Diagnostics      : ";
     if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
@@ -384,7 +389,7 @@ void test_pwfa( run_options const & opt ) {
  */
 void cli_help( char * argv0 ) {
     std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-p px,py] [-g nx,ny] [-T tx,ty]\n";
-    std::cerr << "       [-n iter] [-d ndump] [-m mode] [-k block] [-x]\n";
+    std::cerr << "       [-n iter] [-d ndump] [-m mode] [-k block] [-x mode]\n";
     std::cerr << '\n';
     std::cerr << "Options:\n";
     std::cerr << "  -h              Display this message and exit\n";
@@ -410,8 +415,9 @@ void cli_help( char * argv0 ) {
     std::cerr << "                  128, 256, 384 or 512 (default " << q3d::species::opt_push_block( q3d::species::deposit::fixed64 )
               << " for fixed64, " << q3d::species::opt_push_block( q3d::species::deposit::fp32 ) << " for float), or 'split'\n";
     std::cerr << "                  to use separate push and move kernels\n";
-    std::cerr << "  -x              Do not track the particles leaving their tiles in the move\n";
-    std::cerr << "                  kernels (the sort uses bnd_check())\n";
+    std::cerr << "  -x <mode>       Tracking of the particles leaving their tiles in the move\n";
+    std::cerr << "                  kernels: 'off' (the sort uses bnd_check()), 'loop' (inside the\n";
+    std::cerr << "                  particle loop) or 'after' (after the particle loop, default)\n";
     std::cerr << '\n';
     std::cerr << "Available tests: lwfa, pwfa\n";
 }
@@ -443,7 +449,7 @@ int main( int argc, char *argv[] ) {
     std::string test = "lwfa";
     int silent = 0;
     int c;
-    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:m:k:x" ) ) != -1 ) {
+    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:m:k:x:" ) ) != -1 ) {
         bool ok = true;
         switch ( c ) {
         case 't':
@@ -467,7 +473,10 @@ int main( int argc, char *argv[] ) {
             ok = opt.ndump >= 0;
             break;
         case 'x':
-            opt.track = false;
+            if ( std::string( optarg ) == "off" ) opt.track = q3d::species::exit_track::off;
+            else if ( std::string( optarg ) == "loop" ) opt.track = q3d::species::exit_track::loop;
+            else if ( std::string( optarg ) == "after" ) opt.track = q3d::species::exit_track::after;
+            else ok = false;
             break;
         case 'k':
             if ( std::string( optarg ) == "split" ) opt.fused = false;

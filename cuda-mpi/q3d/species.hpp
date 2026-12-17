@@ -295,11 +295,29 @@ public:
     bool fused_push;
 
     /**
-     * @brief Track the particles leaving their tiles in the move / deposit
-     *        kernels (default), if possible (see track_exit()), so that the
-     *        sort can skip bnd_check()
+     * @brief Tracking of the particles leaving their tiles in the move /
+     *        deposit kernels, so that the sort can skip bnd_check()
+     *
+     * - off:   not tracked, tile_sort() uses bnd_check()
+     * - loop:  tracked inside the particle loop
+     * - after: tracked in a second loop over the (new) cell indices after
+     *          the particle loop, in the same kernel
      */
-    bool track_tile_exit;
+    enum class exit_track { off = 0, loop, after };
+
+    /// @brief Default tile exit tracking mode (provisional, to be set from
+    ///        benchmarks)
+    static constexpr exit_track default_exit_track = exit_track::after;
+
+    /**
+     * @brief Tile exit tracking mode (see exit_track), used if possible (see
+     *        track_exit())
+     *
+     * @note LWFA (2 modes, 2048 x 256 cells, A100), loop vs. off: fixed64
+     *       4.33 vs 4.44 GPart/s (fused), 4.31 vs 4.45 (push + move); fp32
+     *       3.63 vs 3.57 (fused), 3.43 vs 3.42 (push + move)
+     */
+    exit_track tile_exit_mode;
 
     /**
      * @brief Block size for the fused push / move / deposit kernel (see
@@ -365,7 +383,7 @@ public:
         deposit_type   = species::deposit::fixed64;
         deposit_max_np = deposit_fixed64_max_np;
         fused_push     = true;
-        track_tile_exit = true;
+        tile_exit_mode = default_exit_track;
         push_block     = 0;
 
         // Nullify pointers to data structures
@@ -612,12 +630,12 @@ public:
      *       cell of the reflected particles after the kernel. Uses the global
      *       boundary conditions, so the result is the same on all nodes.
      *
-     * @return  `true` if track_tile_exit is set and no boundary is
-     *          species::bc::reflecting
+     * @return  `true` if tile_exit_mode is not exit_track::off and no
+     *          boundary is species::bc::reflecting
      */
     bool track_exit() const {
         auto const refl = []( bc::type const t ) { return t == bc::reflecting; };
-        return track_tile_exit &&
+        return tile_exit_mode != exit_track::off &&
             ! ( refl( global_bc.x.lower ) || refl( global_bc.x.upper ) ||
                 refl( global_bc.y.lower ) || refl( global_bc.y.upper ) );
     }

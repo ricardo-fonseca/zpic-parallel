@@ -1580,11 +1580,13 @@ void permute_tiles( cyl_part::particles & part, std::mt19937 & gen ) {
 
 /**
  * @brief Tests the tracking of the particles leaving their tiles in the
- *        move kernels (species::track_tile_exit, see species::track_exit())
+ *        move kernels (species::tile_exit_mode, see species::track_exit())
  *
  * @details Two identical simulations (same random positions, velocities and
  *          fields), one tracking the particles leaving their tiles in the
- *          move kernels and skipping bnd_check() in the sort, the other one
+ *          move kernels (inside the particle loop or after it, see
+ *          species::exit_track) and skipping bnd_check() in the sort, the
+ *          other one
  *          using bnd_check(). Open upper r boundary (particles leaving are
  *          removed), periodic z or moving window (cell shift and injection).
  *          The particles of the reference are randomly permuted inside each
@@ -1608,16 +1610,17 @@ int test_tile_exit() {
     float const dt        = 0.95f * q3d::simulation::courant( 3, dx );
 
     using deposit = q3d::species::deposit;
-    struct te_config { int nmodes; bool fused; deposit dep; bool mw; };
+    using exit_track = q3d::species::exit_track;
+    struct te_config { int nmodes; bool fused; deposit dep; bool mw; exit_track mode; };
     te_config const configs[] = {
-        { 1, true , deposit::fixed64, false },
-        { 1, true , deposit::fp32   , true  },
-        { 2, true , deposit::fixed64, false },
-        { 2, true , deposit::fixed64, true  },
-        { 2, false, deposit::fp32   , false },
-        { 2, false, deposit::fixed64, true  },
-        { 3, true , deposit::fixed64, false },
-        { 3, true , deposit::fixed64, true  },
+        { 1, true , deposit::fixed64, false, exit_track::after },
+        { 1, true , deposit::fp32   , true , exit_track::loop  },
+        { 2, true , deposit::fixed64, false, exit_track::loop  },
+        { 2, true , deposit::fixed64, true , exit_track::after },
+        { 2, false, deposit::fp32   , false, exit_track::after },
+        { 2, false, deposit::fixed64, true , exit_track::loop  },
+        { 3, true , deposit::fixed64, false, exit_track::loop  },
+        { 3, true , deposit::fixed64, true , exit_track::after },
     };
 
     /// @brief Particle data, for comparison
@@ -1675,7 +1678,8 @@ int test_tile_exit() {
                 ts -> elec.fused_push   = c.fused;
                 ts -> elec.deposit_type = c.dep;
             }
-            tb.elec.track_tile_exit = false;
+            ta.elec.tile_exit_mode = c.mode;
+            tb.elec.tile_exit_mode = exit_track::off;
             permute_tiles( tb.elec.get_particles(), tb.gen );
 
             CHECK( ta.elec.track_exit() && ! tb.elec.track_exit(), "track_exit() %d / %d, expected 1 / 0",
@@ -1700,9 +1704,10 @@ int test_tile_exit() {
             uint64_t const np[2] = { ta.elec.global_np( true ), tb.elec.global_np( true ) };
 
             char label[96];
-            snprintf( label, sizeof(label), "nmodes %d, %s, %s, %s, partition %u,%u", c.nmodes,
+            snprintf( label, sizeof(label), "nmodes %d, %s, %s, %s, %s, partition %u,%u", c.nmodes,
                 c.fused ? "fused" : "push + move", ( c.dep == deposit::fixed64 ) ? "fixed64" : "fp32",
-                c.mw ? "moving window" : "periodic z", partition.x, partition.y );
+                c.mw ? "moving window" : "periodic z", ( c.mode == exit_track::loop ) ? "loop" : "after",
+                partition.x, partition.y );
             if ( mpi::root() )
                 printf( "  %s: %lu -> %lu particles (reference %lu)\n", label, (unsigned long) np0,
                     (unsigned long) np[0], (unsigned long) np[1] );
