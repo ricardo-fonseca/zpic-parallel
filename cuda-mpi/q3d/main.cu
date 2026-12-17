@@ -86,54 +86,74 @@ struct run_options {
 };
 
 /**
- * @brief Prints the run time and performance (root only)
- *
- * @param sim       Simulation
- * @param timer     Timer
- */
-void report( q3d::simulation & sim, timer::clock & timer ) {
-    auto const nmove = sim.get_nmove();
-    if ( sim.parallel.root() ) {
-        std::cout << "Simulation complete at i = " << sim.get_iter()
-                  << ", t = " << sim.get_t() << '\n';
-        auto const time = timer.elapsed( timer::units::s );
-        std::cout << "Elapsed time: " << time << " s\n";
-        // The benchmark script reads the value after "Performance:"
-        std::cout << "Performance: " << nmove / time / 1.e9 << " GPart/s\n";
-    }
-}
-
-/**
  * @brief Runs the simulation loop (moving window), with the energy
  *        diagnostic on the first and last iterations, and diagnostics every
- *        `ndump` iterations (included in the timing)
+ *        `ndump` iterations
+ *
+ * @details The plasma enters the box through the moving window, so the
+ *          performance is only measured once the plasma has filled the box:
+ *          the timer starts (and the particle push counter is sampled) at the
+ *          first iteration with t >= `t_fill`, and the pushes before it are
+ *          discounted. For a plasma starting at z_p, the window (moving at c
+ *          from t = 0) is full of plasma at t = z_p. Diagnostics after that point are included in
+ *          the timing. If the run ends before t_fill the whole run is timed.
  *
  * @param sim       Simulation
  * @param imax      Number of iterations
  * @param ndump     Diagnostic interval (0 - none)
+ * @param t_fill    Simulation time at which the plasma fills the box (z_p)
  * @param diag      Diagnostic function
  */
 template< class F >
-void run( q3d::simulation & sim, int const imax, int const ndump, F diag ) {
+void run( q3d::simulation & sim, int const imax, int const ndump, double const t_fill, F diag ) {
 
     timer::clock timer;
     timer.start();
 
+    // Particle pushes and iteration at the start of the timing
+    uint64_t nmove0 = 0;
+    unsigned int n0 = 0;
+    bool timing = false;
+
     while ( sim.get_iter() < static_cast<unsigned int>( imax ) ) {
         unsigned int const n = sim.get_iter();
+        if ( ! timing && sim.get_t() >= t_fill ) {
+            // Particle pushes so far (collective)
+            nmove0 = sim.get_nmove( true );
+            n0 = n;
+            timing = true;
+            timer.start();
+        }
         if ( ndump > 0 && n % ndump == 0 ) diag();
         bool const energy = ( n == 0 || n + 1 == static_cast<unsigned int>( imax ) );
         sim.advance_mov_window( energy );
         if ( n == 0 ) sim.energy_info();
     }
 
+    // The timer uses CUDA events (GPU timeline)
     timer.stop();
+    uint64_t const nmove = sim.get_nmove( true );
 
     if ( ndump > 0 ) diag();
 
     sim.energy_info();
 
-    report( sim, timer );
+    if ( sim.parallel.root() ) {
+        std::cout << "Simulation complete at i = " << sim.get_iter()
+                  << ", t = " << sim.get_t() << '\n';
+        if ( timing ) {
+            std::cout << "Timing from i = " << n0 << " (t = " << n0 * ( sim.get_t() / sim.get_iter() )
+                      << " >= " << t_fill << ", plasma fills the box), "
+                      << sim.get_iter() - n0 << " iterations\n";
+        } else {
+            std::cout << "(*warning*) The run ends before t = " << t_fill
+                      << " (plasma fills the box), timing the whole run\n";
+        }
+        auto const time = timer.elapsed( timer::units::s );
+        std::cout << "Elapsed time: " << time << " s\n";
+        // The benchmark script reads the value after "Performance:"
+        std::cout << "Performance: " << ( nmove - nmove0 ) / time / 1.e9 << " GPart/s\n";
+    }
 }
 
 /**
@@ -167,7 +187,9 @@ void print_info( char const * name, q3d::simulation & sim, int const nmodes, uin
  *          with a moving window and the compensated current filter along z.
  *          The default grid is 1024 x 128 cells (64 x 8 tiles of 16 x 16),
  *          box 20.48 x 12.8, 2 x 2 x 8 particles per cell, dt = 0.9 of the
- *          Courant limit, and the run goes up to t = 4 box.z.
+ *          Courant limit, and the run goes up to t = 4 box.z. The
+ *          performance is measured after the plasma fills the box, t = 20.48
+ *          (= box.z for the default grid, see run()).
  *
  * @note Diagnostics (E and J, modes 0 and 1, and the electron charge) are
  *       saved every `-d ndump` iterations (default none).
@@ -195,7 +217,9 @@ void test_lwfa( run_options const & opt ) {
     // Add electrons
     uint3 const ppc = make_uint3( 2, 2, 8 );
     q3d::species electrons( "electrons", -1.0f, ppc );
-    electrons.set_density( q3d::density::step( coord::cyl::z, 1.0, 20.48 ) );
+    // Plasma starts at z_p, it fills the (moving) box at t = z_p
+    float const z_p = 20.48;
+    electrons.set_density( q3d::density::step( coord::cyl::z, 1.0, z_p ) );
     electrons.push_type = q3d::species::pusher::euler;
     sim.add_species( electrons );
 
@@ -231,7 +255,7 @@ void test_lwfa( run_options const & opt ) {
         }
     };
 
-    run( sim, imax, ndump, diag );
+    run( sim, imax, ndump, z_p, diag );
 }
 
 /**
@@ -242,7 +266,9 @@ void test_lwfa( run_options const & opt ) {
  *          (step profile at z = 40.96), with a moving window. The default grid
  *          is 256 x 256 cells (8 x 8 tiles of 32 x 32), box 25.6 x 25.6, 4 x 4
  *          x 1 particles per cell, dt = 0.9 of the Courant limit, and the run
- *          goes up to t = 5 box.z.
+ *          goes up to t = 5 box.z. The performance is measured after the
+ *          plasma fills the box, t = 40.96 (1.6 box.z for the default grid,
+ *          see run()).
  *
  * @note The initialization is not physically correct (the driver should
  *       have a Gaussian density profile and its initial self fields should be
@@ -280,7 +306,9 @@ void test_pwfa( run_options const & opt ) {
     sim.add_species( beam );
 
     q3d::species plasma( "plasma", -1.0f, ppc );
-    plasma.set_density( q3d::density::step( coord::cyl::z, 1.0, 40.96 ) );
+    // Plasma starts at z_p, it fills the (moving) box at t = z_p
+    float const z_p = 40.96;
+    plasma.set_density( q3d::density::step( coord::cyl::z, 1.0, z_p ) );
     sim.add_species( plasma );
 
     sim.set_moving_window();
@@ -306,7 +334,7 @@ void test_pwfa( run_options const & opt ) {
         sim.current.save( fcomp::cyl::th, 0 );
     };
 
-    run( sim, imax, ndump, diag );
+    run( sim, imax, ndump, z_p, diag );
 }
 
 /**
@@ -329,7 +357,8 @@ void cli_help( char * argv0 ) {
     std::cerr << "  -T <tx,ty>      Tile size (cells). Defaults to '16,16' (lwfa) or '32,32'\n";
     std::cerr << "                  (pwfa); the default number of tiles keeps the default grid\n";
     std::cerr << "  -n <iter>       Number of iterations. Defaults to t = 4 box.z (lwfa) or\n";
-    std::cerr << "                  t = 5 box.z (pwfa)\n";
+    std::cerr << "                  t = 5 box.z (pwfa). The performance is measured once the\n";
+    std::cerr << "                  plasma fills the box: t = 20.48 (lwfa) or 40.96 (pwfa)\n";
     std::cerr << "  -d <ndump>      Diagnostic output interval, 0 disables diagnostics.\n";
     std::cerr << "                  Defaults to 0\n";
     std::cerr << '\n';
