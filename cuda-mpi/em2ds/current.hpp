@@ -16,8 +16,21 @@ class current {
     using complex_t = util::complex64;
 
     enum class quantity { j = 0, fj };
+    /**
+     * @brief Boundary conditions
+     *
+     * - periodic: the only option inside a simulation (the spectral field
+     *   solve is periodic, em2ds::emf requires a periodic partition)
+     * - none: guard cell values beyond the (non-periodic) global edges are
+     *   dropped (standalone objects on non-periodic partitions)
+     *
+     * @note There are no reflecting (pec / pmc) boundaries: they require
+     *       even / odd transforms in the field solver. Reflecting particle
+     *       boundaries (species::bc::reflecting) only fold the particles;
+     *       their current / charge is still added periodically.
+     */
     struct bc {
-        enum type { none = 0, periodic, reflecting };
+        enum type { none = 0, periodic };
     };
     using bc_type = bounds_2d<bc::type>;
 
@@ -46,12 +59,6 @@ class current {
      *       plan (see destructor)
      */
     grid::fft::r2c_plan * fft_forward = nullptr;
-
-    /**
-     * @brief Process boundary conditions
-     * 
-     */
-    void process_bc();
 
     /**
      * @brief Validate boundary conditions against the parallel partition
@@ -96,15 +103,6 @@ class current {
 
         if ( ! part.periodic.y && test_bc.y.lower == current::bc::periodic ) {
             util::fatal( "Periodic y boundaries require a periodic y parallel partition.");
-        }
-
-        // Issue warning for reflecting boundaries
-        if ( mpi::root() ) {
-            if ( test_bc.x.lower == current::bc::reflecting || test_bc.x.upper == current::bc::reflecting ||
-                 test_bc.y.lower == current::bc::reflecting || test_bc.y.upper == current::bc::reflecting ) {
-                std::cout << "(*warning*) Reflecting current bc only fold guard cell current,"
-                             " the spectral field solve remains periodic\n";
-            }
         }
     }
 

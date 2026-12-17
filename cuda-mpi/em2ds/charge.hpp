@@ -15,8 +15,21 @@ class charge {
 
     enum class quantity  { rho = 0, frho };
 
+    /**
+     * @brief Boundary conditions
+     *
+     * - periodic: the only option inside a simulation (the spectral field
+     *   solve is periodic, em2ds::emf requires a periodic partition)
+     * - none: guard cell values beyond the (non-periodic) global edges are
+     *   dropped (standalone objects on non-periodic partitions)
+     *
+     * @note There are no reflecting (pec / pmc) boundaries: they require
+     *       even / odd transforms in the field solver. Reflecting particle
+     *       boundaries (species::bc::reflecting) only fold the particles;
+     *       their current / charge is still added periodically.
+     */
     struct bc {
-        enum type { none = 0, periodic, reflecting };
+        enum type { none = 0, periodic };
     };
     using bc_type = bounds_2d<bc::type>;
 
@@ -45,12 +58,6 @@ class charge {
      *       plan (see destructor)
      */
     grid::fft::r2c_plan  * fft_forward;
-
-    /**
-     * @brief Process boundary conditions
-     * 
-     */
-    void process_bc();
 
     /**
      * @brief Validate boundary conditions against the parallel partition
@@ -232,15 +239,6 @@ class charge {
         if ( ! part.on_edge( coord::cart2d::x, edge::upper ) ) local_bc.x.upper = charge::bc::none;
         if ( ! part.on_edge( coord::cart2d::y, edge::lower ) ) local_bc.y.lower = charge::bc::none;
         if ( ! part.on_edge( coord::cart2d::y, edge::upper ) ) local_bc.y.upper = charge::bc::none;
-
-        // Issue warning for reflecting boundaries
-        if ( mpi::root() ) {
-            if ( global_bc.x.lower == charge::bc::reflecting || global_bc.x.upper == charge::bc::reflecting ||
-                 global_bc.y.lower == charge::bc::reflecting || global_bc.y.upper == charge::bc::reflecting ) {
-                std::cout << "(*warning*) Reflecting charge boundaries only fold guard cell charge,"
-                             " the spectral field solve remains periodic\n";
-            }
-        }
     }
 
     /**
