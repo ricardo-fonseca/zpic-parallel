@@ -23,7 +23,8 @@
 #include <random>
 #include <array>
 #include <type_traits>
-#include <algorithm>
+#include <tuple>
+#include <cstring>
 
 #include "core/gpu.cuh"
 #include "parallel/mpi.hpp"
@@ -486,6 +487,31 @@ double max_diff( std::vector<hcomplex> const & a, std::vector<hcomplex> const & 
 }
 
 /**
+ * @brief Pseudo-random value in [0,1) from the particle state (global cell,
+ *        position, angle), independent of the particle order
+ *
+ * @param p     Particle
+ * @param seed  Seed
+ * @param k     Value index (different values for the same particle)
+ * @return      Pseudo-random value in [0,1)
+ */
+inline double part_rand( host_part const & p, uint64_t const seed, int const k ) {
+    // splitmix64 finalizer
+    auto mix64 = []( uint64_t z ) {
+        z += 0x9E3779B97F4A7C15ull;
+        z = ( z ^ ( z >> 30 ) ) * 0xBF58476D1CE4E5B9ull;
+        z = ( z ^ ( z >> 27 ) ) * 0x94D049BB133111EBull;
+        return z ^ ( z >> 31 );
+    };
+    auto bits = []( float const f ) { uint32_t b; std::memcpy( &b, &f, sizeof(b) ); return uint64_t( b ); };
+    uint64_t h = mix64( seed * 64 + k );
+    h = mix64( h ^ ( uint64_t( uint32_t( p.cell[0] ) ) | ( uint64_t( uint32_t( p.cell[1] ) ) << 32 ) ) );
+    h = mix64( h ^ ( bits( p.x.x )  | ( bits( p.x.y )  << 32 ) ) );
+    h = mix64( h ^ ( bits( p.th.x ) | ( bits( p.th.y ) << 32 ) ) );
+    return ( h >> 11 ) * 0x1.0p-53;
+}
+
+/**
  * @brief Creates a simulation with a single electron species (z periodic,
  *        reflecting upper r wall) with randomized particle positions and
  *        velocities, for the deposit / push tests
@@ -499,14 +525,22 @@ struct test_setup {
     q3d::species elec;
     std::mt19937 gen;
 
+    /**
+     * @param reflecting    Reflecting upper r boundary (otherwise open)
+     * @param mov_window    Use a moving window (otherwise z is periodic)
+     */
     test_setup( int const nmodes, uint2 const ntiles, uint2 const tile_dims, float2 const box,
-        float const dt, uint2 const partition, uint3 const ppc, float const umax ) :
-        sim( nmodes, ntiles, tile_dims, box, dt, partition, 1 ),
+        float const dt, uint2 const partition, uint3 const ppc, float const umax,
+        bool const reflecting = true, bool const mov_window = false ) :
+        sim( nmodes, ntiles, tile_dims, box, dt, partition, mov_window ? 0 : 1 ),
         elec( "electrons", -1.0f, ppc ),
         gen( 1234 + mpi::rank() )
     {
-        auto sbc = elec.get_bc(); sbc.y.upper = q3d::species::bc::reflecting; elec.set_bc( sbc );
+        if ( reflecting ) {
+            auto sbc = elec.get_bc(); sbc.y.upper = q3d::species::bc::reflecting; elec.set_bc( sbc );
+        }
         sim.add_species( elec );
+        if ( mov_window ) sim.set_moving_window();
 
         for( int k = 0; k < 3; k++ ) {
             random_u( umax );
@@ -515,18 +549,26 @@ struct test_setup {
         random_u( umax );
     }
 
+    /// @brief Number of random_u() calls (varies the random values)
+    uint64_t nrand = 0;
+
     /**
-     * @brief Sets random velocities, u_i in [-umax, umax]; 1 in 8 particles
-     *        have no transverse motion and 1 in 16 do not move
+     * @brief Sets random velocities, u_i in [-umax, umax]; ~1 in 8 particles
+     *        have no transverse motion and ~1 in 16 do not move
+     *
+     * @note The random values are a function of the particle state (see
+     *       part_rand()), not of the particle order in the buffer, which
+     *       depends on the (non deterministic) order of the global atomics
+     *       in the particle sort on the GPU. Identical particle sets get
+     *       identical velocities.
      */
     void random_u( float const umax ) {
-        std::uniform_real_distribution<float> U( -umax, umax );
-        int k = 0;
-        set_u( elec.get_particles(), [&]( host_part const & ) {
-            float3 u = make_float3( U(gen), U(gen), U(gen) );
-            if ( k % 8 == 3 ) { u.x = u.y = 0; }
-            if ( k % 16 == 5 ) { u = make_float3( 0, 0, 0 ); }
-            k++;
+        uint64_t const seed = ++nrand;
+        set_u( elec.get_particles(), [&]( host_part const & p ) {
+            auto U = [&]( int const k ) { return float( umax * ( 2 * part_rand( p, seed, k ) - 1 ) ); };
+            float3 u = make_float3( U(0), U(1), U(2) );
+            if ( part_rand( p, seed, 3 ) < 1.0 / 8  ) { u.x = u.y = 0; }
+            if ( part_rand( p, seed, 4 ) < 1.0 / 16 ) { u = make_float3( 0, 0, 0 ); }
             return u;
         });
     }
@@ -1505,6 +1547,183 @@ int test_moving_window() {
     return test_result( __func__, nconfig );
 }
 
+/**
+ * @brief Randomly permutes the particles inside each local tile
+ *
+ * @note Used to test that a result does not depend on the particle order
+ *       inside the tiles (which is not deterministic on the GPU)
+ */
+void permute_tiles( cyl_part::particles & part, std::mt19937 & gen ) {
+    auto v = part.view();
+    uint2 const nt = part.get_local_ntiles();
+    int const nlt  = nt.x * nt.y;
+    std::vector<int> np( nlt ), off( nlt );
+    gpu::device::memcpy_tohost( np.data(), v.tile_np, nlt );
+    gpu::device::memcpy_tohost( off.data(), v.tile_offset, nlt );
+    size_t size = 0;
+    for( int t = 0; t < nlt; t++ ) size = std::max<size_t>( size, off[t] + np[t] );
+    if ( size == 0 ) return;
+
+    std::vector<int> perm( size );
+    for( size_t i = 0; i < size; i++ ) perm[i] = i;
+    for( int t = 0; t < nlt; t++ ) std::shuffle( perm.begin() + off[t], perm.begin() + off[t] + np[t], gen );
+
+    auto apply = [&]( auto * d ) {
+        using T = std::remove_pointer_t< decltype( d ) >;
+        std::vector<T> a( size ), b( size );
+        gpu::device::memcpy_tohost( a.data(), d, size );
+        for( size_t i = 0; i < size; i++ ) b[i] = a[ perm[i] ];
+        gpu::device::memcpy_todevice( d, b.data(), size );
+    };
+    apply( v.ix ); apply( v.x ); apply( v.u ); apply( v.th ); apply( v.q );
+}
+
+/**
+ * @brief Tests the tracking of the particles leaving their tiles in the
+ *        move kernels (species::track_tile_exit, see species::track_exit())
+ *
+ * @details Two identical simulations (same random positions, velocities and
+ *          fields), one tracking the particles leaving their tiles in the
+ *          move kernels and skipping bnd_check() in the sort, the other one
+ *          using bnd_check(). Open upper r boundary (particles leaving are
+ *          removed), periodic z or moving window (cell shift and injection).
+ *          The particles of the reference are randomly permuted inside each
+ *          tile, as the particle order is not deterministic on the GPU.
+ *          After a few iterations (species::advance() /
+ *          advance_mov_window(), the fields are not advanced) the particles
+ *          of each tile must be the same (in any order) and inside their
+ *          tile. 1 mode (fused kernel), 2 modes (fused, and push + move with
+ *          move_deposit_1) and 3 modes (deposit_m + move_deposit_0), fixed64
+ *          and fp32. Also checks that track_exit() is false with a
+ *          reflecting boundary.
+ */
+int test_tile_exit() {
+    test_header( __func__ );
+
+    uint2 const tile_dims = make_uint2( 16, 16 );
+    uint2 const ntiles    = make_uint2( 4, 2 );
+    uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const dx       = make_float2( 0.25f, 0.2f );
+    float2 const box      = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+    float const dt        = 0.95f * q3d::simulation::courant( 3, dx );
+
+    using deposit = q3d::species::deposit;
+    struct te_config { int nmodes; bool fused; deposit dep; bool mw; };
+    te_config const configs[] = {
+        { 1, true , deposit::fixed64, false },
+        { 1, true , deposit::fp32   , true  },
+        { 2, true , deposit::fixed64, false },
+        { 2, true , deposit::fixed64, true  },
+        { 2, false, deposit::fp32   , false },
+        { 2, false, deposit::fixed64, true  },
+        { 3, true , deposit::fixed64, false },
+        { 3, true , deposit::fixed64, true  },
+    };
+
+    /// @brief Particle data, for comparison
+    using pdata = std::tuple< int, int, float, float, float, float, float, float, float, float >;
+
+    // Particles of each local tile (sorted), number of particles outside
+    // their tile
+    auto tile_particles = [&]( q3d::species & sp, int & nbad ) {
+        auto & part = sp.get_particles();
+        std::vector<int> np, off;
+        auto hp = host_particles( part, np, off );
+        std::vector< std::vector< pdata > > r( np.size() );
+        for( auto const & p : hp ) {
+            r[ p.tile ].push_back( pdata{ p.cell[0], p.cell[1], p.x.x, p.x.y, p.u.x, p.u.y, p.u.z,
+                p.th.x, p.th.y, p.q } );
+            if ( p.lix.x < 0 || p.lix.x >= (int) tile_dims.x || p.lix.y < 0 || p.lix.y >= (int) tile_dims.y ) nbad++;
+        }
+        for( auto & t : r ) std::sort( t.begin(), t.end() );
+        return r;
+    };
+
+    // Compares the particles of each tile: same number of particles and same
+    // cells, same values to roundoff (the tracked and untracked kernels are
+    // different template instances, which the compiler may optimize
+    // differently)
+    auto same = []( std::vector< std::vector< pdata > > const & a, std::vector< std::vector< pdata > > const & b ) {
+        if ( a.size() != b.size() ) return false;
+        auto close = []( float const x, float const y ) { return std::abs( x - y ) <= 1e-5f * ( 1 + std::abs( x ) ); };
+        for( size_t t = 0; t < a.size(); t++ ) {
+            if ( a[t].size() != b[t].size() ) return false;
+            for( size_t i = 0; i < a[t].size(); i++ ) {
+                auto const & p = a[t][i]; auto const & q = b[t][i];
+                if ( std::get<0>(p) != std::get<0>(q) || std::get<1>(p) != std::get<1>(q) ) return false;
+                if ( ! ( close( std::get<2>(p), std::get<2>(q) ) && close( std::get<3>(p), std::get<3>(q) ) &&
+                         close( std::get<4>(p), std::get<4>(q) ) && close( std::get<5>(p), std::get<5>(q) ) &&
+                         close( std::get<6>(p), std::get<6>(q) ) && close( std::get<7>(p), std::get<7>(q) ) &&
+                         close( std::get<8>(p), std::get<8>(q) ) && close( std::get<9>(p), std::get<9>(q) ) ) ) return false;
+            }
+        }
+        return true;
+    };
+
+    int nconfig = 0;
+    for( auto const & c : configs ) {
+        nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
+            uint3 const ppc = make_uint3( 2, 2, 2 * c.nmodes - 1 );
+            test_setup ta( c.nmodes, ntiles, tile_dims, box, dt, partition, ppc, 2.0f, false, c.mw );
+            test_setup tb( c.nmodes, ntiles, tile_dims, box, dt, partition, ppc, 2.0f, false, c.mw );
+
+            std::vector< std::vector<hcyl3> > Eh, Bh;
+            random_fields( ta, c.nmodes, Eh, Bh );
+            random_fields( tb, c.nmodes, Eh, Bh );
+
+            for( auto * ts : { &ta, &tb } ) {
+                ts -> elec.fused_push   = c.fused;
+                ts -> elec.deposit_type = c.dep;
+            }
+            tb.elec.track_tile_exit = false;
+            permute_tiles( tb.elec.get_particles(), tb.gen );
+
+            CHECK( ta.elec.track_exit() && ! tb.elec.track_exit(), "track_exit() %d / %d, expected 1 / 0",
+                ta.elec.track_exit(), tb.elec.track_exit() );
+
+            uint64_t const np0 = ta.elec.global_np( true );
+            {
+                int nbad0 = 0;
+                CHECK( tile_particles( ta.elec, nbad0 ) == tile_particles( tb.elec, nbad0 ),
+                    "initial particles differ (nmodes %d), the test setup is not deterministic", c.nmodes );
+            }
+            for( int i = 0; i < 4; i++ ) {
+                for( auto * ts : { &ta, &tb } ) {
+                    if ( c.mw ) ts -> elec.advance_mov_window( ts -> sim.emf, ts -> sim.current );
+                    else        ts -> elec.advance( ts -> sim.emf, ts -> sim.current );
+                }
+            }
+
+            int nbad = 0;
+            auto const ra = tile_particles( ta.elec, nbad );
+            auto const rb = tile_particles( tb.elec, nbad );
+            uint64_t const np[2] = { ta.elec.global_np( true ), tb.elec.global_np( true ) };
+
+            char label[96];
+            snprintf( label, sizeof(label), "nmodes %d, %s, %s, %s, partition %u,%u", c.nmodes,
+                c.fused ? "fused" : "push + move", ( c.dep == deposit::fixed64 ) ? "fixed64" : "fp32",
+                c.mw ? "moving window" : "periodic z", partition.x, partition.y );
+            if ( mpi::root() )
+                printf( "  %s: %lu -> %lu particles (reference %lu)\n", label, (unsigned long) np0,
+                    (unsigned long) np[0], (unsigned long) np[1] );
+
+            CHECK( same( ra, rb ), "%s: particles differ from reference (bnd_check())", label );
+            CHECK( nbad == 0, "%s: %d particles outside their tile", label, nbad );
+            CHECK( np[0] == np[1], "%s: %lu particles, reference %lu", label,
+                (unsigned long) np[0], (unsigned long) np[1] );
+            CHECK( np[0] != np0, "%s: no particles left the domain", label );
+        });
+    }
+
+    // Reflecting boundaries cannot be tracked
+    nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
+        test_setup ts( 1, ntiles, tile_dims, box, dt, partition, make_uint3( 1, 2, 1 ), 0.0f, true, false );
+        CHECK( ! ts.elec.track_exit(), "track_exit() true with a reflecting boundary" );
+    });
+
+    return test_result( __func__, nconfig );
+}
+
 int main( int argc, char *argv[] ) {
 
     // Initialize the MPI environment
@@ -1520,6 +1739,7 @@ int main( int argc, char *argv[] ) {
     errors += test_push();
     errors += test_push_move();
     errors += test_moving_window();
+    errors += test_tile_exit();
     errors += test_energy();
 
     if ( mpi::root() ) {

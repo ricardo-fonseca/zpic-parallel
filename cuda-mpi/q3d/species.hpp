@@ -295,6 +295,13 @@ public:
     bool fused_push;
 
     /**
+     * @brief Track the particles leaving their tiles in the move / deposit
+     *        kernels (default), if possible (see track_exit()), so that the
+     *        sort can skip bnd_check()
+     */
+    bool track_tile_exit;
+
+    /**
      * @brief Block size for the fused push / move / deposit kernel (see
      *        push_move()): 128, 256, 384 or 512, or 0 (default) to use
      *        opt_push_block( deposit_type )
@@ -358,6 +365,7 @@ public:
         deposit_type   = species::deposit::fixed64;
         deposit_max_np = deposit_fixed64_max_np;
         fused_push     = true;
+        track_tile_exit = true;
         push_block     = 0;
 
         // Nullify pointers to data structures
@@ -584,10 +592,35 @@ public:
     /**
      * @brief Move particles (advance positions) and deposit current/charge
      * 
+     * @note If track_exit() is true the kernel also tracks the particles
+     *       leaving their tiles (part2d::tile_exit), and the following
+     *       tile_sort() must be called with `bnd_checked = true`, i.e. with
+     *       the return value of this function
+     *
      * @param current   Electric current density
      * @param shift     (optional) Cell index shift applied after the move
+     * @return          `true` if the particles leaving their tiles were tracked
      */
-    void move( cyl_modes::tiled_cyl3<float> & current, int2 const shift = make_int2(0,0) );
+    bool move( cyl_modes::tiled_cyl3<float> & current, int2 const shift = make_int2(0,0) );
+
+    /**
+     * @brief Checks if move() / push_move() track the particles leaving
+     *        their tiles (part2d::tile_exit), so that tile_sort() can skip
+     *        bnd_check()
+     *
+     * @note Not possible with reflecting boundaries: process_bc() changes the
+     *       cell of the reflected particles after the kernel. Uses the global
+     *       boundary conditions, so the result is the same on all nodes.
+     *
+     * @return  `true` if track_tile_exit is set and no boundary is
+     *          species::bc::reflecting
+     */
+    bool track_exit() const {
+        auto const refl = []( bc::type const t ) { return t == bc::reflecting; };
+        return track_tile_exit &&
+            ! ( refl( global_bc.x.lower ) || refl( global_bc.x.upper ) ||
+                refl( global_bc.y.lower ) || refl( global_bc.y.upper ) );
+    }
 
     /**
      * @brief Move particles (advance positions) without depositing current
@@ -610,12 +643,17 @@ public:
      * @brief Advance particle momenta, move particles and deposit current
      *        (fused kernel if possible, see use_fused())
      *
+     * @note If track_exit() is true the kernel also tracks the particles
+     *       leaving their tiles, and the following tile_sort() must be
+     *       called with `bnd_checked = true` (the return value)
+     *
      * @param E         Electric field
      * @param B         Magnetic field
      * @param J         Electric current density
      * @param shift     (optional) Cell index shift applied after the move
+     * @return          `true` if the particles leaving their tiles were tracked
      */
-    void push_move( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3<float> & B,
+    bool push_move( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3<float> & B,
         cyl_modes::tiled_cyl3<float> & J, int2 const shift = make_int2(0,0) );
 
     /**
@@ -653,13 +691,13 @@ public:
     virtual void advance( current &current ) {
 
         // Advance positions and deposit current
-        move( * current.J );
+        bool const checked = move( * current.J );
 
         // Process physical boundary conditions
         process_bc();
 
         // Sort particles according to tile
-        particles -> tile_sort( *tmp, *sort );
+        particles -> tile_sort( *tmp, *sort, nullptr, checked );
 
         // Increase internal iteration number
         iter++;
@@ -679,13 +717,13 @@ public:
     virtual void advance( emf const &emf, current &current ){
 
         // Advance momenta, positions and deposit current
-        push_move( * emf.E, * emf.B, * current.J );
+        bool const checked = push_move( * emf.E, * emf.B, * current.J );
 
         // Process physical boundary conditions
         process_bc();
 
         // Sort particles according to tile
-        particles -> tile_sort( *tmp, *sort );
+        particles -> tile_sort( *tmp, *sort, nullptr, checked );
 
         // Increase internal iteration number
         iter++;
@@ -711,7 +749,7 @@ public:
 
         if ( mov_window.needs_move((iter+1) * dt ) ) {
             // Advance momenta, positions, deposit current and shift particles
-            push_move( * emf.E, * emf.B, * current.J, make_int2(-1,0) );
+            bool const checked = push_move( * emf.E, * emf.B, * current.J, make_int2(-1,0) );
 
             // Process boundary conditions
             process_bc();
@@ -732,23 +770,23 @@ public:
                 np_inject( range, np_inj );
 
                 // Sort particles over tiles, leaving room for new particles to be injected
-                particles -> tile_sort( *tmp, *sort, np_inj );
+                particles -> tile_sort( *tmp, *sort, np_inj, checked );
 
                 // Inject new particles
                 inject( range );
             } else {
-                particles -> tile_sort( *tmp, *sort );
+                particles -> tile_sort( *tmp, *sort, nullptr, checked );
             }
 
         } else {
             // Advance momenta, positions and deposit current
-            push_move( * emf.E, * emf.B, * current.J );
+            bool const checked = push_move( * emf.E, * emf.B, * current.J );
 
             // Process physical boundary conditions
             process_bc();
 
             // Sort particles according to tile
-            particles -> tile_sort( *tmp, *sort );
+            particles -> tile_sort( *tmp, *sort, nullptr, checked );
         }
 
         // Increase internal iteration number
