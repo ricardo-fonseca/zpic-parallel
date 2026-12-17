@@ -536,6 +536,80 @@ struct test_setup {
 // -----------------------------------------------------------------------------
 
 /**
+ * @brief Tests the particle charge bound used by the fixed64 current
+ *        accumulator, |q| < species::get_q_max()
+ *
+ * @details Electrons (m_q < 0) and positrons (m_q > 0) with n0 = 2.5, ppc
+ *          along r from 2 to 5 (odd / even, different axial cell
+ *          corrections), uniform density (density::uniform) and a z step
+ *          (density::step, mask injection) with a moving window, so that
+ *          particles are also injected at the upper z edge as the window
+ *          moves. The particles move with random velocities (reflecting
+ *          upper r wall). Checks that max |q| < q_max, and that the bound is
+ *          tight (max |q| > 0.9 q_max).
+ */
+int test_q_max() {
+    test_header( __func__ );
+
+    int const nmodes      = 2;
+    uint2 const tile_dims = make_uint2( 16, 16 );
+    uint2 const ntiles    = make_uint2( 4, 2 );
+    uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const dx       = make_float2( 0.25f, 0.2f );
+    float2 const box      = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+    float const dt        = 0.95f * q3d::simulation::courant( nmodes, dx );
+
+    int nconfig = 0;
+    for( unsigned ppcr = 2; ppcr <= 5; ppcr++ ) {
+        for( int mw = 0; mw < 2; mw++ ) {
+            for( float const m_q : { -1.0f, 1.0f } ) {
+                nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
+                    q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition, mw ? 0 : 1 );
+                    q3d::species sp( "species", m_q, make_uint3( 2, ppcr, 3 ) );
+                    if ( mw ) sp.set_density( q3d::density::step( coord::cyl::z, 2.5, 0.5 * box.x ) );
+                    else      sp.set_density( q3d::density::uniform( 2.5 ) );
+                    auto sbc = sp.get_bc(); sbc.y.upper = q3d::species::bc::reflecting; sp.set_bc( sbc );
+                    auto ebc = sim.emf.get_bc(); ebc.y.upper = q3d::emf::bc::pec; sim.emf.set_bc( ebc );
+                    auto cbc = sim.current.get_bc(); cbc.y.upper = q3d::current::bc::pec; sim.current.set_bc( cbc );
+                    sim.add_species( sp );
+                    if ( mw ) sim.set_moving_window();
+
+                    std::mt19937 gen( 4321 + mpi::rank() );
+                    std::uniform_real_distribution<float> U( -0.5, 0.5 );
+                    set_u( sp.get_particles(), [&]( host_part const & ) { return make_float3( U(gen), U(gen), U(gen) ); } );
+
+                    // With the moving window, run until the plasma fills the box
+                    int const niter = mw ? std::ceil( 0.5 * box.x / dt ) + 2 : 20;
+                    for( int i = 0; i < niter; i++ ) sim.advance();
+
+                    std::vector<int> np, off;
+                    auto hp = host_particles( sp.get_particles(), np, off );
+                    double qmax = 0;
+                    bool sign_ok = true;
+                    for( auto const & p : hp ) {
+                        qmax = std::max( qmax, (double) std::abs( p.q ) );
+                        sign_ok = sign_ok && ( p.q * m_q > 0 );
+                    }
+                    MPI_Allreduce( MPI_IN_PLACE, &qmax, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+                    uint64_t const total = sp.global_np( true );
+
+                    double const bound = sp.get_q_max();
+                    if ( mpi::root() && partition.x == 1 && partition.y == 1 )
+                        printf( "  ppc.r %u, %s, m_q %+g: %lu particles, max |q| / q_max = %.4f\n", ppcr,
+                            mw ? "step + moving window" : "uniform", m_q, (unsigned long) total, qmax / bound );
+                    CHECK( sign_ok, "particle charge with the wrong sign" );
+                    CHECK( qmax < bound, "max |q| = %g >= q_max = %g (ppc.r %u, mw %d)", qmax, bound, ppcr, mw );
+                    CHECK( qmax > 0.9 * bound, "max |q| = %g much smaller than q_max = %g", qmax, bound );
+                    CHECK( total > 0, "no particles" );
+                });
+            }
+        }
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
  * @brief Tests the energy diagnostic (simulation::advance( true ),
  *        simulation::get_energy())
  *
@@ -700,6 +774,10 @@ int test_energy() {
  *            charge conservation). The host deposit itself must satisfy the
  *            continuity equation to roundoff.
  *
+ *          Both accumulators are tested (deposit::fixed64 and deposit::fp32),
+ *          and fixed64 also with small particle sets (deposit_max_np = 37),
+ *          so that each block processes several sets.
+ *
  * @note The differences are relative to the maximum |J| of the mode. With
  *       float positions the absolute roundoff of the trajectory grows with r
  *       (~2e-6 cells at r = 32 cells for J_r)
@@ -717,12 +795,23 @@ int test_deposit() {
     // Host grid rows (raw values extend beyond the domain)
     int const y0 = -2, y1 = gdims.y + 3;
 
+    /// @brief Accumulator configurations: type, max. particles per set
+    struct dep_config { q3d::species::deposit type; int max_np; char const * name; };
+    dep_config const dep_configs[] = {
+        { q3d::species::deposit::fixed64, q3d::species::deposit_fixed64_max_np, "fixed64" },
+        { q3d::species::deposit::fixed64, 37, "fixed64, 37 part./set" },
+        { q3d::species::deposit::fp32, 0, "fp32" }
+    };
+
     int nconfig = 0;
+    for( auto const & dc : dep_configs ) {
     for( int nmodes = 1; nmodes <= 3; nmodes++ ) {
         nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
 
             test_setup ts( nmodes, ntiles, tile_dims, box, dt, partition, make_uint3( 2, 2, 2 * nmodes - 1 ), 2.0f );
             auto & part = ts.elec.get_particles();
+            ts.elec.deposit_type = dc.type;
+            if ( dc.max_np > 0 ) ts.elec.deposit_max_np = dc.max_np;
 
             std::vector<int> np, off;
             auto p0 = host_particles( part, np, off );
@@ -784,22 +873,23 @@ int test_deposit() {
                 double const jth = max_abs( Jref.th ) / jmax;
 
                 if ( mpi::root() ) {
-                    printf( "  nmodes %d, partition %u,%u, m = %d: continuity %.1e (host %.1e), J - Jref: z %.1e, r %.1e, θ %.1e (max. J_θ %.1e)\n",
-                        nmodes, partition.x, partition.y, m, res, res_ref, dz, dr, dth, jth );
+                    printf( "  %s, nmodes %d, partition %u,%u, m = %d: continuity %.1e (host %.1e), J - Jref: z %.1e, r %.1e, θ %.1e (max. J_θ %.1e)\n",
+                        dc.name, nmodes, partition.x, partition.y, m, res, res_ref, dz, dr, dth, jth );
                 }
 
-                CHECK( res < 1e-6, "nmodes %d, m %d: continuity equation residual %g", nmodes, m, res );
+                CHECK( res < 1e-6, "%s, nmodes %d, m %d: continuity equation residual %g", dc.name, nmodes, m, res );
                 CHECK( res_ref < 1e-10, "nmodes %d, m %d: host deposit continuity residual %g", nmodes, m, res_ref );
                 CHECK( dz < 1e-5 && dr < 1e-5 && dth < 1e-5,
-                    "nmodes %d, m %d: deposit differs from host deposit (z %g, r %g, θ %g)", nmodes, m, dz, dr, dth );
+                    "%s, nmodes %d, m %d: deposit differs from host deposit (z %g, r %g, θ %g)", dc.name, nmodes, m, dz, dr, dth );
                 CHECK( jth > 1e-2, "nmodes %d, m %d: J_θ too small (%g)", nmodes, m, jth );
             }
 
-            if ( mpi::root() && nmodes == 1 )
+            if ( mpi::root() && nmodes == 1 && &dc == &dep_configs[0] )
                 printf( "  cell crossings: z %ld, r %ld, z and r %ld\n", ncross[0], ncross[1], ncross[2] );
             CHECK( ncross[0] > 100 && ncross[1] > 100 && ncross[2] > 100, "too few cell crossings (%ld, %ld, %ld)",
                 ncross[0], ncross[1], ncross[2] );
         });
+    }
     }
 
     return test_result( __func__, nconfig );
@@ -1131,6 +1221,7 @@ int main( int argc, char *argv[] ) {
 
     int errors = 0;
     errors += test_deposit();
+    errors += test_q_max();
     errors += test_charge();
     errors += test_push();
     errors += test_energy();

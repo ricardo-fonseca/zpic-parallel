@@ -45,6 +45,11 @@ struct run_options {
     int imax = 0;
     /// @brief Diagnostic output interval (-1 - test default, 0 - none)
     int ndump = -1;
+    /// @brief Current accumulation in the move / deposit kernels
+    q3d::species::deposit deposit = q3d::species::deposit::fixed64;
+
+    /// @brief Sets the current deposit options of a species
+    void set_deposit( q3d::species & sp ) const { sp.deposit_type = deposit; }
 
     /// @brief Global number of tiles, using `def` if not set
     uint2 get_ntiles( uint2 const def ) const { return ( ntiles.x > 0 ) ? ntiles : def; }
@@ -157,11 +162,23 @@ void run( q3d::simulation & sim, int const imax, int const ndump, double const t
 }
 
 /**
+ * @brief Name of a current deposit mode (-m option)
+ */
+std::string deposit_name( q3d::species::deposit const d ) {
+    switch( d ) {
+        case q3d::species::deposit::fp32: return "float";
+        case q3d::species::deposit::fixed64:
+            return "fixed64 (" + std::to_string( q3d::species::deposit_fixed64_bits ) + " bits)";
+    }
+    return "unknown";
+}
+
+/**
  * @brief Prints the common run information (root only)
  */
 void print_info( char const * name, q3d::simulation & sim, int const nmodes, uint2 const partition,
     uint2 const ntiles, uint2 const tile_dims, uint3 const ppc, uint64_t const np, float const dt,
-    int const imax, int const ndump ) {
+    int const imax, int const ndump, run_options const & opt ) {
 
     if ( ! sim.parallel.root() ) return;
     std::cout << ansi::bold << "Running q3d " << name << " test" << ansi::reset << '\n';
@@ -173,6 +190,7 @@ void print_info( char const * name, q3d::simulation & sim, int const nmodes, uin
     std::cout << "Particles / cell : " << ppc << " (z, r, θ, per species)\n";
     std::cout << "Total particles  : " << np << '\n';
     std::cout << "dt               : " << dt << '\n';
+    std::cout << "Deposit          : " << deposit_name( opt.deposit ) << '\n';
     std::cout << "Iterations       : " << imax << " (t = " << imax * double( dt ) << ")\n";
     std::cout << "Diagnostics      : ";
     if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
@@ -221,6 +239,7 @@ void test_lwfa( run_options const & opt ) {
     float const z_p = 20.48;
     electrons.set_density( q3d::density::step( coord::cyl::z, 1.0, z_p ) );
     electrons.push_type = q3d::species::pusher::euler;
+    opt.set_deposit( electrons );
     sim.add_species( electrons );
 
     // Add Laser
@@ -239,7 +258,7 @@ void test_lwfa( run_options const & opt ) {
     sim.current.set_filter( q3d::filter::compensated( q3d::filter::axis::z, 4 ) );
 
     uint64_t const np = electrons.global_np();
-    print_info( "LWFA", sim, nmodes, partition, ntiles, tile_dims, ppc, np, dt, imax, ndump );
+    print_info( "LWFA", sim, nmodes, partition, ntiles, tile_dims, ppc, np, dt, imax, ndump, opt );
 
     auto diag = [ & sim, & electrons ]( ) {
         for( int m = 0; m < 2; m++ ) {
@@ -303,19 +322,21 @@ void test_pwfa( run_options const & opt ) {
     q3d::species beam( "beam", -1.0f, ppc );
     beam.set_density( q3d::density::sphere( 1.0, float2{ 23.0, 0.0 }, 1.6 ) );
     beam.set_udist( q3d::udist::cold( float3{ 0, 0, 1e6 } ) );
+    opt.set_deposit( beam );
     sim.add_species( beam );
 
     q3d::species plasma( "plasma", -1.0f, ppc );
     // Plasma starts at z_p, it fills the (moving) box at t = z_p
     float const z_p = 40.96;
     plasma.set_density( q3d::density::step( coord::cyl::z, 1.0, z_p ) );
+    opt.set_deposit( plasma );
     sim.add_species( plasma );
 
     sim.set_moving_window();
 
     // global_np() is a collective operation
     uint64_t const np = beam.global_np() + plasma.global_np();
-    print_info( "PWFA", sim, nmodes, partition, ntiles, tile_dims, ppc, np, dt, imax, ndump );
+    print_info( "PWFA", sim, nmodes, partition, ntiles, tile_dims, ppc, np, dt, imax, ndump, opt );
 
     auto diag = [ & sim, & beam, & plasma ]( ) {
         beam.save_charge(0);
@@ -344,7 +365,7 @@ void test_pwfa( run_options const & opt ) {
  */
 void cli_help( char * argv0 ) {
     std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-p px,py] [-g nx,ny] [-T tx,ty]\n";
-    std::cerr << "       [-n iter] [-d ndump]\n";
+    std::cerr << "       [-n iter] [-d ndump] [-m mode]\n";
     std::cerr << '\n';
     std::cerr << "Options:\n";
     std::cerr << "  -h              Display this message and exit\n";
@@ -361,6 +382,11 @@ void cli_help( char * argv0 ) {
     std::cerr << "                  plasma fills the box: t = 20.48 (lwfa) or 40.96 (pwfa)\n";
     std::cerr << "  -d <ndump>      Diagnostic output interval, 0 disables diagnostics.\n";
     std::cerr << "                  Defaults to 0\n";
+    std::cerr << "  -m <mode>       Current accumulation in the move / deposit kernels:\n";
+    std::cerr << "                  'fixed64' (default, 64 bit fixed point with 2 x 32 bit atomics\n";
+    std::cerr << "                  and carry, 46 fractional bits in units of the maximum particle\n";
+    std::cerr << "                  charge q_max, contributions >= 2.4e-7 q_max are summed exactly)\n";
+    std::cerr << "                  or 'float' (float atomics), see species::deposit\n";
     std::cerr << '\n';
     std::cerr << "Available tests: lwfa, pwfa\n";
 }
@@ -392,7 +418,7 @@ int main( int argc, char *argv[] ) {
     std::string test = "lwfa";
     int silent = 0;
     int c;
-    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:" ) ) != -1 ) {
+    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:m:" ) ) != -1 ) {
         bool ok = true;
         switch ( c ) {
         case 't':
@@ -414,6 +440,11 @@ int main( int argc, char *argv[] ) {
         case 'd':
             opt.ndump = std::atoi( optarg );
             ok = opt.ndump >= 0;
+            break;
+        case 'm':
+            if ( std::string( optarg ) == "float" ) opt.deposit = q3d::species::deposit::fp32;
+            else if ( std::string( optarg ) == "fixed64" ) opt.deposit = q3d::species::deposit::fixed64;
+            else ok = false;
             break;
         case 's':
             silent = 1;

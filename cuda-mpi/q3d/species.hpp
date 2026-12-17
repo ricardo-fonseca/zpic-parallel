@@ -5,6 +5,7 @@
 #include <cmath>
 
 #include "parallel/partition.hpp"
+#include "part/deposit_acc.cuh"
 #include "cyl_part/particles.hpp"
 
 #include "emf.hpp"
@@ -255,6 +256,44 @@ public:
     species::pusher push_type;
 
     /**
+     * @brief Current accumulation in the move / deposit kernels (see acc::)
+     *
+     * - fixed64: 64 bit fixed point shared memory accumulator
+     *   (deposit_fixed64_bits fractional bits, in units of get_q_max()),
+     *   using 2 native 32 bit atomics per value. Particles are processed in
+     *   sets of at most deposit_max_np particles to avoid overflow.
+     * - fp32: float shared memory accumulator (float atomics are CAS loops
+     *   on sm_80)
+     */
+    using deposit = acc::type;
+
+    /// @brief Number of fractional bits of the fixed64 current accumulator,
+    ///        the unit is get_q_max() 2^-bits
+    static constexpr int deposit_fixed64_bits = 46;
+
+    /**
+     * @brief Maximum number of particles per fixed64 accumulator set
+     *
+     * @note A single particle adds at most 12 |q| <= 12 q_max to any value
+     *       (J_θ of modes m > 0, at most 4 |q| from each of the 3 trajectory
+     *       segments), so sets of at most ( 2^(63 - bits) - 1 ) / 12
+     *       particles cannot overflow, rounded down to a multiple of the
+     *       warp size (10912 for 46 bits)
+     */
+    static constexpr int deposit_fixed64_max_np =
+        ( acc::fixed64_t< deposit_fixed64_bits >::max_np / 12 / gpu::warp_size ) * gpu::warp_size;
+
+    /// @brief Current accumulation in the move / deposit kernels (defaults to
+    ///        deposit::fixed64)
+    species::deposit deposit_type;
+
+    /// @brief Maximum number of particles deposited per accumulator set
+    ///        (deposit::fixed64 only). Must be in [1, deposit_fixed64_max_np],
+    ///        defaults to deposit_fixed64_max_np; smaller values are used to
+    ///        test the set processing.
+    int deposit_max_np;
+
+    /**
      * @brief Construct a new Species object
      * 
      * @param name  Name for the species object (used for diagnostics)
@@ -283,6 +322,8 @@ public:
         global_bc.y.lower = species::bc::axial; 
         
         push_type = species::pusher::boris;
+        deposit_type   = species::deposit::fixed64;
+        deposit_max_np = deposit_fixed64_max_np;
 
         // Nullify pointers to data structures
         particles = nullptr;
@@ -815,6 +856,27 @@ public:
      * @return cyl_part::particles&
      */
     cyl_part::particles & get_particles() const { return * particles; }
+
+    /**
+     * @brief Upper bound of the particle charge, |q| < q_max
+     *
+     * @details Particles are injected with charge q = q_ref Δr r, where r
+     *          (cell units) is the radial position (r < N_r, the global
+     *          number of radial cells), or α q_ref Δr r (α < 1) in the axial
+     *          cell (see density::), so that |q| < q_max = |q_ref| Δr N_r.
+     *          Particles keep their charge when they move. This is the unit
+     *          of the fixed64 current accumulator (see deposit_type).
+     *
+     * @note Uses the current density profile (q_ref); returns 1 if q_ref is
+     *       0 (no particles)
+     *
+     * @return float    q_max
+     */
+    float get_q_max() const {
+        float const q_max = std::abs( q_ref ) * dx.y *
+            ( particles -> get_global_ntiles().y * particles -> get_tile_dims().y );
+        return ( q_max > 0 ) ? q_max : 1.0f;
+    }
 
     /**
      * @brief Validates particle data
