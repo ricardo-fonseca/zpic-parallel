@@ -1056,6 +1056,491 @@ int test_laser_gaussian() {
     return test_result( __func__, nconfig );
 }
 
+/*******************************************************************************
+ * FFT, field solve, filter and charge tests
+ ******************************************************************************/
+
+/**
+ * @brief Sets the local (interior) values of a scalar tiled grid, zeroing the
+ *        guard cells
+ *
+ * @param g     Tiled grid
+ * @param f     Function f( i, j ) returning the value at global node (i,j)
+ */
+template< class F >
+void fill_local( grid::tiled2d<float> & g, F f ) {
+    auto v = g.view();
+    std::vector<float> h( v.buffer_size(), 0.f );
+    uint2 const ext = v.tile_ext_dims;
+    for( unsigned ty = 0; ty < v.local_ntiles.y; ty++ )
+    for( unsigned tx = 0; tx < v.local_ntiles.x; tx++ ) {
+        size_t const t0 = ( static_cast<size_t>( ty ) * v.local_ntiles.x + tx ) * v.tile_vol;
+        int const ox = ( v.local_tile_start.x + tx ) * v.tile_dims.x;
+        int const oy = ( v.local_tile_start.y + ty ) * v.tile_dims.y;
+        for( unsigned j = 0; j < v.tile_dims.y; j++ ) for( unsigned i = 0; i < v.tile_dims.x; i++ )
+            h[ t0 + ( j + v.gc.y.lower ) * ext.x + i + v.gc.x.lower ] = f( ox + (int) i, oy + (int) j );
+    }
+    gpu::host::memcpy_todevice( v.d_buffer, h.data(), h.size() );
+}
+
+/**
+ * @brief Sets the local (interior) values of a vector tiled grid, zeroing the
+ *        guard cells
+ *
+ * @param g     Tiled grid
+ * @param f     Function f( c, i, j ) returning component c at global node (i,j)
+ */
+template< class F >
+void fill_local( grid::tiled2d_vec3<float> & g, F f ) {
+    auto v = g.view();
+    std::vector<float3> h( v.buffer_size(), make_float3( 0, 0, 0 ) );
+    uint2 const ext = v.tile_ext_dims;
+    for( unsigned ty = 0; ty < v.local_ntiles.y; ty++ )
+    for( unsigned tx = 0; tx < v.local_ntiles.x; tx++ ) {
+        size_t const t0 = ( static_cast<size_t>( ty ) * v.local_ntiles.x + tx ) * v.tile_vol;
+        int const ox = ( v.local_tile_start.x + tx ) * v.tile_dims.x;
+        int const oy = ( v.local_tile_start.y + ty ) * v.tile_dims.y;
+        for( unsigned j = 0; j < v.tile_dims.y; j++ ) for( unsigned i = 0; i < v.tile_dims.x; i++ ) {
+            float3 & val = h[ t0 + ( j + v.gc.y.lower ) * ext.x + i + v.gc.x.lower ];
+            int const gi = ox + (int) i, gj = oy + (int) j;
+            val.x = f( 0, gi, gj ); val.y = f( 1, gi, gj ); val.z = f( 2, gi, gj );
+        }
+    }
+    gpu::host::memcpy_todevice( v.d_buffer, h.data(), h.size() );
+}
+
+/**
+ * @brief Single Fourier mode A cos( 2 pi ( m i / Nx + n j / Ny ) + phi ) on
+ *        node (i,j)
+ */
+struct mode2d {
+    int m, n;           // Mode numbers (m >= 0)
+    double A, phi;      // Amplitude and phase
+    double operator()( uint2 const G, int i, int j ) const {
+        return A * std::cos( 2 * M_PI * ( double( m ) * i / G.x + double( n ) * j / G.y ) + phi );
+    }
+};
+
+/**
+ * @brief Tests the 2D real to complex / complex to real FFTs (grid::fft,
+ *        cuFFTMp) and the k-space layout (grid::fft::k())
+ *
+ * @details A scalar grid holding a sum of a few Fourier modes (including the
+ *          DC term and modes with kx = 0, ky < 0 and |ky| = Nyquist) is
+ *          transformed with r2c_plan: each local k-space value must match the
+ *          analytic coefficient (A/2 e^{i phi} Nx Ny at (m, n mod Ny), and its
+ *          conjugate at (0, -n mod Ny) for m = 0), and grid::fft::k() must
+ *          give the mode wave vector at the non-zero entries. The c2r_plan
+ *          transform must recover the input (normalized), without changing
+ *          the k-space data. Also done for a vector grid (a different set of
+ *          modes per component, flat2d_xyz k-space grids).
+ */
+int test_fft() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint2  const pdims     = test_partition();
+    uint2  const tile_dims = make_uint2( 16, 16 );
+    uint2  const ntiles    = make_uint2( 4, 2 * pdims.y );
+    uint2  const G         = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const box       = make_float2( G.x * 0.1f, G.y * 0.25f );
+    double const N         = double( G.x ) * G.y;
+
+    mpi::cart2d parallel( pdims );
+    bounds_2d<unsigned int> gc;
+    gc.x = { 1, 2 }; gc.y = { 1, 2 };
+
+    // Mode sets (one per component; scalar uses the first)
+    std::vector< std::vector<mode2d> > const modes = {
+        { { 0, 0, 0.5, 0 }, { 3, 2, 1.0, 0.3 }, { 5, -7, 0.7, -1.1 }, { 0, 4, 0.4, 0.9 },
+          { 2, (int) G.y / 2, 0.25, 0.6 } },
+        { { 7, 1, 0.8, 0.2 }, { 1, (int) G.y / 2, 0.3, 0 }, { 0, -3, 0.6, 0.5 } },
+        { { (int) G.x / 2 - 1, 5, 0.9, -0.4 }, { 2, 0, 1.1, 1.3 } },
+    };
+    auto value = [&]( std::vector<mode2d> const & ms, int i, int j ) {
+        double v = 0;
+        for( auto const & md : ms ) v += md( G, i, j );
+        return v;
+    };
+
+    // Analytic r2c coefficient at global k-space index (kix, kiy)
+    auto coef = [&]( std::vector<mode2d> const & ms, int kix, int kiy ) {
+        std::complex<double> c( 0, 0 );
+        for( auto const & md : ms ) {
+            int const n = ( ( md.n % (int) G.y ) + (int) G.y ) % (int) G.y;
+            int const nc = ( ( -md.n % (int) G.y ) + (int) G.y ) % (int) G.y;
+            if ( md.m == 0 && md.n == 0 ) {
+                if ( kix == 0 && kiy == 0 ) c += md.A * std::cos( md.phi ) * N;
+                continue;
+            }
+            std::complex<double> const h = 0.5 * md.A * std::polar( 1.0, md.phi ) * N;
+            if ( kix == md.m && kiy == n ) c += h;
+            // Conjugate term is in the half spectrum only for m = 0 (and for
+            // the Nyquist ky row, where n = -n)
+            if ( md.m == 0 && kix == 0 && kiy == nc ) c += std::conj( h );
+        }
+        return c;
+    };
+
+    double max_err = 0, max_rt = 0, max_k = 0;
+
+    // Scalar
+    {
+        grid::tiled2d<float> f( ntiles, tile_dims, gc, parallel );
+        fill_local( f, [&]( int i, int j ) { return (float) value( modes[0], i, j ); } );
+
+        grid::fft::r2c_plan r2c( f );
+        auto fk = r2c.kspace_grid();
+        r2c.transform( fk, f );
+
+        uint2 const kd = fk.get_local_dims(), ks = fk.get_local_start(), gk = fk.get_global_dims();
+        CHECK( gk.x == G.x / 2 + 1 && gk.y == G.y, "k-space global dims (%u,%u), expected (%u,%u)", gk.x, gk.y, G.x / 2 + 1, G.y );
+        std::vector< grid::fft::complex_t > h( fk.buffer_size() );
+        gpu::device::memcpy_tohost( h.data(), fk.data(), h.size() );
+        float2 const dk = grid::fft::dk( box );
+        double err = 0, kerr = 0;
+        for( unsigned j = 0; j < kd.y; j++ ) for( unsigned i = 0; i < kd.x; i++ ) {
+            int const kix = ks.x + i, kiy = ks.y + j;
+            std::complex<double> const v( h[ (size_t) j * kd.x + i ].real(), h[ (size_t) j * kd.x + i ].imag() );
+            std::complex<double> const ref = coef( modes[0], kix, kiy );
+            err = std::max( err, std::abs( v - ref ) / N );
+            if ( std::abs( ref ) > 0 ) {
+                // Wave vector of this entry must be one of the mode wave vectors (or its conjugate)
+                float2 const kv = grid::fft::k( make_int2( kix, kiy ), gk, dk );
+                double best = 1e30;
+                for( auto const & md : modes[0] ) for( int sg : { 1, -1 } ) {
+                    double const kx = sg * 2 * M_PI * md.m / box.x;
+                    int ny = sg * md.n;
+                    if ( 2 * std::abs( ny ) == (int) G.y ) ny = - (int) G.y / 2;   // Nyquist row: k = -ky_N
+                    double const ky = 2 * M_PI * ny / box.y;
+                    best = std::min( best, std::abs( kv.x - kx ) + std::abs( kv.y - ky ) );
+                }
+                kerr = std::max( kerr, best );
+            }
+        }
+        double gerr[2] = { err, kerr };
+        MPI_Allreduce( MPI_IN_PLACE, gerr, 2, MPI_DOUBLE, MPI_MAX, parallel.get_comm() );
+        CHECK( gerr[0] < 1e-6, "scalar r2c differs from the analytic coefficients by %g (relative to N)", gerr[0] );
+        CHECK( gerr[1] < 1e-4, "grid::fft::k() differs from the mode wave vectors by %g", gerr[1] );
+
+        // Round trip
+        grid::tiled2d<float> g( ntiles, tile_dims, gc, parallel );
+        g.zero();
+        grid::fft::c2r_plan c2r( g );
+        c2r.transform( g, fk );
+        auto const a = gather_global( f, parallel.get_comm() );
+        auto const b = gather_global( g, parallel.get_comm() );
+        double rt = 0;
+        for( size_t n = 0; n < a.size(); n++ ) rt = std::max( rt, std::abs( a[n] - b[n] ) );
+        CHECK( rt < 1e-5, "scalar round trip differs by %g", rt );
+
+        // c2r must not change the k-space data
+        std::vector< grid::fft::complex_t > h2( fk.buffer_size() );
+        gpu::device::memcpy_tohost( h2.data(), fk.data(), h2.size() );
+        size_t changed = 0;
+        for( size_t n = 0; n < h.size(); n++ ) changed += ( h[n].real() != h2[n].real() || h[n].imag() != h2[n].imag() );
+        CHECK( changed == 0, "c2r transform changed %zu k-space values", changed );
+
+        max_err = std::max( max_err, gerr[0] ); max_k = std::max( max_k, gerr[1] ); max_rt = std::max( max_rt, rt );
+        nconfig++;
+    }
+
+    // Vector
+    {
+        grid::tiled2d_vec3<float> f( ntiles, tile_dims, gc, parallel );
+        fill_all( f, [&]( int c, int i, int j ) {
+            int const ii = ( i % (int) G.x + (int) G.x ) % (int) G.x, jj = ( j % (int) G.y + (int) G.y ) % (int) G.y;
+            return (float) value( modes[c], ii, jj );
+        } );
+
+        grid::fft::r2c_plan r2c( f );
+        auto fk = r2c.kspace_grid3();
+        r2c.transform( fk, f );
+
+        uint2 const kd = fk.get_local_dims(), ks = fk.get_local_start();
+        size_t const nb = fk.buffer_size();
+        double err = 0;
+        for( int c = 0; c < 3; c++ ) {
+            std::vector< grid::fft::complex_t > h( nb );
+            gpu::device::memcpy_tohost( h.data(), c == 0 ? fk.x() : ( c == 1 ? fk.y() : fk.z() ), nb );
+            for( unsigned j = 0; j < kd.y; j++ ) for( unsigned i = 0; i < kd.x; i++ ) {
+                std::complex<double> const v( h[ (size_t) j * kd.x + i ].real(), h[ (size_t) j * kd.x + i ].imag() );
+                err = std::max( err, std::abs( v - coef( modes[c], ks.x + i, ks.y + j ) ) / N );
+            }
+        }
+        MPI_Allreduce( MPI_IN_PLACE, &err, 1, MPI_DOUBLE, MPI_MAX, parallel.get_comm() );
+        CHECK( err < 1e-6, "vector r2c differs from the analytic coefficients by %g (relative to N)", err );
+
+        grid::tiled2d_vec3<float> g( ntiles, tile_dims, gc, parallel );
+        g.zero();
+        grid::fft::c2r_plan c2r( g );
+        c2r.transform( g, fk );
+        auto const a = gather_global( f, parallel.get_comm() );
+        auto const b = gather_global( g, parallel.get_comm() );
+        double rt = 0;
+        for( size_t n = 0; n < a.size(); n++ ) rt = std::max( rt, std::abs( a[n] - b[n] ) );
+        CHECK( rt < 1e-5, "vector round trip differs by %g", rt );
+
+        max_err = std::max( max_err, err ); max_rt = std::max( max_rt, rt );
+        nconfig++;
+    }
+
+    if ( mpi::root() )
+        printf( "  max. coefficient error %.1e (relative to N), k error %.1e, round trip %.1e\n", max_err, max_k, max_rt );
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Tests the longitudinal electric field from the charge density
+ *        (Gauss's law in k-space, emf::advance( current, charge ))
+ *
+ * @details The charge density is a sum of Fourier modes A cos( k.r + phi )
+ *          (one with kx = 0, one with ky = 0, one oblique), with no current,
+ *          no filtering and zero initial fields, so after one field advance
+ *          E = sum A k / k^2 sin( k.r + phi ) exactly (div E = rho), E_z = 0
+ *          and B = 0. The DC charge component must not produce a field.
+ */
+int test_poisson() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint2  const pdims     = test_partition();
+    uint2  const tile_dims = make_uint2( 16, 16 );
+    uint2  const ntiles    = make_uint2( 4, 2 * pdims.y );
+    uint2  const G         = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const dx        = make_float2( 0.1f, 0.25f );
+    float2 const box       = make_float2( G.x * dx.x, G.y * dx.y );
+    float  const dt        = 0.05f;
+
+    mpi::cart2d parallel( pdims );
+    em2ds::emf     emf( ntiles, tile_dims, box, dt, parallel );
+    em2ds::current cur( ntiles, tile_dims, box, dt, parallel );
+    em2ds::charge  chr( ntiles, tile_dims, box, dt, parallel );
+    cur.set_filter( em2ds::filter::none() );
+    chr.set_filter( em2ds::filter::none() );
+
+    std::vector<mode2d> const modes = {
+        { 0, 0, 0.3, 0 }, { 0, 3, 1.0, 0.4 }, { 2, 0, 0.8, -0.2 }, { 3, -2, 0.6, 1.1 } };
+
+    cur.zero();
+    fill_local( * chr.rho, [&]( int i, int j ) {
+        double v = 0; for( auto const & md : modes ) v += md( G, i, j ); return (float) v; } );
+
+    cur.advance();
+    chr.advance();
+    emf.advance( cur, chr );
+
+    auto const E = gather_global( * emf.E, parallel.get_comm() );
+    auto const B = gather_global( * emf.B, parallel.get_comm() );
+
+    double err = 0, emax = 0, bmax = 0;
+    for( unsigned j = 0; j < G.y; j++ ) for( unsigned i = 0; i < G.x; i++ ) {
+        double ref[2] = { 0, 0 };
+        for( auto const & md : modes ) {
+            if ( md.m == 0 && md.n == 0 ) continue;
+            double const k[2] = { 2 * M_PI * md.m / box.x, 2 * M_PI * md.n / box.y };
+            double const k2 = k[0] * k[0] + k[1] * k[1];
+            double const s = md.A * std::sin( 2 * M_PI * ( double( md.m ) * i / G.x + double( md.n ) * j / G.y ) + md.phi ) / k2;
+            ref[0] += k[0] * s; ref[1] += k[1] * s;
+        }
+        size_t const n = 3 * ( (size_t) j * G.x + i );
+        err = std::max( { err, std::abs( E[n] - ref[0] ), std::abs( E[n+1] - ref[1] ), std::abs( E[n+2] ) } );
+        emax = std::max( { emax, std::abs( ref[0] ), std::abs( ref[1] ) } );
+        bmax = std::max( { bmax, std::abs( B[n] ), std::abs( B[n+1] ), std::abs( B[n+2] ) } );
+    }
+    CHECK( err < 1e-5 * emax, "E differs from the analytic longitudinal field by %g (max. %g)", err, emax );
+    CHECK( bmax == 0, "non-zero B field (%g)", bmax );
+    nconfig++;
+
+    if ( mpi::root() ) printf( "  max. E error %.1e (relative)\n", err / emax );
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Tests the k-space lowpass filter (em2ds::filter::lowpass) applied
+ *        by charge::advance() and current::advance()
+ *
+ * @details The charge density and the current components are sums of modes
+ *          on both sides of the default cutoff (0.5 of the Nyquist mode
+ *          along each direction: kx index <= 0.5 (Nx/2), |ky| index <= 0.5
+ *          (Ny/2) are kept), including the modes just inside and just
+ *          outside the cutoff. The inverse transform of the filtered k-space
+ *          data must only hold the modes inside the cutoff; with
+ *          filter::none all modes must be kept.
+ */
+int test_filter() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint2  const pdims     = test_partition();
+    uint2  const tile_dims = make_uint2( 16, 16 );
+    uint2  const ntiles    = make_uint2( 4, 2 * pdims.y );
+    uint2  const G         = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const box       = make_float2( G.x * 0.1f, G.y * 0.25f );
+    float  const dt        = 0.05f;
+
+    mpi::cart2d parallel( pdims );
+
+    int const kcx = ( G.x / 2 ) / 2, kcy = ( G.y / 2 ) / 2;
+    // { mode, kept by the default filter }
+    struct fmode { mode2d md; bool kept; };
+    std::vector<fmode> const fm = {
+        { { 0, 0, 0.2, 0 }, true },
+        { { kcx, 1, 1.0, 0.3 }, true },         // just inside (x)
+        { { kcx + 1, 1, 0.7, -0.5 }, false },   // just outside (x)
+        { { 1, -kcy, 0.9, 0.8 }, true },        // just inside (y)
+        { { 2, kcy + 1, 0.6, 0.1 }, false },    // just outside (y)
+        { { 0, kcy + 2, 0.5, 1.2 }, false },    // kx = 0, outside (y)
+    };
+    auto value = [&]( int i, int j, bool only_kept, int shift ) {
+        double v = 0;
+        for( auto const & f : fm ) {
+            if ( only_kept && ! f.kept ) continue;
+            mode2d md = f.md; md.phi += 0.37 * shift;
+            v += md( G, i, j );
+        }
+        return v;
+    };
+
+    double max_err = 0;
+    for( bool const filtered : { true, false } ) {
+        em2ds::current cur( ntiles, tile_dims, box, dt, parallel );
+        em2ds::charge  chr( ntiles, tile_dims, box, dt, parallel );
+        if ( ! filtered ) {
+            cur.set_filter( em2ds::filter::none() );
+            chr.set_filter( em2ds::filter::none() );
+        }
+
+        // Charge
+        fill_local( * chr.rho, [&]( int i, int j ) { return (float) value( i, j, false, 0 ); } );
+        chr.advance();
+        grid::tiled2d<float> r( ntiles, tile_dims, chr.rho -> gc, parallel );
+        grid::fft::c2r_plan c2r( r );
+        c2r.transform( r, * chr.frho );
+        auto const hr = gather_global( r, parallel.get_comm() );
+
+        // Current (tile interiors only, the guard cells are added by advance())
+        fill_local( * cur.J, [&]( int c, int i, int j ) { return (float) value( i, j, false, c + 1 ); } );
+        cur.advance();
+        grid::tiled2d_vec3<float> J( ntiles, tile_dims, cur.J -> gc, parallel );
+        grid::fft::c2r_plan c2rv( J );
+        c2rv.transform( J, * cur.fJ );
+        auto const hJ = gather_global( J, parallel.get_comm() );
+
+        double err = 0;
+        for( unsigned j = 0; j < G.y; j++ ) for( unsigned i = 0; i < G.x; i++ ) {
+            size_t const n = (size_t) j * G.x + i;
+            err = std::max( err, std::abs( hr[n] - value( i, j, filtered, 0 ) ) );
+            for( int c = 0; c < 3; c++ )
+                err = std::max( err, std::abs( hJ[3 * n + c] - value( i, j, filtered, c + 1 ) ) );
+        }
+        CHECK( err < 1e-5, "%s: filtered fields differ from the expected modes by %g",
+            filtered ? "lowpass" : "none", err );
+        max_err = std::max( max_err, err );
+        nconfig++;
+    }
+
+    if ( mpi::root() ) printf( "  cutoff modes (%d, %d), max. error %.1e\n", kcx, kcy, max_err );
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Tests the charge density deposit of all species particles
+ *        (species::deposit_charge()), and the initial particle injection
+ *        of the em2ds species
+ *
+ * @details Uniform density (n0 = 0.7, 2 x 3 particles per cell): the
+ *          number of particles must be 6 per cell, and the deposited charge
+ *          (after adding the guard cells) q n0 on every node. Slab and
+ *          sphere densities, with thermal velocities: the deposited charge
+ *          must match a host deposit (linear node weights) of the particle
+ *          positions, and all particles must be inside the profile. The
+ *          density profile code is shared with em2d, whose test_inject()
+ *          checks it in detail.
+ */
+int test_charge_inject() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint2  const pdims     = test_partition();
+    uint2  const tile_dims = make_uint2( 8, 8 );
+    uint2  const ntiles    = make_uint2( 4, 2 * pdims.y );
+    uint2  const G         = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const dx        = make_float2( 0.2f, 0.25f );
+    float2 const box       = make_float2( G.x * dx.x, G.y * dx.y );
+    float  const dt        = 0.05f;
+    uint2  const ppc       = make_uint2( 2, 3 );
+    float  const n0        = 0.7f;
+
+    mpi::cart2d parallel( pdims );
+
+    for( int prof = 0; prof < 3; prof++ ) {
+        em2ds::species s( "electrons", -1.0f, ppc );
+        char const * name = "";
+        float2 const center = make_float2( 0.45f * box.x, 0.55f * box.y );
+        float const radius = 0.3f * std::min( box.x, box.y );
+        float const xa = 1.3f, xb = 4.1f;
+        switch( prof ) {
+        case 0: name = "uniform"; s.set_density( em2ds::density::uniform( n0 ) ); break;
+        case 1: name = "slab x";  s.set_density( em2ds::density::slab( coord::cart2d::x, n0, xa, xb ) ); break;
+        case 2: name = "sphere";  s.set_density( em2ds::density::sphere( n0, center, radius ) ); break;
+        }
+        if ( prof > 0 ) s.set_udist( em2ds::udist::thermal( make_float3( 0.1, 0.1, 0.1 ) ) );
+        s.initialize( box, ntiles, tile_dims, dt, 0, parallel );
+
+        em2ds::charge chr( ntiles, tile_dims, box, dt, parallel );
+        chr.zero();
+        s.deposit_charge( * chr.rho );
+        chr.rho -> add_from_gc();
+        auto const rho = gather_global( * chr.rho, parallel.get_comm() );
+
+        auto const hp = host_particles( s.get_particles() );
+        uint64_t const np = s.global_np( true );
+
+        // Host deposit and profile check
+        std::vector<double> ref( (size_t) G.x * G.y, 0. );
+        size_t outside = 0;
+        double const q = s.get_q();
+        for( auto const & h : hp ) {
+            double P[2] = { h.X(0), h.X(1) };
+            int i0[2]; double w[2];
+            for( int a = 0; a < 2; a++ ) { i0[a] = (int) std::floor( P[a] ); w[a] = P[a] - i0[a]; }
+            for( int jj = 0; jj < 2; jj++ ) for( int ii = 0; ii < 2; ii++ ) {
+                int const gi = ( i0[0] + ii ) % (int) G.x, gj = ( i0[1] + jj ) % (int) G.y;
+                ref[ (size_t) gj * G.x + gi ] += q * ( ii ? w[0] : 1 - w[0] ) * ( jj ? w[1] : 1 - w[1] );
+            }
+            double const x = P[0] * dx.x, y = P[1] * dx.y;
+            if ( prof == 1 ) outside += ( x < xa || x >= xb );
+            if ( prof == 2 ) outside += ( ( x - center.x ) * ( x - center.x ) + ( y - center.y ) * ( y - center.y ) >= radius * radius );
+        }
+        MPI_Allreduce( MPI_IN_PLACE, ref.data(), ref.size(), MPI_DOUBLE, MPI_SUM, parallel.get_comm() );
+        MPI_Allreduce( MPI_IN_PLACE, &outside, 1, MPI_UNSIGNED_LONG, MPI_SUM, parallel.get_comm() );
+
+        double err = 0;
+        for( size_t n = 0; n < ref.size(); n++ ) err = std::max( err, std::abs( rho[n] - ref[n] ) );
+        CHECK( err < 1e-5 * n0, "%s: deposited charge differs from the host deposit by %g", name, err );
+        CHECK( outside == 0, "%s: %zu particles outside the profile", name, outside );
+
+        if ( prof == 0 ) {
+            uint64_t const expected = (uint64_t) ppc.x * ppc.y * G.x * G.y;
+            CHECK( np == expected, "uniform: %llu particles, expected %llu",
+                (unsigned long long) np, (unsigned long long) expected );
+            double uerr = 0;
+            for( double v : rho ) uerr = std::max( uerr, std::abs( v - ( -n0 ) ) );
+            CHECK( uerr < 1e-5 * n0, "uniform: charge density differs from -n0 by %g", uerr );
+        } else {
+            CHECK( np > 0, "%s: no particles injected", name );
+        }
+        if ( mpi::root() ) printf( "  %-8s %8llu particles, max. charge error %.1e\n", name, (unsigned long long) np, err );
+        nconfig++;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
 /**
  * @brief Tests the energy diagnostic (simulation::advance( true ),
  *        simulation::get_energy())
@@ -1195,6 +1680,10 @@ int main( int argc, char *argv[] ) {
     errors += test_species_tiles();
     errors += test_field_gc();
     errors += test_laser_gaussian();
+    errors += test_fft();
+    errors += test_poisson();
+    errors += test_filter();
+    errors += test_charge_inject();
     errors += test_energy();
 
     if ( mpi::root() ) {
