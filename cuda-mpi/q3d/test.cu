@@ -23,6 +23,7 @@
 #include <random>
 #include <array>
 #include <type_traits>
+#include <algorithm>
 
 #include "core/gpu.cuh"
 #include "parallel/mpi.hpp"
@@ -580,7 +581,10 @@ int test_q_max() {
 
                     // With the moving window, run until the plasma fills the box
                     int const niter = mw ? std::ceil( 0.5 * box.x / dt ) + 2 : 20;
-                    for( int i = 0; i < niter; i++ ) sim.advance();
+                    for( int i = 0; i < niter; i++ ) {
+                        if ( mw ) sim.advance_mov_window();
+                        else      sim.advance();
+                    }
 
                     std::vector<int> np, off;
                     auto hp = host_particles( sp.get_particles(), np, off );
@@ -755,6 +759,121 @@ int test_energy() {
 }
 
 /**
+ * @brief Checks the current deposited by a particle move and the new
+ *        particle positions
+ *
+ * @details For each mode, the raw deposit (all tile values, including guard
+ *          cells) must satisfy the discrete continuity equation (with the
+ *          particle charge before and after the move) and match a host
+ *          (double precision) trajectory split and deposit. The new particle
+ *          positions must match the host motion.
+ *
+ * @param Jg        Current deposited by the move (zeroed before the move)
+ * @param nmodes    Number of modes
+ * @param p0        Particles before the move, with the momenta used in the move
+ * @param p1        Particles after the move (same order)
+ * @param dt        Time step
+ * @param dx        Cell size
+ * @param gdims     Global grid dimensions
+ * @param label     Label for the output
+ * @param ncross    [out] Number of cell crossings along z only, r only and
+ *                  both (all processes)
+ * @param shift     Cell index shift applied after the move
+ */
+void check_move( cyl_modes::tiled_cyl3<float> & Jg, int const nmodes,
+    std::vector<host_part> const & p0, std::vector<host_part> const & p1,
+    float const dt, float2 const dx, uint2 const gdims, char const * label, long ncross[3],
+    int2 const shift = make_int2( 0, 0 ) )
+{
+    // Host grid rows (raw values extend beyond the domain)
+    int const y0 = -2, y1 = gdims.y + 3;
+
+    ncross[0] = ncross[1] = ncross[2] = 0;
+    CHECK( p0.size() == p1.size(), "%s: number of particles changed in move", label );
+    if ( p0.size() != p1.size() ) return;
+
+    // Particles after the move, without the cell shift (the current is
+    // deposited using the unshifted positions)
+    auto p1s = p1;
+    for( auto & p : p1s ) { p.cell[0] -= shift.x; p.cell[1] -= shift.y; }
+
+    // Host trajectory split
+    double const dt_dz = dt / dx.x, dt_dr = dt / dx.y;
+    std::vector< std::array<hseg,3> > seg( p0.size() );
+    std::vector< int > nseg( p0.size() );
+    for( size_t k = 0; k < p0.size(); k++ ) {
+        nseg[k] = host_split( p0[k], dt_dz, dt_dr, seg[k].data() );
+        if ( nseg[k] > 1 ) {
+            auto const & l = seg[k][ nseg[k] - 1 ];
+            int const di = l.i != p0[k].cell[0], dj = l.j != p0[k].cell[1];
+            ncross[ ( di && dj ) ? 2 : ( dj ? 1 : 0 ) ]++;
+        }
+    }
+    MPI_Allreduce( MPI_IN_PLACE, ncross, 3, MPI_LONG, MPI_SUM, MPI_COMM_WORLD );
+
+    for( int m = 0; m < nmodes; m++ ) {
+        hgrid J( gdims.x, y0, y1 ), Jref( gdims.x, y0, y1 );
+        hgrid rho0( gdims.x, y0, y1 ), rho1( gdims.x, y0, y1 );
+        hgrid rho0ref( gdims.x, y0, y1 ), rho1ref( gdims.x, y0, y1 );
+
+        if ( m == 0 ) add_tiles( Jg.mode0(), J );
+        else          add_tiles( Jg.mode(m), J );
+
+        host_charge( p0, m, rho0 );
+        host_charge( p1s, m, rho1 );
+        host_charge( p0, m, rho0ref, true );
+
+        for( size_t k = 0; k < p0.size(); k++ ) {
+            for( int s = 0; s < nseg[k]; s++ ) host_dep( seg[k][s], p0[k].q, m, Jref );
+            // Final position from the host motion
+            auto const & l = seg[k][ nseg[k] - 1 ];
+            double const rf = std::hypot( l.tx1, l.ty1 );
+            host_charge_pt( l.i, l.j, l.z1, l.r1, l.tx1 / rf, l.ty1 / rf, p0[k].q, m, rho1ref );
+        }
+
+        J.allreduce(); Jref.allreduce();
+        rho0.allreduce(); rho1.allreduce(); rho0ref.allreduce(); rho1ref.allreduce();
+
+        double const scale = max_abs( rho0.z );
+        double const res     = continuity( J, rho0, rho1, m ) / scale;
+        double const res_ref = continuity( Jref, rho0ref, rho1ref, m ) / scale;
+
+        double const jmax = std::max( { max_abs( Jref.z ), max_abs( Jref.r ), max_abs( Jref.th ) } );
+        double const dz  = max_diff( J.z , Jref.z  ) / jmax;
+        double const dr  = max_diff( J.r , Jref.r  ) / jmax;
+        double const dth = max_diff( J.th, Jref.th ) / jmax;
+
+        double const jth = max_abs( Jref.th ) / jmax;
+
+        if ( mpi::root() ) {
+            printf( "  %s, m = %d: continuity %.1e (host %.1e), J - Jref: z %.1e, r %.1e, θ %.1e (max. J_θ %.1e)\n",
+                label, m, res, res_ref, dz, dr, dth, jth );
+        }
+
+        CHECK( res < 1e-6, "%s, m %d: continuity equation residual %g", label, m, res );
+        CHECK( res_ref < 1e-10, "%s, m %d: host deposit continuity residual %g", label, m, res_ref );
+        CHECK( dz < 1e-5 && dr < 1e-5 && dth < 1e-5,
+            "%s, m %d: deposit differs from host deposit (z %g, r %g, θ %g)", label, m, dz, dr, dth );
+        CHECK( jth > 1e-2, "%s, m %d: J_θ too small (%g)", label, m, jth );
+    }
+
+    // New positions (global position, to allow for roundoff at the
+    // cell edges)
+    double dpos = 0, dth_pos = 0;
+    for( size_t k = 0; k < p0.size(); k++ ) {
+        auto const & l = seg[k][ nseg[k] - 1 ];
+        auto const & d = p1[k];
+        double const rf = std::hypot( l.tx1, l.ty1 );
+        dpos = std::max( { dpos, std::abs( ( d.cell[0] + (double) d.x.x ) - ( l.i + shift.x + l.z1 ) ),
+                                 std::abs( ( d.cell[1] + (double) d.x.y ) - ( l.j + shift.y + l.r1 ) ) } );
+        dth_pos = std::max( { dth_pos, std::abs( d.th.x - l.tx1 / rf ), std::abs( d.th.y - l.ty1 / rf ) } );
+    }
+    double r[2] = { dpos, dth_pos };
+    MPI_Allreduce( MPI_IN_PLACE, r, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+    CHECK( r[0] < 1e-5 && r[1] < 1e-5, "%s: new positions differ from host motion (z,r %g, θ %g)", label, r[0], r[1] );
+}
+
+/**
  * @brief Tests the current deposit (species::move( J ))
  *
  * @details Electron species with random positions and velocities (up to
@@ -792,9 +911,6 @@ int test_deposit() {
     float2 const box      = make_float2( dx.x * gdims.x, dx.y * gdims.y );
     float const dt        = 0.95f * q3d::simulation::courant( 3, dx );
 
-    // Host grid rows (raw values extend beyond the domain)
-    int const y0 = -2, y1 = gdims.y + 3;
-
     /// @brief Accumulator configurations: type, max. particles per set
     struct dep_config { q3d::species::deposit type; int max_np; char const * name; };
     dep_config const dep_configs[] = {
@@ -820,69 +936,11 @@ int test_deposit() {
             ts.elec.move( * ts.sim.current.J );
 
             auto p1 = host_particles( part, np, off );
-            CHECK( p0.size() == p1.size(), "number of particles changed in move" );
-            if ( p0.size() != p1.size() ) return;
 
-            // Host trajectory split
-            double const dt_dz = dt / dx.x, dt_dr = dt / dx.y;
-            std::vector< std::array<hseg,3> > seg( p0.size() );
-            std::vector< int > nseg( p0.size() );
-            long ncross[3] = {0,0,0};
-            for( size_t k = 0; k < p0.size(); k++ ) {
-                nseg[k] = host_split( p0[k], dt_dz, dt_dr, seg[k].data() );
-                if ( nseg[k] > 1 ) {
-                    auto const & l = seg[k][ nseg[k] - 1 ];
-                    int const di = l.i != p0[k].cell[0], dj = l.j != p0[k].cell[1];
-                    ncross[ ( di && dj ) ? 2 : ( dj ? 1 : 0 ) ]++;
-                }
-            }
-            MPI_Allreduce( MPI_IN_PLACE, ncross, 3, MPI_LONG, MPI_SUM, MPI_COMM_WORLD );
-
-            for( int m = 0; m < nmodes; m++ ) {
-                hgrid J( gdims.x, y0, y1 ), Jref( gdims.x, y0, y1 );
-                hgrid rho0( gdims.x, y0, y1 ), rho1( gdims.x, y0, y1 );
-                hgrid rho0ref( gdims.x, y0, y1 ), rho1ref( gdims.x, y0, y1 );
-
-                if ( m == 0 ) add_tiles( ts.sim.current.J -> mode0(), J );
-                else          add_tiles( ts.sim.current.J -> mode(m), J );
-
-                host_charge( p0, m, rho0 );
-                host_charge( p1, m, rho1 );
-                host_charge( p0, m, rho0ref, true );
-
-                for( size_t k = 0; k < p0.size(); k++ ) {
-                    for( int s = 0; s < nseg[k]; s++ ) host_dep( seg[k][s], p0[k].q, m, Jref );
-                    // Final position from the host motion
-                    auto const & l = seg[k][ nseg[k] - 1 ];
-                    double const rf = std::hypot( l.tx1, l.ty1 );
-                    host_charge_pt( l.i, l.j, l.z1, l.r1, l.tx1 / rf, l.ty1 / rf, p0[k].q, m, rho1ref );
-                }
-
-                J.allreduce(); Jref.allreduce();
-                rho0.allreduce(); rho1.allreduce(); rho0ref.allreduce(); rho1ref.allreduce();
-
-                double const scale = max_abs( rho0.z );
-                double const res     = continuity( J, rho0, rho1, m ) / scale;
-                double const res_ref = continuity( Jref, rho0ref, rho1ref, m ) / scale;
-
-                double const jmax = std::max( { max_abs( Jref.z ), max_abs( Jref.r ), max_abs( Jref.th ) } );
-                double const dz  = max_diff( J.z , Jref.z  ) / jmax;
-                double const dr  = max_diff( J.r , Jref.r  ) / jmax;
-                double const dth = max_diff( J.th, Jref.th ) / jmax;
-
-                double const jth = max_abs( Jref.th ) / jmax;
-
-                if ( mpi::root() ) {
-                    printf( "  %s, nmodes %d, partition %u,%u, m = %d: continuity %.1e (host %.1e), J - Jref: z %.1e, r %.1e, θ %.1e (max. J_θ %.1e)\n",
-                        dc.name, nmodes, partition.x, partition.y, m, res, res_ref, dz, dr, dth, jth );
-                }
-
-                CHECK( res < 1e-6, "%s, nmodes %d, m %d: continuity equation residual %g", dc.name, nmodes, m, res );
-                CHECK( res_ref < 1e-10, "nmodes %d, m %d: host deposit continuity residual %g", nmodes, m, res_ref );
-                CHECK( dz < 1e-5 && dr < 1e-5 && dth < 1e-5,
-                    "%s, nmodes %d, m %d: deposit differs from host deposit (z %g, r %g, θ %g)", dc.name, nmodes, m, dz, dr, dth );
-                CHECK( jth > 1e-2, "nmodes %d, m %d: J_θ too small (%g)", nmodes, m, jth );
-            }
+            char label[64];
+            snprintf( label, sizeof(label), "%s, nmodes %d, partition %u,%u", dc.name, nmodes, partition.x, partition.y );
+            long ncross[3];
+            check_move( * ts.sim.current.J, nmodes, p0, p1, dt, dx, gdims, label, ncross );
 
             if ( mpi::root() && nmodes == 1 && &dc == &dep_configs[0] )
                 printf( "  cell crossings: z %ld, r %ld, z and r %ld\n", ncross[0], ncross[1], ncross[2] );
@@ -1104,6 +1162,62 @@ void host_dudt( q3d::species::pusher const type, double const alpha,
 }
 
 /**
+ * @brief Host (double precision) push of a single particle
+ *
+ * @param p         Particle
+ * @param Eh, Bh    E and B tile values of each mode (host copies, see
+ *                  fill_random())
+ * @param v         Field grid view (tile layout)
+ * @param type      Pusher type
+ * @param alpha     Normalization parameter (0.5 dt / m_q, float precision)
+ * @param u         [out] New momentum
+ * @param ekin      [out] Time centered kinetic energy
+ */
+void host_push( host_part const & p, std::vector< std::vector<hcyl3> > const & Eh,
+    std::vector< std::vector<hcyl3> > const & Bh, grid::tiled_cyl3_view<float> const & v,
+    q3d::species::pusher const type, double const alpha, double u[3], double & ekin )
+{
+    int const nmodes = Eh.size();
+    size_t const base = p.tile * v.tile_vol + v.inner_offset;
+    int const ystride = v.tile_ystride();
+    double const c = p.th.x, s = p.th.y;
+
+    hcyl3 e{}, b{};
+    for( int m = 0; m < nmodes; m++ ) {
+        // exp( i m θ )
+        hcomplex const em = std::conj( host_expmimt( m, c, s ) );
+        hcyl3 const fe = host_interp( Eh[m], base, ystride, true , p.lix, p.x );
+        hcyl3 const fb = host_interp( Bh[m], base, ystride, false, p.lix, p.x );
+        e.z += ( fe.z * em ).real(); e.r += ( fe.r * em ).real(); e.th += ( fe.th * em ).real();
+        b.z += ( fb.z * em ).real(); b.r += ( fb.r * em ).real(); b.th += ( fb.th * em ).real();
+    }
+    double ec[3] = { e.r.real() * c - e.th.real() * s, e.r.real() * s + e.th.real() * c, e.z.real() };
+    double bc[3] = { b.r.real() * c - b.th.real() * s, b.r.real() * s + b.th.real() * c, b.z.real() };
+    u[0] = p.u.x; u[1] = p.u.y; u[2] = p.u.z;
+    host_dudt( type, alpha, ec, bc, u, ekin );
+}
+
+/**
+ * @brief Fills E and B (all modes) with random values, returns host copies
+ *
+ * @note B is large enough for a significant rotation (2 α |B| / γ up to ~1)
+ */
+void random_fields( test_setup & ts, int const nmodes,
+    std::vector< std::vector<hcyl3> > & Eh, std::vector< std::vector<hcyl3> > & Bh )
+{
+    Eh.resize( nmodes ); Bh.resize( nmodes );
+    for( int m = 0; m < nmodes; m++ ) {
+        if ( m == 0 ) {
+            Eh[m] = fill_random( ts.sim.emf.E -> mode0(), ts.gen, 5.0f );
+            Bh[m] = fill_random( ts.sim.emf.B -> mode0(), ts.gen, 10.0f );
+        } else {
+            Eh[m] = fill_random( ts.sim.emf.E -> mode(m), ts.gen, 5.0f );
+            Bh[m] = fill_random( ts.sim.emf.B -> mode(m), ts.gen, 10.0f );
+        }
+    }
+}
+
+/**
  * @brief Tests the particle push (species::push()), field interpolation and
  *        the reconstruction of the field from the cylindrical modes
  *
@@ -1134,20 +1248,10 @@ int test_push() {
                 test_setup ts( nmodes, ntiles, tile_dims, box, dt, partition, make_uint3( 2, 2, 2 * nmodes - 1 ), 2.0f );
                 auto & part = ts.elec.get_particles();
 
-                // Random fields, B large enough for a significant rotation
-                // (2 α |B| / γ up to ~1)
-                std::vector< std::vector<hcyl3> > Eh( nmodes ), Bh( nmodes );
-                for( int m = 0; m < nmodes; m++ ) {
-                    if ( m == 0 ) {
-                        Eh[m] = fill_random( ts.sim.emf.E -> mode0(), ts.gen, 5.0f );
-                        Bh[m] = fill_random( ts.sim.emf.B -> mode0(), ts.gen, 10.0f );
-                    } else {
-                        Eh[m] = fill_random( ts.sim.emf.E -> mode(m), ts.gen, 5.0f );
-                        Bh[m] = fill_random( ts.sim.emf.B -> mode(m), ts.gen, 10.0f );
-                    }
-                }
+                // Random fields
+                std::vector< std::vector<hcyl3> > Eh, Bh;
+                random_fields( ts, nmodes, Eh, Bh );
                 auto v = ts.sim.emf.E -> mode0().view();
-                int const ystride = v.tile_ystride();
 
                 std::vector<int> np, off;
                 auto p0 = host_particles( part, np, off );
@@ -1164,23 +1268,8 @@ int test_push() {
                 bool same_pos = true;
                 for( size_t k = 0; k < p0.size(); k++ ) {
                     auto const & p = p0[k];
-                    size_t const base = p.tile * v.tile_vol + v.inner_offset;
-                    double const c = p.th.x, s = p.th.y;
-
-                    hcyl3 e{}, b{};
-                    for( int m = 0; m < nmodes; m++ ) {
-                        // exp( i m θ )
-                        hcomplex const em = std::conj( host_expmimt( m, c, s ) );
-                        hcyl3 const fe = host_interp( Eh[m], base, ystride, true , p.lix, p.x );
-                        hcyl3 const fb = host_interp( Bh[m], base, ystride, false, p.lix, p.x );
-                        e.z += ( fe.z * em ).real(); e.r += ( fe.r * em ).real(); e.th += ( fe.th * em ).real();
-                        b.z += ( fb.z * em ).real(); b.r += ( fb.r * em ).real(); b.th += ( fb.th * em ).real();
-                    }
-                    double ec[3] = { e.r.real() * c - e.th.real() * s, e.r.real() * s + e.th.real() * c, e.z.real() };
-                    double bc[3] = { b.r.real() * c - b.th.real() * s, b.r.real() * s + b.th.real() * c, b.z.real() };
-                    double u[3] = { p.u.x, p.u.y, p.u.z };
-                    double ekin;
-                    host_dudt( type, alpha, ec, bc, u, ekin );
+                    double u[3], ekin;
+                    host_push( p, Eh, Bh, v, type, alpha, u, ekin );
                     ene += p.q * ekin;
 
                     auto const & d = p1[k];
@@ -1211,6 +1300,211 @@ int test_push() {
     return test_result( __func__, nconfig );
 }
 
+/**
+ * @brief Tests the fused push / move / deposit (species::push_move())
+ *
+ * @details Random particle positions and velocities, random E and B values in
+ *          all modes. The new momenta and energy are compared with a host
+ *          push (see test_push()), and the current and new positions with a
+ *          host move using the new momenta (see check_move()). Covers 1 and
+ *          2 modes (fused kernel), both pushers and accumulators, all block
+ *          sizes, small fixed64 sets, the cell index shift (moving window),
+ *          and the fallback to push() + move() (fused_push = false and 3
+ *          modes). Also checks use_fused(): 2
+ *          modes with 32 x 32 tiles do not fit in shared memory with fixed64
+ *          (177 kB) but do with fp32 (133 kB).
+ */
+int test_push_move() {
+    test_header( __func__ );
+
+    uint2 const tile_dims = make_uint2( 16, 16 );
+    uint2 const ntiles    = make_uint2( 4, 2 );
+    uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const dx       = make_float2( 0.25f, 0.2f );
+    float2 const box      = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+    float const dt        = 0.95f * q3d::simulation::courant( 3, dx );
+
+    using pusher  = q3d::species::pusher;
+    using deposit = q3d::species::deposit;
+
+    struct pm_config {
+        int nmodes; deposit dep; int max_np; pusher type; int block; bool fused; int shift;
+    };
+    pm_config const configs[] = {
+        { 1, deposit::fixed64, 0 , pusher::boris, 0  , true , 0  },
+        { 1, deposit::fp32   , 0 , pusher::euler, 128, true , -1 },
+        { 2, deposit::fixed64, 0 , pusher::euler, 0  , true , 0  },
+        { 2, deposit::fixed64, 37, pusher::boris, 512, true , 0  },
+        { 2, deposit::fp32   , 0 , pusher::boris, 384, true , 0  },
+        { 2, deposit::fixed64, 0 , pusher::boris, 256, true , -1 },
+        { 2, deposit::fixed64, 0 , pusher::boris, 256, false, -1 },
+        { 3, deposit::fixed64, 0 , pusher::euler, 0  , true , 0  },
+    };
+
+    int nconfig = 0;
+    for( auto const & c : configs ) {
+        nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
+
+            test_setup ts( c.nmodes, ntiles, tile_dims, box, dt, partition, make_uint3( 2, 2, 2 * c.nmodes - 1 ), 2.0f );
+            auto & part = ts.elec.get_particles();
+            ts.elec.deposit_type = c.dep;
+            if ( c.max_np > 0 ) ts.elec.deposit_max_np = c.max_np;
+            ts.elec.push_type  = c.type;
+            ts.elec.push_block = c.block;
+            ts.elec.fused_push = c.fused;
+
+            bool const fused = ts.elec.use_fused( * ts.sim.emf.E, * ts.sim.emf.B, * ts.sim.current.J );
+            CHECK( fused == ( c.fused && c.nmodes <= 2 ), "use_fused() returned %d", fused );
+
+            char label[128];
+            snprintf( label, sizeof(label), "nmodes %d, %s%s, %s, block %d%s%s, partition %u,%u", c.nmodes,
+                ( c.dep == deposit::fixed64 ) ? "fixed64" : "fp32", ( c.max_np > 0 ) ? " (37 part./set)" : "",
+                ( c.type == pusher::boris ) ? "boris" : "euler", c.block, fused ? "" : " (push + move)",
+                c.shift ? ", shift -1" : "", partition.x, partition.y );
+            int2 const shift = make_int2( c.shift, 0 );
+
+            // Random fields
+            std::vector< std::vector<hcyl3> > Eh, Bh;
+            random_fields( ts, c.nmodes, Eh, Bh );
+            auto v = ts.sim.emf.E -> mode0().view();
+
+            std::vector<int> np, off;
+            auto p0 = host_particles( part, np, off );
+
+            uint64_t const nmove0 = ts.elec.get_nmove();
+            ts.sim.current.zero();
+            ts.elec.push_move( * ts.sim.emf.E, * ts.sim.emf.B, * ts.sim.current.J, shift );
+            uint64_t const nmove = ts.elec.get_nmove() - nmove0;
+
+            auto p1 = host_particles( part, np, off );
+            CHECK( p0.size() == p1.size(), "%s: number of particles changed", label );
+            if ( p0.size() != p1.size() ) return;
+            CHECK( nmove == p0.size(), "%s: particle pushes %lu, expected %lu", label,
+                (unsigned long) nmove, (unsigned long) p0.size() );
+
+            // Host push
+            double const alpha = (float) ( 0.5 * dt / ts.elec.m_q );
+            double max_du = 0, ene = 0;
+            auto p0u = p0;
+            for( size_t k = 0; k < p0.size(); k++ ) {
+                double u[3], ekin;
+                host_push( p0[k], Eh, Bh, v, c.type, alpha, u, ekin );
+                ene += p0[k].q * ekin;
+                p0u[k].u = make_float3( u[0], u[1], u[2] );
+
+                auto const & d = p1[k];
+                double const du = std::sqrt( (d.u.x - u[0]) * (d.u.x - u[0]) + (d.u.y - u[1]) * (d.u.y - u[1]) +
+                                             (d.u.z - u[2]) * (d.u.z - u[2]) ) /
+                                  ( 1 + std::sqrt( u[0]*u[0] + u[1]*u[1] + u[2]*u[2] ) );
+                max_du = std::max( max_du, du );
+            }
+            ene *= ts.elec.m_q * dx.x * dx.y * 2 * M_PI;
+            double const dene = std::abs( ts.elec.get_energy() - ene ) / ene;
+
+            double r[2] = { max_du, dene };
+            MPI_Allreduce( MPI_IN_PLACE, r, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+            if ( mpi::root() ) printf( "  %s: max. rel. Δu %.1e, energy %.1e\n", label, r[0], r[1] );
+            CHECK( max_du < 2e-6, "%s: momentum differs from host push by %g", label, max_du );
+            CHECK( dene < 1e-6, "%s: energy differs from host value by %g", label, dene );
+
+            // Current and new positions (host move with the host momenta)
+            long ncross[3];
+            check_move( * ts.sim.current.J, c.nmodes, p0u, p1, dt, dx, gdims, label, ncross, shift );
+        });
+    }
+
+    // Shared memory limit (32 x 32 tiles, 2 modes)
+    uint2 const td = make_uint2( 32, 32 );
+    uint2 const nt = make_uint2( 4, 2 );
+    nconfig += for_all_partitions( nt, [&]( uint2 const partition ) {
+        float2 const bx = make_float2( dx.x * nt.x * td.x, dx.y * nt.y * td.y );
+        q3d::simulation sim( 2, nt, td, bx, dt, partition, 1 );
+        q3d::species sp( "electrons", -1.0f, make_uint3( 1, 2, 3 ) );
+        sim.add_species( sp );
+        sp.deposit_type = deposit::fixed64;
+        bool const f64 = sp.use_fused( * sim.emf.E, * sim.emf.B, * sim.current.J );
+        sp.deposit_type = deposit::fp32;
+        bool const f32 = sp.use_fused( * sim.emf.E, * sim.emf.B, * sim.current.J );
+        CHECK( ! f64 && f32, "32 x 32 tiles, 2 modes: use_fused() fixed64 %d (expected 0), fp32 %d (expected 1)", f64, f32 );
+    });
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Tests the particle cell shift of the moving window
+ *        (species::advance_mov_window())
+ *
+ * @details Uniform plasma at rest (ppc.z = 2, positions inside the cell
+ *          ±0.25) and no fields, so the particles do not move. After the
+ *          window moves (a few cells), the number of particles must not
+ *          change (the particles leaving at the lower z edge are replaced by
+ *          the ones injected at the upper edge), the positions inside the
+ *          cell must still be ±0.25, and every z column must have the same
+ *          number of particles. Fused kernel (1 and 2 modes) and separate
+ *          push + move.
+ */
+int test_moving_window() {
+    test_header( __func__ );
+
+    uint2 const tile_dims = make_uint2( 16, 16 );
+    uint2 const ntiles    = make_uint2( 4, 2 );
+    uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const dx       = make_float2( 0.25f, 0.2f );
+    float2 const box      = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+
+    struct mw_config { int nmodes; bool fused; };
+    mw_config const configs[] = { { 1, true }, { 2, true }, { 2, false } };
+
+    int nconfig = 0;
+    for( auto const & c : configs ) {
+        nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
+            float const dt = 0.95f * q3d::simulation::courant( c.nmodes, dx );
+            q3d::simulation sim( c.nmodes, ntiles, tile_dims, box, dt, partition, 0 );
+            q3d::species sp( "electrons", -1.0f, make_uint3( 2, 2, 2 * c.nmodes - 1 ) );
+            auto sbc = sp.get_bc(); sbc.y.upper = q3d::species::bc::reflecting; sp.set_bc( sbc );
+            auto ebc = sim.emf.get_bc(); ebc.y.upper = q3d::emf::bc::pec; sim.emf.set_bc( ebc );
+            auto cbc = sim.current.get_bc(); cbc.y.upper = q3d::current::bc::pec; sim.current.set_bc( cbc );
+            sp.fused_push = c.fused;
+            sim.add_species( sp );
+            sim.set_moving_window();
+
+            uint64_t const np0 = sp.global_np( true );
+
+            // Window moves 3 cells
+            int const niter = std::ceil( 3.5 * dx.x / dt );
+            for( int i = 0; i < niter; i++ ) sim.advance_mov_window();
+
+            uint64_t const np1 = sp.global_np( true );
+
+            std::vector<int> np, off;
+            auto hp = host_particles( sp.get_particles(), np, off );
+            std::vector<long> col( gdims.x, 0 );
+            double dpos = 0;
+            for( auto const & p : hp ) {
+                if ( p.cell[0] >= 0 && p.cell[0] < (int) gdims.x ) col[ p.cell[0] ]++;
+                dpos = std::max( dpos, std::abs( std::abs( (double) p.x.x ) - 0.25 ) );
+            }
+            MPI_Allreduce( MPI_IN_PLACE, col.data(), gdims.x, MPI_LONG, MPI_SUM, MPI_COMM_WORLD );
+            MPI_Allreduce( MPI_IN_PLACE, &dpos, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+            long const cmin = * std::min_element( col.begin(), col.end() );
+            long const cmax = * std::max_element( col.begin(), col.end() );
+
+            if ( mpi::root() && partition.x == 1 && partition.y == 1 )
+                printf( "  nmodes %d, %s: %d iterations (t = %g), particles %lu -> %lu, per column %ld - %ld\n",
+                    c.nmodes, c.fused ? "fused" : "push + move", niter, sim.get_t(),
+                    (unsigned long) np0, (unsigned long) np1, cmin, cmax );
+
+            CHECK( np1 == np0, "nmodes %d, fused %d: number of particles changed (%lu -> %lu)", c.nmodes, c.fused,
+                (unsigned long) np0, (unsigned long) np1 );
+            CHECK( cmin == cmax, "nmodes %d, fused %d: particles per column %ld - %ld", c.nmodes, c.fused, cmin, cmax );
+            CHECK( dpos < 1e-6, "nmodes %d, fused %d: particle z positions changed (%g)", c.nmodes, c.fused, dpos );
+        });
+    }
+
+    return test_result( __func__, nconfig );
+}
+
 int main( int argc, char *argv[] ) {
 
     // Initialize the MPI environment
@@ -1224,6 +1518,8 @@ int main( int argc, char *argv[] ) {
     errors += test_q_max();
     errors += test_charge();
     errors += test_push();
+    errors += test_push_move();
+    errors += test_moving_window();
     errors += test_energy();
 
     if ( mpi::root() ) {

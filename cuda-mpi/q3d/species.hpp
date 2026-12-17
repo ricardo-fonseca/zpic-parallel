@@ -287,6 +287,33 @@ public:
     ///        deposit::fixed64)
     species::deposit deposit_type;
 
+    /**
+     * @brief Use the fused push / move / deposit kernel in push_move()
+     *        (default), if possible (see use_fused()); otherwise use the
+     *        separate push() and move() kernels
+     */
+    bool fused_push;
+
+    /**
+     * @brief Block size for the fused push / move / deposit kernel (see
+     *        push_move()): 128, 256, 384 or 512, or 0 (default) to use
+     *        opt_push_block( deposit_type )
+     */
+    int push_block;
+
+    /**
+     * @brief Default block size for the fused push / move / deposit kernel,
+     *        per accumulator type
+     *
+     * @note Provisional value, to be set from benchmarks
+     *
+     * @param d     Current deposit accumulator
+     * @return      Block size
+     */
+    static constexpr int opt_push_block( deposit const d ) {
+        return 256;
+    }
+
     /// @brief Maximum number of particles deposited per accumulator set
     ///        (deposit::fixed64 only). Must be in [1, deposit_fixed64_max_np],
     ///        defaults to deposit_fixed64_max_np; smaller values are used to
@@ -324,6 +351,8 @@ public:
         push_type = species::pusher::boris;
         deposit_type   = species::deposit::fixed64;
         deposit_max_np = deposit_fixed64_max_np;
+        fused_push     = true;
+        push_block     = 0;
 
         // Nullify pointers to data structures
         particles = nullptr;
@@ -561,6 +590,29 @@ public:
     void move( int2 const shift = make_int2(0,0) );
 
     /**
+     * @brief Checks if push_move() can use the fused push / move / deposit
+     *        kernel
+     *
+     * @param E     Electric field
+     * @param B     Magnetic field
+     * @param J     Electric current density
+     */
+    bool use_fused( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3<float> & B,
+        cyl_modes::tiled_cyl3<float> & J ) const;
+
+    /**
+     * @brief Advance particle momenta, move particles and deposit current
+     *        (fused kernel if possible, see use_fused())
+     *
+     * @param E         Electric field
+     * @param B         Magnetic field
+     * @param J         Electric current density
+     * @param shift     (optional) Cell index shift applied after the move
+     */
+    void push_move( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3<float> & B,
+        cyl_modes::tiled_cyl3<float> & J, int2 const shift = make_int2(0,0) );
+
+    /**
      * @brief Free stream particles 1 timestep
      * 
      * @note Particles are free-streamed (no momentum update), no current is deposited.
@@ -611,21 +663,17 @@ public:
     * @brief Advance particles 1 iteration
     * 
     * This routine will:
-    * 1. Advance momenta
-    * 2. Advance positions and deposit current
-    * 3. Process boundary conditions
-    * 4. Sort particles according to tiles
+    * 1. Advance momenta, positions and deposit current (push_move())
+    * 2. Process boundary conditions
+    * 3. Sort particles according to tiles
     * 
     * @param emf       EM fields
     * @param current   Electric current density
     */
     virtual void advance( emf const &emf, current &current ){
 
-        // Advance momenta
-        push( * emf.E, * emf.B );
-
-        // Advance positions and deposit current
-        move( * current.J );
+        // Advance momenta, positions and deposit current
+        push_move( * emf.E, * emf.B, * current.J );
 
         // Process physical boundary conditions
         process_bc();
@@ -641,11 +689,10 @@ public:
     * @brief Advance particles 1 iteration
     * 
     * This routine will:
-    * 1. Advance momenta
-    * 2. Advance positions and deposit current
-    * 3. Process boundary conditions
-    * 4. Handle moving window algorithm
-    * 5. Sort particles according to tiles
+    * 1. Advance momenta, positions and deposit current (push_move())
+    * 2. Process boundary conditions
+    * 3. Handle moving window algorithm
+    * 4. Sort particles according to tiles
     * 
     * @note The window move is checked at time (iter+1)*dt, i.e. the same
     *       time used by emf::advance() and current::advance() after their
@@ -656,12 +703,9 @@ public:
     */
     virtual void advance_mov_window( emf const &emf, current &current ){
 
-        // Advance momenta
-        push( * emf.E, * emf.B );
-
         if ( mov_window.needs_move((iter+1) * dt ) ) {
-            // Advance positions, deposit current and shift particles
-            move( * current.J, make_int2(-1,0) );
+            // Advance momenta, positions, deposit current and shift particles
+            push_move( * emf.E, * emf.B, * current.J, make_int2(-1,0) );
 
             // Process boundary conditions
             process_bc();
@@ -691,8 +735,8 @@ public:
             }
 
         } else {
-            // Advance positions and deposit current
-            move( * current.J );
+            // Advance momenta, positions and deposit current
+            push_move( * emf.E, * emf.B, * current.J );
 
             // Process physical boundary conditions
             process_bc();

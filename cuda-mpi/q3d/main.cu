@@ -48,8 +48,17 @@ struct run_options {
     /// @brief Current accumulation in the move / deposit kernels
     q3d::species::deposit deposit = q3d::species::deposit::fixed64;
 
-    /// @brief Sets the current deposit options of a species
-    void set_deposit( q3d::species & sp ) const { sp.deposit_type = deposit; }
+    /// @brief Fused push / move / deposit kernel block size (0 - default)
+    int push_block = 0;
+    /// @brief Use the fused push / move / deposit kernel (if possible)
+    bool fused = true;
+
+    /// @brief Sets the current deposit and push options of a species
+    void set_deposit( q3d::species & sp ) const {
+        sp.deposit_type = deposit;
+        sp.push_block   = push_block;
+        sp.fused_push   = fused;
+    }
 
     /// @brief Global number of tiles, using `def` if not set
     uint2 get_ntiles( uint2 const def ) const { return ( ntiles.x > 0 ) ? ntiles : def; }
@@ -191,6 +200,11 @@ void print_info( char const * name, q3d::simulation & sim, int const nmodes, uin
     std::cout << "Total particles  : " << np << '\n';
     std::cout << "dt               : " << dt << '\n';
     std::cout << "Deposit          : " << deposit_name( opt.deposit ) << '\n';
+    std::cout << "Push / move      : ";
+    if ( ! opt.fused ) std::cout << "push + move kernels\n";
+    else if ( nmodes > 2 ) std::cout << "push + move kernels (nmodes > 2)\n";
+    else std::cout << "fused kernel, block " << ( ( opt.push_block > 0 ) ? opt.push_block :
+        q3d::species::opt_push_block( opt.deposit ) ) << " (if it fits in shared memory)\n";
     std::cout << "Iterations       : " << imax << " (t = " << imax * double( dt ) << ")\n";
     std::cout << "Diagnostics      : ";
     if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
@@ -365,7 +379,7 @@ void test_pwfa( run_options const & opt ) {
  */
 void cli_help( char * argv0 ) {
     std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-p px,py] [-g nx,ny] [-T tx,ty]\n";
-    std::cerr << "       [-n iter] [-d ndump] [-m mode]\n";
+    std::cerr << "       [-n iter] [-d ndump] [-m mode] [-k block]\n";
     std::cerr << '\n';
     std::cerr << "Options:\n";
     std::cerr << "  -h              Display this message and exit\n";
@@ -387,6 +401,9 @@ void cli_help( char * argv0 ) {
     std::cerr << "                  and carry, 46 fractional bits in units of the maximum particle\n";
     std::cerr << "                  charge q_max, contributions >= 2.4e-7 q_max are summed exactly)\n";
     std::cerr << "                  or 'float' (float atomics), see species::deposit\n";
+    std::cerr << "  -k <block>      Fused push / move / deposit kernel (1 or 2 modes) block size:\n";
+    std::cerr << "                  128, 256, 384 or 512 (default " << q3d::species::opt_push_block( q3d::species::deposit::fixed64 ) << "), or 'split'\n";
+    std::cerr << "                  to use separate push and move kernels\n";
     std::cerr << '\n';
     std::cerr << "Available tests: lwfa, pwfa\n";
 }
@@ -418,7 +435,7 @@ int main( int argc, char *argv[] ) {
     std::string test = "lwfa";
     int silent = 0;
     int c;
-    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:m:" ) ) != -1 ) {
+    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:m:k:" ) ) != -1 ) {
         bool ok = true;
         switch ( c ) {
         case 't':
@@ -440,6 +457,14 @@ int main( int argc, char *argv[] ) {
         case 'd':
             opt.ndump = std::atoi( optarg );
             ok = opt.ndump >= 0;
+            break;
+        case 'k':
+            if ( std::string( optarg ) == "split" ) opt.fused = false;
+            else {
+                opt.push_block = std::atoi( optarg );
+                if ( opt.push_block != 128 && opt.push_block != 256 &&
+                     opt.push_block != 384 && opt.push_block != 512 ) ok = false;
+            }
             break;
         case 'm':
             if ( std::string( optarg ) == "float" ) opt.deposit = q3d::species::deposit::fp32;

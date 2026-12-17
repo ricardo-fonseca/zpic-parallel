@@ -1957,6 +1957,268 @@ void push_n (
     }
 }
 
+/**
+ * @brief Minimum number of resident blocks per SM for the fused push / move /
+ *        deposit kernels (__launch_bounds__), limits the number of registers
+ *        to 65536 / ( 2 * Block )
+ *
+ * @note The kernels keep the E and B tiles of all modes and the current
+ *       accumulator in shared memory. For 16 x 16 tiles with guard cells
+ *       {1,2} (364 nodes) and 2 modes this is 52.4 kB (fixed64) or 39.3 kB
+ *       (fp32), so at most 3 (fixed64) or 4 (fp32) blocks fit in an A100 SM
+ *       (164 kB). The block size is set by species::push_block.
+ */
+int constexpr opt_fused_sm_blocks = 2;
+
+/// @brief Minimum number of blocks for the fused push / move / deposit
+/// kernels (multiple blocks per tile if the number of tiles is small)
+int constexpr opt_fused_min_blocks = 2048;
+
+/**
+ * @brief Interpolates E and B (modes 0 and 1) at the particle position and
+ *        returns the cartesian field components
+ *
+ * @param E_m0, B_m0    E and B fields, mode 0 (node (0,0) of the tile)
+ * @param E_m1, B_m1    E and B fields, mode 1 (node (0,0) of the tile),
+ *                      ignored if nmodes == 1
+ * @param jstride       Field grid y stride
+ * @param ix            Particle cell
+ * @param x             Particle position inside the cell
+ * @param th            Particle angular position (cos θ, sin θ)
+ * @param cart_e        [out] E field (cartesian)
+ * @param cart_b        [out] B field (cartesian)
+ */
+template< int nmodes >
+__device__ inline void get_cart_fld(
+    cyl3<float> const * const __restrict__ E_m0, cyl3<float> const * const __restrict__ B_m0,
+    cyl3<complex_t> const * const __restrict__ E_m1, cyl3<complex_t> const * const __restrict__ B_m1,
+    int const jstride, int2 const ix, float2 const x, float2 const th,
+    float3 & cart_e, float3 & cart_b )
+{
+    cyl3<float> e, b;
+    interpolate_fld( E_m0, B_m0, jstride, ix, x, e, b );
+
+    const auto cos_th = th.x;
+    const auto sin_th = th.y;
+
+    if constexpr ( nmodes > 1 ) {
+        cyl3<complex_t> e1, b1;
+        interpolate_fld( E_m1, B_m1, jstride, ix, x, e1, b1 );
+
+        e.z  += fma( cos_th, e1.z.real( ),  -sin_th * e1.z.imag( ) );
+        e.r  += fma( cos_th, e1.r.real( ),  -sin_th * e1.r.imag( ) );
+        e.th += fma( cos_th, e1.th.real( ), -sin_th * e1.th.imag( ) );
+
+        b.z  += fma( cos_th, b1.z.real( ),  -sin_th * b1.z.imag( ) );
+        b.r  += fma( cos_th, b1.r.real( ),  -sin_th * b1.r.imag( ) );
+        b.th += fma( cos_th, b1.th.real( ), -sin_th * b1.th.imag( ) );
+    }
+
+    // Convert to cartesian components
+    cart_e = make_float3(
+        fma( e.r, cos_th, - e.th * sin_th ),
+        fma( e.r, sin_th, + e.th * cos_th ),
+        e.z
+    );
+
+    cart_b = make_float3(
+        fma( b.r, cos_th, - b.th * sin_th ),
+        fma( b.r, sin_th, + b.th * cos_th ),
+        b.z
+    );
+}
+
+/**
+ * @brief Kernel for advancing particle momenta, moving particles, depositing
+ *        current and (optionally) shifting particle cell indices (fused push
+ *        / move / deposit), 1 or 2 modes
+ *
+ * @note Launch with grid( local tiles, blocks_per_tile ) and `Block`
+ *       threads, see move_deposit_0(). E, B and current must use the same
+ *       tiling (guard cells). Requires
+ *         2 * tile_vol * sizeof( cyl3<float> ) + 3 * tile_vol * A::planes * 4
+ *       bytes of dynamic shared memory for 1 mode, plus
+ *         2 * tile_vol * sizeof( cyl3<complex_t> ) + 6 * tile_vol * A::planes * 4
+ *       for 2 modes.
+ * @note The current is accumulated in shared memory using the accumulator
+ *       type A, in units of q_max, in sets of at most `max_np` particles
+ *       (A::sets), see move_deposit_0(). The E and B tiles are copied to
+ *       shared memory once.
+ * @note Current is deposited using the unshifted cell indices; the shift is
+ *       only applied to the stored cell index (used by the moving window).
+ *
+ * @tparam type          Pusher type
+ * @tparam A             Shared memory accumulator type (see acc::)
+ * @tparam Block         Block size (__launch_bounds__)
+ * @tparam nmodes        Number of modes (1 or 2)
+ * @param part           Particle data
+ * @param E_grid_m0      E field, mode 0
+ * @param B_grid_m0      B field, mode 0
+ * @param E_grid_m1      E field, mode 1 (ignored if nmodes == 1)
+ * @param B_grid_m1      B field, mode 1 (ignored if nmodes == 1)
+ * @param alpha          Normalization parameter (0.5 dt / m_q)
+ * @param current_m0     Electric current, mode 0
+ * @param current_m1     Electric current, mode 1 (ignored if nmodes == 1)
+ * @param dt_dx          Ratio between time step and cell size (z/r)
+ * @param q_max          Maximum particle charge (|q| <= q_max)
+ * @param max_np         Maximum number of particles per set (A::sets only)
+ * @param shift          Cell index shift applied after the move
+ * @param d_energy       (out) Total particle energy (added)
+ * @param d_nmove        (out) Number of particles pushed (for performance metrics)
+ */
+template< species::pusher type, class A, int Block, int nmodes >
+__global__ __launch_bounds__(Block, opt_fused_sm_blocks)
+void push_move_deposit(
+    cyl_part::particles_view const part,
+    grid::tiled_cyl3_view<float> const E_grid_m0, grid::tiled_cyl3_view<float> const B_grid_m0,
+    grid::tiled_cyl3_view<complex_t> const E_grid_m1, grid::tiled_cyl3_view<complex_t> const B_grid_m1,
+    float const alpha,
+    grid::tiled_cyl3_view<float> current_m0, grid::tiled_cyl3_view<complex_t> current_m1,
+    float2 const dt_dx, float const q_max, int const max_np, int2 const shift,
+    double * const __restrict__ d_energy,
+    unsigned long long * const __restrict__ d_nmove )
+{
+    static_assert( nmodes == 1 || nmodes == 2, "push_move_deposit: nmodes must be 1 or 2" );
+
+    const int tile_id   = blockIdx.x;
+    const int tile_np   = part.tile_np[ tile_id ];
+
+    // Select subset of particles to process (if gridDim.y > 1)
+    const int set_size = roundup<gpu::warp_size>(( tile_np + gridDim.y - 1 ) / gridDim.y);
+    const int begin = blockIdx.y * set_size;
+
+    // If the block does not have any particles to process return
+    if ( begin >= tile_np ) return;
+    const int end   = ( begin + set_size < tile_np ) ? begin + set_size : tile_np;
+
+    using word = typename A::word;
+
+    int const vol = E_grid_m0.tile_vol;
+
+    /// @brief Shared memory block: E / B (mode 1, if any), E / B (mode 0),
+    /// current accumulator (mode 0, then mode 1 if any)
+    gpu::block::shared_buffer shm;
+
+    cyl3<complex_t> * __restrict__ E_local_m1 = nullptr;
+    cyl3<complex_t> * __restrict__ B_local_m1 = nullptr;
+    if constexpr ( nmodes > 1 ) {
+        E_local_m1 = shm.get< cyl3<complex_t> >( vol );
+        B_local_m1 = shm.get< cyl3<complex_t> >( vol );
+        gpu::block::memcpy( E_local_m1, E_grid_m1.tile_buffer(tile_id), vol );
+        gpu::block::memcpy( B_local_m1, B_grid_m1.tile_buffer(tile_id), vol );
+    }
+
+    auto * __restrict__ E_local_m0 = shm.get< cyl3<float> >( vol );
+    auto * __restrict__ B_local_m0 = shm.get< cyl3<float> >( vol );
+    gpu::block::memcpy( E_local_m0, E_grid_m0.tile_buffer(tile_id), vol );
+    gpu::block::memcpy( B_local_m0, B_grid_m0.tile_buffer(tile_id), vol );
+
+    int const offset = E_grid_m0.inner_offset;
+    auto const * const __restrict__ E_m0 = & E_local_m0[ offset ];
+    auto const * const __restrict__ B_m0 = & B_local_m0[ offset ];
+    auto const * const __restrict__ E_m1 = ( nmodes > 1 ) ? & E_local_m1[ offset ] : nullptr;
+    auto const * const __restrict__ B_m1 = ( nmodes > 1 ) ? & B_local_m1[ offset ] : nullptr;
+
+    /// @brief [shared] Local copy of current density, mode 0 (3 values per
+    /// node, A::planes planes of `plane0` words) followed by mode 1 (6 values
+    /// per node, A::planes planes of `plane1` words), if any
+    int const plane0 = 3 * current_m0.tile_vol;
+    int const plane1 = ( nmodes > 1 ) ? 6 * current_m1.tile_vol : 0;
+    word * __restrict__ const buf0 = shm.get< word >( ( plane0 + plane1 ) * A::planes );
+    word * __restrict__ const buf1 = & buf0[ plane0 * A::planes ];
+
+    word * __restrict__ const J0 = & buf0[ 3 * current_m0.inner_offset ];
+    word * __restrict__ const J1 = & buf1[ 6 * current_m0.inner_offset ];
+    const int jstride = current_m0.tile_ystride();
+    const int fstride = E_grid_m0.tile_ystride();
+
+    // Accumulator units: values are stored in units of `unit`, and particles
+    // add ( q / q_max ) qs * (displacement, weights)
+    float unit, qs;
+    A::units( q_max, unit, qs );
+    float const qscale = qs / q_max;
+    const int set_np = A::sets ? max_np : end - begin;
+
+    const int part_offset  = part.tile_offset[ tile_id ];
+    auto * __restrict__ ix = &part.ix[ part_offset ];
+    auto * __restrict__ x  = &part.x[ part_offset ];
+    auto * __restrict__ u  = &part.u[ part_offset ];
+    auto * __restrict__ th = &part.th[ part_offset ];
+    auto * __restrict__ q  = &part.q[ part_offset ];
+
+    const int ir0 = ( part.local_tile_start.y + tile_id / part.local_ntiles.x ) * part.tile_dims.y;
+
+    float * __restrict__ const dev_J0 = reinterpret_cast< float * > ( current_m0.tile_buffer( tile_id ) );
+    float * __restrict__ const dev_J1 = ( nmodes > 1 ) ?
+        reinterpret_cast< float * > ( current_m1.tile_buffer( tile_id ) ) : nullptr;
+
+    double energy = 0;
+
+    // Process particles in sets of at most set_np particles
+    for( int set_begin = begin; set_begin < end; set_begin += set_np ) {
+        const int set_end = ( set_begin + set_np < end ) ? set_begin + set_np : end;
+
+        // Zero local current buffers (contiguous); the sync also makes the
+        // E / B copies visible
+        gpu::block::zero( buf0, ( plane0 + plane1 ) * A::planes );
+        gpu::block::sync();
+
+        for( int i = set_begin + gpu::block::thread_rank(); i < set_end; i += gpu::block::num_threads() ) {
+            int2   const pix = ix[i];
+            float2 const px  = x[i];
+            float2 const pth = th[i];
+            float  const pq  = q[i];
+
+            // Interpolate field
+            float3 e, b;
+            get_cart_fld< nmodes >( E_m0, B_m0, E_m1, B_m1, fstride, pix, px, pth, e, b );
+
+            // Advance momentum
+            float3 pu = u[i];
+            double ekin = 0;
+            if constexpr ( type == species::pusher::boris ) pu = dudt_boris( alpha, e, b, pu, ekin );
+            if constexpr ( type == species::pusher::euler ) pu = dudt_boris_euler( alpha, e, b, pu, ekin );
+
+            // Particles have different weights (charge q ∝ r)
+            energy += pq * ekin;
+
+            // Move particle and deposit current
+            cyl_traj t;
+            get_traj( ir0, dt_dx, pu, pix, px, pth, t );
+
+            float const pqs = pq * qscale;
+            dep_traj_0<A>( t, pqs, J0, plane0, jstride );
+            if constexpr ( nmodes > 1 ) dep_traj_m<A>( 1, t, pqs, J1, plane1, jstride );
+
+            // Store result
+            u[i] = pu;
+            store_pos( t, pix, px, shift, ix[i], x[i], th[i] );
+        }
+
+        gpu::block::sync();
+
+        // Add current to global buffers using coalesced access
+        acc::store<A>( buf0, plane0, plane0, dev_J0, unit );
+        if constexpr ( nmodes > 1 ) acc::store<A>( buf1, plane1, plane1, dev_J1, unit );
+
+        // Make sure all threads are done with the shared memory buffers
+        // before they are zeroed for the next set
+        gpu::block::sync();
+    }
+
+    // Add up energy from all particles
+    energy = gpu::warp::reduce_add( energy );
+    if ( gpu::warp::thread_rank() == 0 ) {
+        gpu::device::atomic_fetch_add( d_energy, energy );
+    }
+
+    if ( gpu::block::thread_rank() == 0 && blockIdx.y == 0 ) {
+        // Update total particle pushes counter (for performance metrics)
+        unsigned long long np64 = tile_np;
+        gpu::device::atomic_fetch_add( d_nmove, np64 );
+    }
+}
+
 __global__
 /**
  * @brief Physical boundary conditions for the z direction 
@@ -2501,6 +2763,157 @@ void species::push( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3<floa
             );
         } break;
         }
+    };
+
+    switch ( push_type ) {
+    case species::pusher::euler:
+        launch( std::integral_constant< species::pusher, species::pusher::euler >{} );
+        break;
+    case species::pusher::boris:
+    default:
+        launch( std::integral_constant< species::pusher, species::pusher::boris >{} );
+        break;
+    }
+}
+
+/**
+ * @brief Calls f( std::integral_constant<int, Block> ) for a runtime block
+ *        size (see species::push_block)
+ *
+ * @tparam F            Generic lambda function type
+ * @param block         Block size: 128, 256, 384 or 512
+ * @param f             Lambda function that launches the kernel
+ */
+template < typename F >
+inline void dispatch_push_block( int const block, F && f ) {
+    switch( block ) {
+    case 128: f( std::integral_constant< int, 128 >{} ); break;
+    case 256: f( std::integral_constant< int, 256 >{} ); break;
+    case 384: f( std::integral_constant< int, 384 >{} ); break;
+    case 512: f( std::integral_constant< int, 512 >{} ); break;
+    default:
+        util::fatal( "species::push_move(), invalid push_block (" + std::to_string( block ) +
+                     "), must be 128, 256, 384 or 512" );
+    }
+}
+
+/**
+ * @brief Shared memory required by the fused push / move / deposit kernel
+ *
+ * @param nmodes    Number of modes (1 or 2)
+ * @param vol       Tile volume (E, B and J use the same tiling)
+ * @param wsize     Accumulator word size times number of planes
+ * @return          Shared memory size (bytes)
+ */
+inline size_t fused_shm_size( int const nmodes, size_t const vol, size_t const wsize ) {
+    size_t shm = 2 * vol * sizeof( cyl3<float> ) + 3 * vol * wsize;
+    if ( nmodes > 1 ) shm += 2 * vol * sizeof( cyl3<complex_t> ) + 6 * vol * wsize;
+    return shm;
+}
+
+/**
+ * @brief Checks if the fused push / move / deposit kernel can be used
+ *
+ * @note Requires nmodes <= 2, `fused_push`, the same tiling for E, B and J,
+ *       and enough shared memory (e.g. 2 modes, fixed64 and 32 x 32 tiles
+ *       require 177 kB, more than the 163 kB available on an A100)
+ */
+bool species::use_fused( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3<float> & B,
+    cyl_modes::tiled_cyl3<float> & J ) const
+{
+    if ( ! fused_push || nmodes > 2 ) return false;
+
+    auto & E0 = E.mode0(); auto & B0 = B.mode0(); auto & J0 = J.mode0();
+    if ( E0.tile_vol != B0.tile_vol || E0.tile_vol != J0.tile_vol ||
+         E0.inner_offset != J0.inner_offset || B0.inner_offset != J0.inner_offset ||
+         E0.view().tile_ystride() != J0.view().tile_ystride() ) return false;
+
+    size_t wsize = 0;
+    acc::dispatch< deposit_fixed64_bits >( deposit_type, [&] ( auto ac ) {
+        using A = typename decltype(ac)::type;
+        wsize = A::planes * sizeof( typename A::word );
+    });
+
+    return fused_shm_size( nmodes, E0.tile_vol, wsize ) <= gpu::block::shared_mem_size();
+}
+
+/**
+ * @brief Advance particle momenta, move particles, deposit current and
+ *        (optionally) shift particle cell indices
+ *
+ * @note Uses a single (fused) kernel if use_fused() is true, otherwise
+ *       calls push() and move()
+ * @note Current is accumulated on existing data, and deposited using the
+ *       unshifted cell indices. The particle energy (time centered) is
+ *       computed in the push.
+ *
+ * @param E         Electric field
+ * @param B         Magnetic field
+ * @param J         Electric current density
+ * @param shift     (optional) Cell index shift applied after the move
+ */
+void species::push_move( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3<float> & B,
+    cyl_modes::tiled_cyl3<float> & J, int2 const shift )
+{
+    if ( ! use_fused( E, B, J ) ) {
+        push( E, B );
+        move( J, shift );
+        return;
+    }
+
+    if ( deposit_type == species::deposit::fixed64 &&
+         ( deposit_max_np < 1 || deposit_max_np > deposit_fixed64_max_np ) ) {
+        util::fatal( "species::push_move(): deposit_max_np must be in the range [1, " +
+            std::to_string( deposit_fixed64_max_np ) + "]" );
+    }
+
+    const float alpha = 0.5 * dt / m_q;
+    const float2 dt_dx = make_float2( dt / dx.x, dt / dx.y );
+    float const q_max = get_q_max();
+
+    // Zero particle energy
+    gpu::device::zero( d_energy, 1 );
+
+    auto ntiles = particles -> get_local_ntiles();
+    int const nlt = ntiles.x * ntiles.y;
+
+    // If number of tiles is small use multiple blocks per tile
+    int tile_blocks = kernel::opt_fused_min_blocks / nlt;
+    if ( tile_blocks < 1 ) tile_blocks = 1;
+    dim3 grid( nlt, tile_blocks );
+
+    auto & E0 = E.mode0(); auto & B0 = B.mode0(); auto & J0 = J.mode0();
+
+    // Mode 1 grids (2 modes only)
+    using view1 = grid::tiled_cyl3_view<complex_t>;
+    view1 const E1v = ( nmodes > 1 ) ? E.mode(1).view() : view1{};
+    view1 const B1v = ( nmodes > 1 ) ? B.mode(1).view() : view1{};
+    view1 const J1v = ( nmodes > 1 ) ? J.mode(1).view() : view1{};
+
+    auto launch_modes = [&] ( auto pc, auto ac, auto bc, auto mc ) {
+        constexpr auto type  = decltype(pc)::value;
+        using A              = typename decltype(ac)::type;
+        constexpr int Block  = decltype(bc)::value;
+        constexpr int NM     = decltype(mc)::value;
+        size_t const shm_size = fused_shm_size( NM, E0.tile_vol, A::planes * sizeof( typename A::word ) );
+        gpu::block::set_shmem_size( kernel::push_move_deposit<type, A, Block, NM>, shm_size );
+        kernel::push_move_deposit<type, A, Block, NM> <<< grid, Block, shm_size >>> (
+            particles -> view(), E0.view(), B0.view(), E1v, B1v, alpha,
+            J0.view(), J1v, dt_dx, q_max, deposit_max_np, shift, d_energy, d_nmove
+        );
+        gpu::device::check_launch_if_enabled();
+    };
+
+    // Launch the fused kernel for the pusher, accumulator, block size and
+    // number of modes
+    int const block = ( push_block > 0 ) ? push_block : opt_push_block( deposit_type );
+    auto launch = [&] ( auto pc ) {
+        acc::dispatch< deposit_fixed64_bits >( deposit_type, [&] ( auto ac ) {
+            dispatch_push_block( block, [&] ( auto bc ) {
+                if ( nmodes == 1 ) launch_modes( pc, ac, bc, std::integral_constant< int, 1 >{} );
+                else               launch_modes( pc, ac, bc, std::integral_constant< int, 2 >{} );
+            });
+        });
     };
 
     switch ( push_type ) {
