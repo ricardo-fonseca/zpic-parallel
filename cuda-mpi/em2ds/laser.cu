@@ -94,7 +94,11 @@ inline float lon_env( const laser::envelope & env, const float z ) {
 /**
  * @brief Ensures div F = 0 by modifying the x component of F
  * 
- * @note Solves kx Fx + ky Fy = 0 for Fx. The kx = 0 column is set to 0.
+ * @note Solves kx Fx + ky Fy = 0 for Fx. On the kx = 0 column Fx is set to 0
+ *       and the longitudinal part of (Fx, Fy), i.e. Fy for ky != 0, is
+ *       removed, so that the field is purely transverse (the PSATD solver
+ *       assumes `fEt` and `fB` have no longitudinal component, see
+ *       em3ds::laser). Fz is always transverse (k is in the x-y plane).
  *       Must be called with grid( local_dims.y ).
  * 
  * @param view      View of k-space laser field data
@@ -111,8 +115,8 @@ void lon_x(
     const int kiy = view.local_start.y + iy;
     const float ky = ( ( 2 * kiy < int( view.global_dims.y ) ) ? kiy : ( kiy - int( view.global_dims.y ) ) ) * dk.y;
 
-    complex_t       * const __restrict__ fld_x = view.x_buffer;
-    complex_t const * const __restrict__ fld_y = view.y_buffer;
+    complex_t * const __restrict__ fld_x = view.x_buffer;
+    complex_t * const __restrict__ fld_y = view.y_buffer;
     const int ystride = view.local_dims.x;
 
     for( auto ix = gpu::block::thread_rank(); ix < view.local_dims.x; ix += gpu::block::num_threads() ) {
@@ -122,8 +126,14 @@ void lon_x(
         // index, otherwise nodes with local_start.x > 0 would zero their
         // first column
         const int   kix = view.local_start.x + ix;
-        const float kx  = kix * dk.x;
-        fld_x[idx] = ( kix > 0 ) ? - ky * fld_y[idx] / kx : 0.f;
+        if ( kix > 0 ) {
+            const float kx  = kix * dk.x;
+            fld_x[idx] = - ky * fld_y[idx] / kx;
+        } else {
+            // kx = 0: k is along y, so Fy is the longitudinal part
+            fld_x[idx] = 0.f;
+            if ( kiy != 0 ) fld_y[idx] = 0.f;
+        }
     }
 }
 

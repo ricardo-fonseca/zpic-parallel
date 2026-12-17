@@ -84,8 +84,9 @@ inline float rgamma( const float3 u ) {
  * @brief Interpolate EM field values at particle position using linear 
  * (1st order) interpolation.
  * 
- * @note The EM fields are assumed to be organized according to the Yee scheme with
- * the charge defined at lower left corner of the cell
+ * @note All field components are defined at the grid nodes (lower left
+ *       corner of the cell, co-located, as produced by the spectral solver),
+ *       the same position as the charge; there is no Yee staggering
  * 
  * @param E         Pointer to position (0,0) of E field grid
  * @param B         Pointer to position (0,0) of B field grid

@@ -21,6 +21,7 @@
 #include <string>
 #include <algorithm>
 #include <cmath>
+#include <complex>
 
 #include "core/gpu.cuh"
 #include "parallel/mpi.hpp"
@@ -33,6 +34,7 @@
 #include "grid/fft.cuh"
 
 #include "em2ds.hpp"
+#include "laser.hpp"
 
 /// @brief Number of failed checks on the local process
 static int nerr = 0;
@@ -932,6 +934,129 @@ int test_field_gc() {
 }
 
 /**
+ * @brief Tests the Gaussian laser (em2ds::laser::gaussian)
+ *
+ * @details A short (few wavelengths) Gaussian pulse, with noticeable kx = 0
+ *          content, is added with the filter disabled. Then:
+ *          - the z components (E_z, B_z, not changed by lon_x()) must match
+ *            the real space fields set by laser::gaussian::launch(), and the
+ *            y components may only differ by the kx = 0 correction of
+ *            lon_x(), i.e. by an amount that does not depend on x
+ *          - the k-space fields fEt / fB must be divergence free for all
+ *            modes, purely transverse on the kx = 0 column (F_x = 0, and
+ *            F_y = 0 for ky != 0)
+ *          - the field energy must be conserved over 60 iterations (the
+ *            PSATD solver assumes purely transverse fEt / fB; a
+ *            longitudinal part oscillates instead of staying constant)
+ */
+int test_laser_gaussian() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint2  const pdims     = test_partition();
+    uint2  const tile_dims = make_uint2( 16, 16 );
+    uint2  const ntiles    = make_uint2( 4, 2 * pdims.y );
+    uint2  const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const dx        = make_float2( 0.1f, 0.2f );
+    float2 const box       = make_float2( gdims.x * dx.x, gdims.y * dx.y );
+    float  const dt        = 0.05f;
+
+    mpi::cart2d parallel( pdims );
+    em2ds::emf emf( ntiles, tile_dims, box, dt, parallel );
+
+    em2ds::laser::gaussian laser;
+    laser.start = 4.0;
+    laser.fwhm = 1.5;
+    laser.a0 = 0.1;
+    laser.omega0 = 2 * M_PI;
+    laser.polarization = M_PI / 4;
+    laser.W0 = 0.6;
+    laser.focus = 3.0;
+    laser.axis = box.y / 2;
+    laser.filter = make_float2( 1, 1 );
+    CHECK( laser.add( emf ) == 0, "laser::add() failed" );
+    double const amp = laser.omega0 * laser.a0;
+
+    // Real space fields set by launch() (before lon_x())
+    grid::tiled2d_vec3<float> lE( ntiles, tile_dims, emf.E -> gc, parallel );
+    grid::tiled2d_vec3<float> lB( ntiles, tile_dims, emf.B -> gc, parallel );
+    lE.zero(); lB.zero();
+    laser.launch( lE, lB, box );
+
+    auto const gE = gather_global( * emf.E, parallel.get_comm() );
+    auto const gB = gather_global( * emf.B, parallel.get_comm() );
+    auto const rE = gather_global( lE, parallel.get_comm() );
+    auto const rB = gather_global( lB, parallel.get_comm() );
+
+    // z: unchanged; y: x independent difference (kx = 0 correction)
+    double errz = 0, erry = 0, corr = 0;
+    for( unsigned j = 0; j < gdims.y; j++ ) {
+        double d0[2] = { 0, 0 };
+        for( unsigned i = 0; i < gdims.x; i++ ) {
+            size_t const k = 3 * ( (size_t) j * gdims.x + i );
+            errz = std::max( { errz, std::abs( gE[k+2] - rE[k+2] ), std::abs( gB[k+2] - rB[k+2] ) } );
+            double const d[2] = { gE[k+1] - rE[k+1], gB[k+1] - rB[k+1] };
+            for( int c = 0; c < 2; c++ ) {
+                if ( i == 0 ) d0[c] = d[c];
+                erry = std::max( erry, std::abs( d[c] - d0[c] ) );
+                corr = std::max( corr, std::abs( d[c] ) );
+            }
+        }
+    }
+    CHECK( errz < 1e-5 * amp, "z components differ from the launched fields by %g (amplitude %g)", errz, amp );
+    CHECK( erry < 1e-5 * amp, "y components differ from the launched fields by an x dependent amount %g (amplitude %g)", erry, amp );
+    CHECK( corr < 5e-3 * amp, "kx = 0 correction too large (%g, amplitude %g)", corr, amp );
+
+    // Spectral divergence and the kx = 0 column
+    float2 const dk = grid::fft::dk( box );
+    double div = 0, ref = 0, f0 = 0;
+    for( auto * f : { emf.fEt, emf.fB } ) {
+        uint2 const kd = f -> get_local_dims(), ks = f -> get_local_start(), gk = f -> get_global_dims();
+        size_t const n = f -> buffer_size();
+        std::vector< em2ds::emf::complex_t > hx( n ), hy( n ), hz( n );
+        gpu::device::memcpy_tohost( hx.data(), f -> x(), n );
+        gpu::device::memcpy_tohost( hy.data(), f -> y(), n );
+        gpu::device::memcpy_tohost( hz.data(), f -> z(), n );
+        for( unsigned j = 0; j < kd.y; j++ ) for( unsigned i = 0; i < kd.x; i++ ) {
+            size_t const idx = (size_t) j * kd.x + i;
+            float2 const kv = grid::fft::k( make_int2( ks.x + i, ks.y + j ), gk, dk );
+            std::complex<double> const fx( hx[idx].real(), hx[idx].imag() );
+            std::complex<double> const fy( hy[idx].real(), hy[idx].imag() );
+            std::complex<double> const fz( hz[idx].real(), hz[idx].imag() );
+            if ( ks.x + i == 0 ) {
+                f0 = std::max( f0, std::abs( fx ) );
+                if ( ks.y + j != 0 ) f0 = std::max( f0, std::abs( fy ) );
+            }
+            div = std::max( div, std::abs( (double) kv.x * fx + (double) kv.y * fy ) );
+            ref = std::max( ref, std::sqrt( (double) kv.x * kv.x + (double) kv.y * kv.y ) *
+                                 std::sqrt( std::norm( fx ) + std::norm( fy ) + std::norm( fz ) ) );
+        }
+    }
+    double gref;
+    MPI_Allreduce( &ref, &gref, 1, MPI_DOUBLE, MPI_MAX, parallel.get_comm() );
+    CHECK( div < 1e-5 * gref, "spectral divergence %g (reference %g)", div, gref );
+    CHECK( f0 == 0, "kx = 0 column not purely transverse (%g)", f0 );
+
+    // Energy conservation
+    double3 eE0, eB0, eE1, eB1;
+    emf.get_energy( eE0, eB0 );
+    for( int n = 0; n < 60; n++ ) emf.advance();
+    emf.get_energy( eE1, eB1 );
+    double const e0 = eE0.x + eE0.y + eE0.z + eB0.x + eB0.y + eB0.z;
+    double const e1 = eE1.x + eE1.y + eE1.z + eB1.x + eB1.y + eB1.z;
+    // Without the kx = 0 correction the relative change is ~1e-5 (emulator)
+    CHECK( std::abs( e1 - e0 ) < 2e-6 * e0, "energy %g -> %g (relative change %g)", e0, e1, ( e1 - e0 ) / e0 );
+    CHECK( eE0.x > 0, "no longitudinal field" );
+
+    if ( mpi::root() )
+        printf( "  kx = 0 correction %.2e, divergence %.1e, energy change %.1e (relative)\n",
+            corr / amp, div / gref, std::abs( e1 - e0 ) / e0 );
+    nconfig++;
+
+    return test_result( __func__, nconfig );
+}
+
+/**
  * @brief Tests the energy diagnostic (simulation::advance( true ),
  *        simulation::get_energy())
  *
@@ -1069,6 +1194,7 @@ int main( int argc, char *argv[] ) {
     errors += test_tile_exit();
     errors += test_species_tiles();
     errors += test_field_gc();
+    errors += test_laser_gaussian();
     errors += test_energy();
 
     if ( mpi::root() ) {
