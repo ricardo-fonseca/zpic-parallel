@@ -402,7 +402,8 @@ void cli_help( char * argv0 ) {
     std::cerr << "                  charge q_max, contributions >= 2.4e-7 q_max are summed exactly)\n";
     std::cerr << "                  or 'float' (float atomics), see species::deposit\n";
     std::cerr << "  -k <block>      Fused push / move / deposit kernel (1 or 2 modes) block size:\n";
-    std::cerr << "                  128, 256, 384 or 512 (default " << q3d::species::opt_push_block( q3d::species::deposit::fixed64 ) << "), or 'split'\n";
+    std::cerr << "                  128, 256, 384 or 512 (default " << q3d::species::opt_push_block( q3d::species::deposit::fixed64 )
+              << " for fixed64, " << q3d::species::opt_push_block( q3d::species::deposit::fp32 ) << " for float), or 'split'\n";
     std::cerr << "                  to use separate push and move kernels\n";
     std::cerr << '\n';
     std::cerr << "Available tests: lwfa, pwfa\n";

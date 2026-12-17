@@ -305,13 +305,19 @@ public:
      * @brief Default block size for the fused push / move / deposit kernel,
      *        per accumulator type
      *
-     * @note Provisional value, to be set from benchmarks
+     * @note LWFA benchmark on an A100 (2 modes, 2048 x 256 cells, 16 x 16
+     *       tiles, Euler pusher), block size 128 / 256 / 384 / 512, and
+     *       separate push + move kernels:
+     *       - fixed64: 3.88 / 4.39 / 4.44 / 4.41 GPart/s, push + move 4.44
+     *       - fp32:    2.79 / 2.84 / 3.33 / 3.58 GPart/s, push + move 3.42
+     *       (2 modes, Euler: 128 / 121 / 80 / 64 registers, spills at 384
+     *       and 512)
      *
      * @param d     Current deposit accumulator
      * @return      Block size
      */
     static constexpr int opt_push_block( deposit const d ) {
-        return 256;
+        return ( d == deposit::fixed64 ) ? 384 : 512;
     }
 
     /// @brief Maximum number of particles deposited per accumulator set
