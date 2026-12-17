@@ -5,8 +5,10 @@
  * @note Run with e.g. ./mpgrun 2 ./zpic_test; each test runs on all the 2D
  *       partitions of the number of MPI processes that fit the test grid.
  *
- * @note Modelled on cuda-mpi/em2d/test.cu; this is a starter set (energy
- *       diagnostic), the remaining tests will be added later.
+ * @note Modelled on cuda-mpi/em2d/test.cu. The deposit and push tests
+ *       compare against host (double precision) versions of the algorithms;
+ *       the q3d test grids use few tiles, so the kernels always run with
+ *       multiple blocks per tile (atomic adds to global memory).
  */
 
 #include <iostream>
@@ -17,6 +19,10 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <complex>
+#include <random>
+#include <array>
+#include <type_traits>
 
 #include "core/gpu.cuh"
 #include "parallel/mpi.hpp"
@@ -86,6 +92,9 @@ struct host_part {
     float2 x;           // Position inside cell [-0.5, 0.5)
     float3 u;           // Generalized velocity (u_x, u_y, u_z)
     float2 th;          // { cos θ, sin θ }
+    float q;            // Particle charge
+    int tile;           // Local tile index
+    int2 lix;           // Cell index inside the tile
     /// @brief Global z position (cell units)
     double Z() const { return cell[0] + 0.5 + (double) x.x; }
     /// @brief Global r position (cell units), as used in the particle push
@@ -106,11 +115,13 @@ std::vector<host_part> host_particles( cyl_part::particles & p, std::vector<int>
     size_t size = 0;
     for( int t = 0; t < nlt; t++ ) size = std::max<size_t>( size, off[t] + np[t] );
     std::vector<int2> ix( size ); std::vector<float2> x( size ), th( size ); std::vector<float3> u( size );
+    std::vector<float> q( size );
     if ( size ) {
         gpu::device::memcpy_tohost( ix.data(), v.ix, size );
         gpu::device::memcpy_tohost( x.data(), v.x, size );
         gpu::device::memcpy_tohost( u.data(), v.u, size );
         gpu::device::memcpy_tohost( th.data(), v.th, size );
+        gpu::device::memcpy_tohost( q.data(), v.q, size );
     }
     uint2 const ts = p.get_local_tile_start();
     uint2 const td = p.get_tile_dims();
@@ -119,12 +130,15 @@ std::vector<host_part> host_particles( cyl_part::particles & p, std::vector<int>
         int const g[2] = { (int) ts.x + t % (int) nt.x, (int) ts.y + t / (int) nt.x };
         for( int i = 0; i < np[t]; i++ ) {
             host_part h;
-            int2 const q = ix[ off[t] + i ];
-            h.cell[0] = g[0] * (int) td.x + q.x;
-            h.cell[1] = g[1] * (int) td.y + q.y;
+            int2 const c = ix[ off[t] + i ];
+            h.cell[0] = g[0] * (int) td.x + c.x;
+            h.cell[1] = g[1] * (int) td.y + c.y;
             h.x  = x[ off[t] + i ];
             h.u  = u[ off[t] + i ];
             h.th = th[ off[t] + i ];
+            h.q  = q[ off[t] + i ];
+            h.tile = t;
+            h.lix = c;
             out.push_back( h );
         }
     }
@@ -193,6 +207,329 @@ double host_mode_energy( V const & Eg, V const & Bg, int const m, float2 const d
     }
     return ene * dx.x * dx.y * M_PI * ( ( m == 0 ) ? 1.0 : 0.5 );
 }
+
+// -----------------------------------------------------------------------------
+// Host reference deposit / push
+// -----------------------------------------------------------------------------
+
+/// @brief Host complex type (mode 0 values have a zero imaginary part)
+using hcomplex = std::complex<double>;
+
+inline hcomplex to_hc( float const v ) { return hcomplex( v, 0 ); }
+inline hcomplex to_hc( util::complex<float> const v ) { return hcomplex( v.real(), v.imag() ); }
+
+/**
+ * @brief exp( -i m θ ) from ( cos θ, sin θ ), m >= 0 (host, double precision)
+ */
+inline hcomplex host_expmimt( int const m, double const c, double const s ) {
+    hcomplex const e1( c, -s );
+    hcomplex e( 1, 0 );
+    for( int k = 0; k < m; k++ ) e *= e1;
+    return e;
+}
+
+/**
+ * @brief Global host grid of cyl3 values (one mode), periodic along z, holding
+ *        rows y0 to y1 (which may lie outside the simulation domain)
+ *
+ * @note Used for raw (not normalized) charge / current values; for charge
+ *       only the z component is used
+ */
+struct hgrid {
+    int nx, y0, ny;
+    std::vector<hcomplex> z, r, th;
+
+    hgrid( int const nx, int const y0, int const y1 ) : nx( nx ), y0( y0 ), ny( y1 - y0 + 1 ),
+        z( nx * ny ), r( nx * ny ), th( nx * ny ) {}
+
+    /// @brief Row j holds the value at global (i, j), i is wrapped (periodic)
+    int idx( int i, int const j ) const {
+        i %= nx; if ( i < 0 ) i += nx;
+        if ( j < y0 || j >= y0 + ny ) {
+            fprintf( stderr, "[%d] hgrid: row %d outside [%d, %d]\n", mpi::rank(), j, y0, y0 + ny - 1 );
+            mpi::abort( 1 );
+        }
+        return ( j - y0 ) * nx + i;
+    }
+
+    /// @brief Sums the values from all processes (collective)
+    void allreduce() {
+        for( auto * v : { &z, &r, &th } )
+            MPI_Allreduce( MPI_IN_PLACE, reinterpret_cast<double *>( v -> data() ), 2 * v -> size(),
+                MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
+    }
+};
+
+/**
+ * @brief Adds the complete (including guard cells) local tiles of a cyl3 grid to
+ *        a global host grid
+ *
+ * @note Values in the guard cells are added to the cell they overlap, so that
+ *       a raw deposit (before add_from_gc() / boundary processing) is summed
+ *       correctly, including the values deposited outside the domain
+ */
+template< class T >
+void add_tiles( grid::tiled_cyl3<T> & g, hgrid & h ) {
+    auto v = g.view();
+    uint2 const nt = v.local_ntiles;
+    int const nlt  = nt.x * nt.y;
+    size_t const n = v.tile_vol * nlt;
+    std::vector< cyl3<T> > buf( n );
+    gpu::device::memcpy_tohost( buf.data(), v.d_buffer, n );
+    uint2 const ext = v.tile_ext_dims;
+    for( int t = 0; t < nlt; t++ ) {
+        int const gx0 = ( v.local_tile_start.x + t % nt.x ) * v.tile_dims.x - v.gc.x.lower;
+        int const gy0 = ( v.local_tile_start.y + t / nt.x ) * v.tile_dims.y - v.gc.y.lower;
+        for( unsigned je = 0; je < ext.y; je++ ) {
+            for( unsigned ie = 0; ie < ext.x; ie++ ) {
+                auto const & c = buf[ t * v.tile_vol + je * ext.x + ie ];
+                int const k = h.idx( gx0 + ie, gy0 + je );
+                h.z[k] += to_hc( c.z ); h.r[k] += to_hc( c.r ); h.th[k] += to_hc( c.th );
+            }
+        }
+    }
+}
+
+/**
+ * @brief Raw (not normalized) mode m charge of a point particle, added to h.z
+ *
+ * @param i, j      Global cell
+ * @param z, r      Position inside the cell [-0.5, 0.5)
+ * @param c, s      cos θ, sin θ
+ */
+inline void host_charge_pt( int const i, int const j, double const z, double const r,
+    double const c, double const s, double const q, int const m, hgrid & h ) {
+    hcomplex const qm = q * host_expmimt( m, c, s );
+    h.z[ h.idx( i  , j   ) ] += ( 0.5 - r ) * ( 0.5 - z ) * qm;
+    h.z[ h.idx( i+1, j   ) ] += ( 0.5 - r ) * ( 0.5 + z ) * qm;
+    h.z[ h.idx( i  , j+1 ) ] += ( 0.5 + r ) * ( 0.5 - z ) * qm;
+    h.z[ h.idx( i+1, j+1 ) ] += ( 0.5 + r ) * ( 0.5 + z ) * qm;
+}
+
+/**
+ * @brief Raw mode m charge of a set of particles, added to h.z
+ *
+ * @param norm  Normalize ( cos θ, sin θ ) to 1 (the stored values are only
+ *              normalized to roundoff)
+ */
+void host_charge( std::vector<host_part> const & hp, int const m, hgrid & h, bool const norm = false ) {
+    for( auto const & p : hp ) {
+        double c = p.th.x, s = p.th.y;
+        if ( norm ) { double const n = std::hypot( c, s ); c /= n; s /= n; }
+        host_charge_pt( p.cell[0], p.cell[1], p.x.x, p.x.y, c, s, p.q, m, h );
+    }
+}
+
+/**
+ * @brief Trajectory segment inside a single cell (host)
+ */
+struct hseg {
+    int i, j;                   // Global cell
+    double z0, r0, z1, r1;      // Initial / final position inside the cell
+    double tx0, ty0, tx1, ty1;  // Initial / final transverse (x,y) position
+};
+
+/**
+ * @brief Host (double precision) particle motion and trajectory split,
+ *        following the move kernels and split2d_cyl()
+ *
+ * @note The split points are computed directly from the (curved) path,
+ *       r(ε) = | t0 + ε Δt |
+ *
+ * @return Number of segments (1 to 3)
+ */
+int host_split( host_part const & p, double const dt_dz, double const dt_dr, hseg seg[3] ) {
+    double const ux = p.u.x, uy = p.u.y, uz = p.u.z;
+    double const rg = 1.0 / std::sqrt( 1.0 + ux*ux + uy*uy + uz*uz );
+    double const dtx = dt_dr * rg * ux;
+    double const dty = dt_dr * rg * uy;
+    double const dz  = dt_dz * rg * uz;
+
+    int const i  = p.cell[0];
+    int const j  = p.cell[1];
+    double const z0 = p.x.x, r0 = p.x.y;
+    double const ri = j + r0;
+    double const tx0 = ri * p.th.x, ty0 = ri * p.th.y;
+    double const tx1 = tx0 + dtx,   ty1 = ty0 + dty;
+
+    double const z1 = z0 + dz;
+    double const r1 = std::hypot( tx1, ty1 ) - j;
+
+    int const di = ( z1 >= 0.5 ) - ( z1 < -0.5 );
+    int const dj = ( r1 >= 0.5 ) - ( r1 < -0.5 );
+    double const zs = 0.5 * di, rs = 0.5 * dj;
+
+    // z-split
+    double ez = 0, xz = 0, yz = 0, rz = 0;
+    if ( di ) {
+        ez = ( zs - z0 ) / dz;
+        xz = tx0 + ez * dtx; yz = ty0 + ez * dty;
+        rz = std::hypot( xz, yz ) - j;
+    }
+
+    // r-split: first crossing of | t0 + ε Δt | = R, R = j + rs
+    double er = 0, xr = 0, yr = 0, zr = 0;
+    if ( dj ) {
+        double const a = dtx * dtx + dty * dty;
+        double const b = tx0 * dtx + ty0 * dty;
+        double const c = ri * ri - ( j + rs ) * ( j + rs );
+        double const d = std::sqrt( std::max( b * b - a * c, 0.0 ) );
+        double const e1 = ( -b - d ) / a, e2 = ( -b + d ) / a;
+        er = std::min( std::max( ( e1 >= 0 ) ? e1 : e2, 0.0 ), 1.0 );
+        xr = tx0 + er * dtx; yr = ty0 + er * dty; zr = z0 + er * dz;
+    }
+
+    if ( ! di && ! dj ) {
+        seg[0] = { i, j, z0, r0, z1, r1, tx0, ty0, tx1, ty1 };
+        return 1;
+    }
+    if ( di && ! dj ) {
+        seg[0] = { i     , j, z0 , r0, zs     , rz, tx0, ty0, xz , yz  };
+        seg[1] = { i + di, j, -zs, rz, z1 - di, r1, xz , yz , tx1, ty1 };
+        return 2;
+    }
+    if ( ! di && dj ) {
+        seg[0] = { i, j     , z0, r0 , zr, rs     , tx0, ty0, xr , yr  };
+        seg[1] = { i, j + dj, zr, -rs, z1, r1 - dj, xr , yr , tx1, ty1 };
+        return 2;
+    }
+    if ( ez < er ) {
+        seg[0] = { i     , j     , z0     , r0 , zs     , rz     , tx0, ty0, xz , yz  };
+        seg[1] = { i + di, j     , -zs    , rz , zr - di, rs     , xz , yz , xr , yr  };
+        seg[2] = { i + di, j + dj, zr - di, -rs, z1 - di, r1 - dj, xr , yr , tx1, ty1 };
+    } else {
+        seg[0] = { i     , j     , z0 , r0     , zr     , rs     , tx0, ty0, xr , yr  };
+        seg[1] = { i     , j + dj, zr , -rs    , zs     , rz - dj, xr , yr , xz , yz  };
+        seg[2] = { i + di, j + dj, -zs, rz - dj, z1 - di, r1 - dj, xz , yz , tx1, ty1 };
+    }
+    return 3;
+}
+
+/**
+ * @brief Host (double precision) current deposit of one segment, mode m,
+ *        following dep_current_seg_0() (m = 0) and dep_current_seg() (m > 0)
+ */
+void host_dep( hseg const & s, double const q, int const m, hgrid & J ) {
+    double const S0z0 = 0.5 - s.z0, S0z1 = 0.5 + s.z0;
+    double const S1z0 = 0.5 - s.z1, S1z1 = 0.5 + s.z1;
+    double const S0r0 = 0.5 - s.r0, S0r1 = 0.5 + s.r0;
+    double const S1r0 = 0.5 - s.r1, S1r1 = 0.5 + s.r1;
+
+    double const wp10 = 0.5 * ( S0r0 + S1r0 ), wp11 = 0.5 * ( S0r1 + S1r1 );
+    double const wp20 = 0.5 * ( S0z0 + S1z0 ), wp21 = 0.5 * ( S0z1 + S1z1 );
+
+    double const xif = s.tx0 + s.tx1, yif = s.ty0 + s.ty1;
+    int const i = s.i, j = s.j;
+
+    if ( m == 0 ) {
+        double const wl1 = q * ( s.z1 - s.z0 );
+        double const wl2 = q * ( s.r1 - s.r0 );
+        double const jth = q * ( - ( s.tx1 - s.tx0 ) * yif + ( s.ty1 - s.ty0 ) * xif ) / ( 3 * std::hypot( xif, yif ) );
+
+        J.z[ J.idx( i, j   ) ] += wl1 * wp10;
+        J.z[ J.idx( i, j+1 ) ] += wl1 * wp11;
+        J.r[ J.idx( i  , j ) ] += wl2 * wp20;
+        J.r[ J.idx( i+1, j ) ] += wl2 * wp21;
+        J.th[ J.idx( i  , j   ) ] += jth * ( S0z0 * S0r0 + S1z0 * S1r0 + ( S0z0 * S1r0 + S1z0 * S0r0 ) / 2 );
+        J.th[ J.idx( i+1, j   ) ] += jth * ( S0z1 * S0r0 + S1z1 * S1r0 + ( S0z1 * S1r0 + S1z1 * S0r0 ) / 2 );
+        J.th[ J.idx( i  , j+1 ) ] += jth * ( S0z0 * S0r1 + S1z0 * S1r1 + ( S0z0 * S1r1 + S1z0 * S0r1 ) / 2 );
+        J.th[ J.idx( i+1, j+1 ) ] += jth * ( S0z1 * S0r1 + S1z1 * S1r1 + ( S0z1 * S1r1 + S1z1 * S0r1 ) / 2 );
+    } else {
+        double const rn0 = std::hypot( s.tx0, s.ty0 );
+        double const rn1 = std::hypot( s.tx1, s.ty1 );
+        double const rnm = std::hypot( xif, yif );
+        hcomplex const cm = host_expmimt( m, xif / rnm, yif / rnm );
+        hcomplex const c0 = host_expmimt( m, s.tx0 / rn0, s.ty0 / rn0 ) - cm;
+        hcomplex const c1 = host_expmimt( m, s.tx1 / rn1, s.ty1 / rn1 ) - cm;
+
+        J.z[ J.idx( i, j   ) ] += q * ( s.z1 - s.z0 ) * cm * wp10;
+        J.z[ J.idx( i, j+1 ) ] += q * ( s.z1 - s.z0 ) * cm * wp11;
+        J.r[ J.idx( i  , j ) ] += q * ( s.r1 - s.r0 ) * cm * wp20;
+        J.r[ J.idx( i+1, j ) ] += q * ( s.r1 - s.r0 ) * cm * wp21;
+        J.th[ J.idx( i  , j   ) ] += q * ( S1z0 * S1r0 * c1 - S0z0 * S0r0 * c0 );
+        J.th[ J.idx( i+1, j   ) ] += q * ( S1z1 * S1r0 * c1 - S0z1 * S0r0 * c0 );
+        J.th[ J.idx( i  , j+1 ) ] += q * ( S1z0 * S1r1 * c1 - S0z0 * S0r1 * c0 );
+        J.th[ J.idx( i+1, j+1 ) ] += q * ( S1z1 * S1r1 * c1 - S0z1 * S0r1 * c0 );
+    }
+}
+
+/**
+ * @brief Maximum residual of the discrete continuity equation (raw values),
+ *
+ *      ρ1 - ρ0 + Jz(i,j) - Jz(i-1,j) + Jr(i,j) - Jr(i,j-1) - [m > 0] Jθ(i,j) = 0
+ *
+ *        over all the nodes of the host grids
+ */
+double continuity( hgrid const & J, hgrid const & rho0, hgrid const & rho1, int const m ) {
+    double res = 0;
+    for( int j = J.y0; j < J.y0 + J.ny; j++ ) {
+        for( int i = 0; i < J.nx; i++ ) {
+            int const k = J.idx( i, j );
+            hcomplex d = rho1.z[k] - rho0.z[k] + J.z[k] - J.z[ J.idx( i - 1, j ) ] + J.r[k];
+            if ( j > J.y0 ) d -= J.r[ J.idx( i, j - 1 ) ];
+            if ( m > 0 ) d -= J.th[k];
+            res = std::max( res, std::abs( d ) );
+        }
+    }
+    return res;
+}
+
+/// @brief Maximum absolute value of a host grid component
+double max_abs( std::vector<hcomplex> const & v ) {
+    double r = 0; for( auto const & x : v ) r = std::max( r, std::abs( x ) ); return r;
+}
+
+/// @brief Maximum absolute difference between host grid components
+double max_diff( std::vector<hcomplex> const & a, std::vector<hcomplex> const & b ) {
+    double r = 0; for( size_t k = 0; k < a.size(); k++ ) r = std::max( r, std::abs( a[k] - b[k] ) ); return r;
+}
+
+/**
+ * @brief Creates a simulation with a single electron species (z periodic,
+ *        reflecting upper r wall) with randomized particle positions and
+ *        velocities, for the deposit / push tests
+ *
+ * @note The positions are randomized by free streaming the particles a few
+ *       time steps with random velocities (species::advance(), which also
+ *       sorts the particles)
+ */
+struct test_setup {
+    q3d::simulation sim;
+    q3d::species elec;
+    std::mt19937 gen;
+
+    test_setup( int const nmodes, uint2 const ntiles, uint2 const tile_dims, float2 const box,
+        float const dt, uint2 const partition, uint3 const ppc, float const umax ) :
+        sim( nmodes, ntiles, tile_dims, box, dt, partition, 1 ),
+        elec( "electrons", -1.0f, ppc ),
+        gen( 1234 + mpi::rank() )
+    {
+        auto sbc = elec.get_bc(); sbc.y.upper = q3d::species::bc::reflecting; elec.set_bc( sbc );
+        sim.add_species( elec );
+
+        for( int k = 0; k < 3; k++ ) {
+            random_u( umax );
+            elec.advance();
+        }
+        random_u( umax );
+    }
+
+    /**
+     * @brief Sets random velocities, u_i in [-umax, umax]; 1 in 8 particles
+     *        have no transverse motion and 1 in 16 do not move
+     */
+    void random_u( float const umax ) {
+        std::uniform_real_distribution<float> U( -umax, umax );
+        int k = 0;
+        set_u( elec.get_particles(), [&]( host_part const & ) {
+            float3 u = make_float3( U(gen), U(gen), U(gen) );
+            if ( k % 8 == 3 ) { u.x = u.y = 0; }
+            if ( k % 16 == 5 ) { u = make_float3( 0, 0, 0 ); }
+            k++;
+            return u;
+        });
+    }
+};
 
 // -----------------------------------------------------------------------------
 // Tests
@@ -343,6 +680,447 @@ int test_energy() {
     return test_result( __func__, nconfig );
 }
 
+/**
+ * @brief Tests the current deposit (species::move( J ))
+ *
+ * @details Electron species with random positions and velocities (up to
+ *          ~0.4 cells per time step along z and r, with particles crossing
+ *          the cell edges along z, r and both, near and away from the axis),
+ *          1, 2 and 3 modes (move_deposit_0, move_deposit_1, and deposit_m +
+ *          move_deposit_0 for nmodes > 2). The raw deposit (all the tile
+ *          values, including guard cells, before add_from_gc() and boundary
+ *          processing) of each mode is compared with:
+ *          - the discrete continuity equation, using the charge of the
+ *            particles before and after the move
+ *
+ *              Δρ_m + Jz(i,j) - Jz(i-1,j) + Jr(i,j) - Jr(i,j-1) - [m>0] Jθ(i,j) = 0
+ *
+ *          - a host (double precision) version of the trajectory split and
+ *            deposit, which also checks J_θ for mode 0 (not constrained by
+ *            charge conservation). The host deposit itself must satisfy the
+ *            continuity equation to roundoff.
+ *
+ * @note The differences are relative to the maximum |J| of the mode. With
+ *       float positions the absolute roundoff of the trajectory grows with r
+ *       (~2e-6 cells at r = 32 cells for J_r)
+ */
+int test_deposit() {
+    test_header( __func__ );
+
+    uint2 const tile_dims = make_uint2( 16, 16 );
+    uint2 const ntiles    = make_uint2( 4, 2 );
+    uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const dx       = make_float2( 0.25f, 0.2f );
+    float2 const box      = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+    float const dt        = 0.95f * q3d::simulation::courant( 3, dx );
+
+    // Host grid rows (raw values extend beyond the domain)
+    int const y0 = -2, y1 = gdims.y + 3;
+
+    int nconfig = 0;
+    for( int nmodes = 1; nmodes <= 3; nmodes++ ) {
+        nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
+
+            test_setup ts( nmodes, ntiles, tile_dims, box, dt, partition, make_uint3( 2, 2, 2 * nmodes - 1 ), 2.0f );
+            auto & part = ts.elec.get_particles();
+
+            std::vector<int> np, off;
+            auto p0 = host_particles( part, np, off );
+
+            ts.sim.current.zero();
+            ts.elec.move( * ts.sim.current.J );
+
+            auto p1 = host_particles( part, np, off );
+            CHECK( p0.size() == p1.size(), "number of particles changed in move" );
+            if ( p0.size() != p1.size() ) return;
+
+            // Host trajectory split
+            double const dt_dz = dt / dx.x, dt_dr = dt / dx.y;
+            std::vector< std::array<hseg,3> > seg( p0.size() );
+            std::vector< int > nseg( p0.size() );
+            long ncross[3] = {0,0,0};
+            for( size_t k = 0; k < p0.size(); k++ ) {
+                nseg[k] = host_split( p0[k], dt_dz, dt_dr, seg[k].data() );
+                if ( nseg[k] > 1 ) {
+                    auto const & l = seg[k][ nseg[k] - 1 ];
+                    int const di = l.i != p0[k].cell[0], dj = l.j != p0[k].cell[1];
+                    ncross[ ( di && dj ) ? 2 : ( dj ? 1 : 0 ) ]++;
+                }
+            }
+            MPI_Allreduce( MPI_IN_PLACE, ncross, 3, MPI_LONG, MPI_SUM, MPI_COMM_WORLD );
+
+            for( int m = 0; m < nmodes; m++ ) {
+                hgrid J( gdims.x, y0, y1 ), Jref( gdims.x, y0, y1 );
+                hgrid rho0( gdims.x, y0, y1 ), rho1( gdims.x, y0, y1 );
+                hgrid rho0ref( gdims.x, y0, y1 ), rho1ref( gdims.x, y0, y1 );
+
+                if ( m == 0 ) add_tiles( ts.sim.current.J -> mode0(), J );
+                else          add_tiles( ts.sim.current.J -> mode(m), J );
+
+                host_charge( p0, m, rho0 );
+                host_charge( p1, m, rho1 );
+                host_charge( p0, m, rho0ref, true );
+
+                for( size_t k = 0; k < p0.size(); k++ ) {
+                    for( int s = 0; s < nseg[k]; s++ ) host_dep( seg[k][s], p0[k].q, m, Jref );
+                    // Final position from the host motion
+                    auto const & l = seg[k][ nseg[k] - 1 ];
+                    double const rf = std::hypot( l.tx1, l.ty1 );
+                    host_charge_pt( l.i, l.j, l.z1, l.r1, l.tx1 / rf, l.ty1 / rf, p0[k].q, m, rho1ref );
+                }
+
+                J.allreduce(); Jref.allreduce();
+                rho0.allreduce(); rho1.allreduce(); rho0ref.allreduce(); rho1ref.allreduce();
+
+                double const scale = max_abs( rho0.z );
+                double const res     = continuity( J, rho0, rho1, m ) / scale;
+                double const res_ref = continuity( Jref, rho0ref, rho1ref, m ) / scale;
+
+                double const jmax = std::max( { max_abs( Jref.z ), max_abs( Jref.r ), max_abs( Jref.th ) } );
+                double const dz  = max_diff( J.z , Jref.z  ) / jmax;
+                double const dr  = max_diff( J.r , Jref.r  ) / jmax;
+                double const dth = max_diff( J.th, Jref.th ) / jmax;
+
+                double const jth = max_abs( Jref.th ) / jmax;
+
+                if ( mpi::root() ) {
+                    printf( "  nmodes %d, partition %u,%u, m = %d: continuity %.1e (host %.1e), J - Jref: z %.1e, r %.1e, θ %.1e (max. J_θ %.1e)\n",
+                        nmodes, partition.x, partition.y, m, res, res_ref, dz, dr, dth, jth );
+                }
+
+                CHECK( res < 1e-6, "nmodes %d, m %d: continuity equation residual %g", nmodes, m, res );
+                CHECK( res_ref < 1e-10, "nmodes %d, m %d: host deposit continuity residual %g", nmodes, m, res_ref );
+                CHECK( dz < 1e-5 && dr < 1e-5 && dth < 1e-5,
+                    "nmodes %d, m %d: deposit differs from host deposit (z %g, r %g, θ %g)", nmodes, m, dz, dr, dth );
+                CHECK( jth > 1e-2, "nmodes %d, m %d: J_θ too small (%g)", nmodes, m, jth );
+            }
+
+            if ( mpi::root() && nmodes == 1 )
+                printf( "  cell crossings: z %ld, r %ld, z and r %ld\n", ncross[0], ncross[1], ncross[2] );
+            CHECK( ncross[0] > 100 && ncross[1] > 100 && ncross[2] > 100, "too few cell crossings (%ld, %ld, %ld)",
+                ncross[0], ncross[1], ncross[2] );
+        });
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Local (interior) values of a tiled2d grid, on the host
+ *
+ * @param L     [out] Local grid dimensions
+ * @param l0    [out] Global position of the local grid
+ */
+template< class T >
+std::vector<hcomplex> local_values( grid::tiled2d<T> & g, uint2 & L, uint2 & l0 ) {
+    L  = g.get_local_dims();
+    l0 = g.get_local_tile_start() * g.tile_dims;
+    size_t const n = (size_t) L.x * L.y;
+    T * d = gpu::device::malloc<T>( n );
+    g.gather( d );
+    std::vector<T> h( n );
+    gpu::device::memcpy_tohost( h.data(), d, n );
+    gpu::device::free( d );
+    std::vector<hcomplex> out( n );
+    for( size_t k = 0; k < n; k++ ) out[k] = to_hc( h[k] );
+    return out;
+}
+
+/**
+ * @brief Tests the charge deposit diagnostic (species::deposit_charge_0(),
+ *        species::deposit_charge_m())
+ *
+ * @details Random particle positions, 3 modes. The charge of each mode, after
+ *          add_from_gc(), is compared with a host deposit normalized by
+ *          scale / ( | j - 1/2 | Δr ) (scale = 1 for m = 0, 2 for m > 0), with
+ *          row 0 (r = -Δr/2) folded into row 1 with parity (-1)^m
+ */
+int test_charge() {
+    test_header( __func__ );
+
+    int const nmodes      = 3;
+    uint2 const tile_dims = make_uint2( 16, 16 );
+    uint2 const ntiles    = make_uint2( 4, 2 );
+    uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const dx       = make_float2( 0.25f, 0.2f );
+    float2 const box      = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+    float const dt        = 0.95f * q3d::simulation::courant( nmodes, dx );
+
+    auto nconfig = for_all_partitions( ntiles, [&]( uint2 const partition ) {
+
+        test_setup ts( nmodes, ntiles, tile_dims, box, dt, partition, make_uint3( 2, 2, 2 * nmodes - 1 ), 2.0f );
+        auto & part = ts.elec.get_particles();
+
+        std::vector<int> np, off;
+        auto hp = host_particles( part, np, off );
+
+        bounds_2d<unsigned int> gc;
+        gc.x = {0,1};
+        gc.y = {0,1};
+
+        for( int m = 0; m < nmodes; m++ ) {
+            // Device charge (local interior values)
+            uint2 L, l0;
+            std::vector<hcomplex> dev;
+            auto get = [&]( auto & charge ) { dev = local_values( charge, L, l0 ); };
+            if ( m == 0 ) {
+                grid::tiled2d<float> charge( part.get_global_ntiles(), tile_dims, gc, ts.sim.parallel );
+                charge.zero();
+                ts.elec.deposit_charge_0( charge );
+                charge.add_from_gc();
+                get( charge );
+            } else {
+                grid::tiled2d<util::complex<float>> charge( part.get_global_ntiles(), tile_dims, gc, ts.sim.parallel );
+                charge.zero();
+                ts.elec.deposit_charge_m( m, charge );
+                charge.add_from_gc();
+                get( charge );
+            }
+
+            // Host charge, normalized and folded across the axis
+            hgrid rho( gdims.x, 0, gdims.y + 1 );
+            host_charge( hp, m, rho );
+            rho.allreduce();
+            double const scale = ( m == 0 ) ? 1.0 : 2.0;
+            for( int j = 0; j <= (int) gdims.y; j++ )
+                for( int i = 0; i < (int) gdims.x; i++ )
+                    rho.z[ rho.idx( i, j ) ] *= scale / ( std::abs( j - 0.5 ) * dx.y );
+            double const parity = ( m % 2 ) ? -1.0 : 1.0;
+            for( int i = 0; i < (int) gdims.x; i++ ) {
+                rho.z[ rho.idx( i, 1 ) ] += parity * rho.z[ rho.idx( i, 0 ) ];
+                rho.z[ rho.idx( i, 0 ) ]  = parity * rho.z[ rho.idx( i, 1 ) ];
+            }
+
+            double rmax = 0, diff = 0;
+            for( unsigned j = 0; j < L.y; j++ ) {
+                for( unsigned i = 0; i < L.x; i++ ) {
+                    hcomplex const ref = rho.z[ rho.idx( l0.x + i, l0.y + j ) ];
+                    rmax = std::max( rmax, std::abs( ref ) );
+                    diff = std::max( diff, std::abs( dev[ j * L.x + i ] - ref ) );
+                }
+            }
+            double v[2] = { rmax, diff };
+            MPI_Allreduce( MPI_IN_PLACE, v, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+            if ( mpi::root() )
+                printf( "  partition %u,%u, m = %d: max. charge %.3g, rel. difference %.1e\n",
+                    partition.x, partition.y, m, v[0], v[1] / v[0] );
+            CHECK( v[1] < 2e-6 * v[0], "m %d: charge differs from host value by %g (max %g)", m, v[1], v[0] );
+        }
+    });
+
+    return test_result( __func__, nconfig );
+}
+
+/// @brief Host cyl3 value (complex)
+struct hcyl3 { hcomplex z, r, th; };
+
+/**
+ * @brief Fills all the tile values (including guard cells) of a field grid
+ *        with random values in [-amp, amp], returns a host copy
+ */
+template< class T >
+std::vector<hcyl3> fill_random( grid::tiled_cyl3<T> & g, std::mt19937 & gen, float const amp ) {
+    auto v = g.view();
+    size_t const n = v.tile_vol * v.local_ntiles.x * v.local_ntiles.y;
+    std::uniform_real_distribution<float> U( -amp, amp );
+    std::vector< cyl3<T> > buf( n );
+    std::vector< hcyl3 > h( n );
+    for( size_t k = 0; k < n; k++ ) {
+        if constexpr ( std::is_same_v< T, float > ) {
+            buf[k].z = U(gen); buf[k].r = U(gen); buf[k].th = U(gen);
+        } else {
+            buf[k].z  = T{ U(gen), U(gen) };
+            buf[k].r  = T{ U(gen), U(gen) };
+            buf[k].th = T{ U(gen), U(gen) };
+        }
+        h[k] = { to_hc( buf[k].z ), to_hc( buf[k].r ), to_hc( buf[k].th ) };
+    }
+    gpu::device::memcpy_todevice( v.d_buffer, buf.data(), n );
+    return h;
+}
+
+/**
+ * @brief Host (double precision) field interpolation, following
+ *        interpolate_fld()
+ *
+ * @param F         Field tile values (host copy, all tiles)
+ * @param base      Offset of cell (0,0) of the particle tile
+ * @param ystride   Tile y stride
+ * @param efld      true for E staggering, false for B staggering
+ */
+hcyl3 host_interp( std::vector<hcyl3> const & F, size_t const base, int const ystride,
+    bool const efld, int2 const ix, float2 const x ) {
+    int const i = ix.x, j = ix.y;
+    double const z = x.x, r = x.y;
+    double const s0z = 0.5 - z, s1z = 0.5 + z;
+    double const s0r = 0.5 - r, s1r = 0.5 + r;
+    int const hz = z < 0, hr = r < 0;
+    int const ih = i - hz, jh = j - hr;
+    double const s0zh = ( 1 - hz ) - z, s1zh = hz + z;
+    double const s0rh = ( 1 - hr ) - r, s1rh = hr + r;
+    auto f = [&]( int ii, int jj ) -> hcyl3 const & { return F[ base + jj * ystride + ii ]; };
+
+    hcyl3 v;
+    if ( efld ) {
+        v.z  = ( f(ih,j ).z * s0zh + f(ih+1,j ).z * s1zh ) * s0r + ( f(ih,j+1 ).z * s0zh + f(ih+1,j+1 ).z * s1zh ) * s1r;
+        v.r  = ( f(i ,jh).r * s0z  + f(i+1 ,jh).r * s1z  ) * s0rh + ( f(i ,jh+1).r * s0z  + f(i+1 ,jh+1).r * s1z  ) * s1rh;
+        v.th = ( f(i ,j ).th * s0z + f(i+1 ,j ).th * s1z ) * s0r + ( f(i ,j+1 ).th * s0z + f(i+1 ,j+1 ).th * s1z ) * s1r;
+    } else {
+        v.z  = ( f(i ,jh).z * s0z  + f(i+1 ,jh).z * s1z  ) * s0rh + ( f(i ,jh+1).z * s0z  + f(i+1 ,jh+1).z * s1z  ) * s1rh;
+        v.r  = ( f(ih,j ).r * s0zh + f(ih+1,j ).r * s1zh ) * s0r + ( f(ih,j+1 ).r * s0zh + f(ih+1,j+1 ).r * s1zh ) * s1r;
+        v.th = ( f(ih,jh).th * s0zh + f(ih+1,jh).th * s1zh ) * s0rh + ( f(ih,jh+1).th * s0zh + f(ih+1,jh+1).th * s1zh ) * s1rh;
+    }
+    return v;
+}
+
+/**
+ * @brief Host (double precision) momentum advance, following dudt_boris()
+ *        and dudt_boris_euler()
+ *
+ * @param ekin  [out] Time centered kinetic energy
+ */
+void host_dudt( q3d::species::pusher const type, double const alpha,
+    double e[3], double b[3], double u[3], double & ekin ) {
+    for( int k = 0; k < 3; k++ ) e[k] *= alpha;
+    double ut[3] = { u[0] + e[0], u[1] + e[1], u[2] + e[2] };
+    double const utsq = ut[0]*ut[0] + ut[1]*ut[1] + ut[2]*ut[2];
+    double const gamma = std::sqrt( 1 + utsq );
+    ekin = utsq / ( gamma + 1 );
+
+    if ( type == q3d::species::pusher::boris ) {
+        for( int k = 0; k < 3; k++ ) b[k] *= alpha / gamma;
+        double up[3] = {
+            ut[0] + b[2] * ut[1] - b[1] * ut[2],
+            ut[1] + b[0] * ut[2] - b[2] * ut[0],
+            ut[2] + b[1] * ut[0] - b[0] * ut[1]
+        };
+        double const ot = 2 / ( 1 + b[0]*b[0] + b[1]*b[1] + b[2]*b[2] );
+        for( int k = 0; k < 3; k++ ) b[k] *= ot;
+        u[0] = ut[0] + b[2] * up[1] - b[1] * up[2] + e[0];
+        u[1] = ut[1] + b[0] * up[2] - b[2] * up[0] + e[1];
+        u[2] = ut[2] + b[1] * up[0] - b[0] * up[1] + e[2];
+    } else {
+        for( int k = 0; k < 3; k++ ) b[k] *= 2 * alpha / gamma;
+        double const bn = std::sqrt( b[0]*b[0] + b[1]*b[1] + b[2]*b[2] );
+        double const s = -( ( bn > 0 ) ? std::sin( bn / 2 ) / bn : 0.5 );
+        double const ra = std::cos( bn / 2 ), rb = b[0] * s, rc = b[1] * s, rd = b[2] * s;
+        double const r11 = ra*ra + rb*rb - rc*rc - rd*rd, r12 = 2*(rb*rc + ra*rd), r13 = 2*(rb*rd - ra*rc);
+        double const r21 = 2*(rb*rc - ra*rd), r22 = ra*ra + rc*rc - rb*rb - rd*rd, r23 = 2*(rc*rd + ra*rb);
+        double const r31 = 2*(rb*rd + ra*rc), r32 = 2*(rc*rd - ra*rb), r33 = ra*ra + rd*rd - rb*rb - rc*rc;
+        u[0] = r11 * ut[0] + r21 * ut[1] + r31 * ut[2] + e[0];
+        u[1] = r12 * ut[0] + r22 * ut[1] + r32 * ut[2] + e[1];
+        u[2] = r13 * ut[0] + r23 * ut[1] + r33 * ut[2] + e[2];
+    }
+}
+
+/**
+ * @brief Tests the particle push (species::push()), field interpolation and
+ *        the reconstruction of the field from the cylindrical modes
+ *
+ * @details Random particle positions and velocities, random E and B values in
+ *          all the tile values (including guard cells) of every mode, 1, 2 and
+ *          3 modes (push_0, push_1 and push_n), Boris and Euler pushers. The
+ *          new momenta and the time centered kinetic energy
+ *          (species::get_energy()) are compared with a host (double
+ *          precision) push using
+ *
+ *              F(θ) = F_0 + Σ_{m>0} Re( F_m exp( i m θ ) )
+ */
+int test_push() {
+    test_header( __func__ );
+
+    uint2 const tile_dims = make_uint2( 16, 16 );
+    uint2 const ntiles    = make_uint2( 4, 2 );
+    uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const dx       = make_float2( 0.25f, 0.2f );
+    float2 const box      = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+    float const dt        = 0.95f * q3d::simulation::courant( 3, dx );
+
+    int nconfig = 0;
+    for( int nmodes = 1; nmodes <= 3; nmodes++ ) {
+        for( auto type : { q3d::species::pusher::boris, q3d::species::pusher::euler } ) {
+            nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
+
+                test_setup ts( nmodes, ntiles, tile_dims, box, dt, partition, make_uint3( 2, 2, 2 * nmodes - 1 ), 2.0f );
+                auto & part = ts.elec.get_particles();
+
+                // Random fields, B large enough for a significant rotation
+                // (2 α |B| / γ up to ~1)
+                std::vector< std::vector<hcyl3> > Eh( nmodes ), Bh( nmodes );
+                for( int m = 0; m < nmodes; m++ ) {
+                    if ( m == 0 ) {
+                        Eh[m] = fill_random( ts.sim.emf.E -> mode0(), ts.gen, 5.0f );
+                        Bh[m] = fill_random( ts.sim.emf.B -> mode0(), ts.gen, 10.0f );
+                    } else {
+                        Eh[m] = fill_random( ts.sim.emf.E -> mode(m), ts.gen, 5.0f );
+                        Bh[m] = fill_random( ts.sim.emf.B -> mode(m), ts.gen, 10.0f );
+                    }
+                }
+                auto v = ts.sim.emf.E -> mode0().view();
+                int const ystride = v.tile_ystride();
+
+                std::vector<int> np, off;
+                auto p0 = host_particles( part, np, off );
+
+                ts.elec.push_type = type;
+                ts.elec.push( * ts.sim.emf.E, * ts.sim.emf.B );
+
+                auto p1 = host_particles( part, np, off );
+                CHECK( p0.size() == p1.size(), "number of particles changed in push" );
+                if ( p0.size() != p1.size() ) return;
+
+                double const alpha = (float) ( 0.5 * dt / ts.elec.m_q );
+                double max_du = 0, ene = 0;
+                bool same_pos = true;
+                for( size_t k = 0; k < p0.size(); k++ ) {
+                    auto const & p = p0[k];
+                    size_t const base = p.tile * v.tile_vol + v.inner_offset;
+                    double const c = p.th.x, s = p.th.y;
+
+                    hcyl3 e{}, b{};
+                    for( int m = 0; m < nmodes; m++ ) {
+                        // exp( i m θ )
+                        hcomplex const em = std::conj( host_expmimt( m, c, s ) );
+                        hcyl3 const fe = host_interp( Eh[m], base, ystride, true , p.lix, p.x );
+                        hcyl3 const fb = host_interp( Bh[m], base, ystride, false, p.lix, p.x );
+                        e.z += ( fe.z * em ).real(); e.r += ( fe.r * em ).real(); e.th += ( fe.th * em ).real();
+                        b.z += ( fb.z * em ).real(); b.r += ( fb.r * em ).real(); b.th += ( fb.th * em ).real();
+                    }
+                    double ec[3] = { e.r.real() * c - e.th.real() * s, e.r.real() * s + e.th.real() * c, e.z.real() };
+                    double bc[3] = { b.r.real() * c - b.th.real() * s, b.r.real() * s + b.th.real() * c, b.z.real() };
+                    double u[3] = { p.u.x, p.u.y, p.u.z };
+                    double ekin;
+                    host_dudt( type, alpha, ec, bc, u, ekin );
+                    ene += p.q * ekin;
+
+                    auto const & d = p1[k];
+                    double const du = std::sqrt( (d.u.x - u[0]) * (d.u.x - u[0]) + (d.u.y - u[1]) * (d.u.y - u[1]) +
+                                                 (d.u.z - u[2]) * (d.u.z - u[2]) ) /
+                                      ( 1 + std::sqrt( u[0]*u[0] + u[1]*u[1] + u[2]*u[2] ) );
+                    max_du = std::max( max_du, du );
+                    same_pos = same_pos && d.cell[0] == p.cell[0] && d.cell[1] == p.cell[1] &&
+                        d.x.x == p.x.x && d.x.y == p.x.y && d.th.x == p.th.x && d.th.y == p.th.y;
+                }
+                ene *= ts.elec.m_q * dx.x * dx.y * 2 * M_PI;
+                double const gpu_ene = ts.elec.get_energy();
+                double const dene = std::abs( gpu_ene - ene ) / ene;
+
+                double r[2] = { max_du, dene };
+                MPI_Allreduce( MPI_IN_PLACE, r, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+                if ( mpi::root() )
+                    printf( "  nmodes %d, %s, partition %u,%u: max. rel. Δu %.1e, energy %.1e\n", nmodes,
+                        ( type == q3d::species::pusher::boris ) ? "boris" : "euler", partition.x, partition.y, r[0], r[1] );
+
+                CHECK( same_pos, "push changed the particle positions" );
+                CHECK( max_du < 2e-6, "nmodes %d: momentum differs from host push by %g", nmodes, max_du );
+                CHECK( dene < 1e-6, "nmodes %d: energy differs from host value by %g", nmodes, dene );
+            });
+        }
+    }
+
+    return test_result( __func__, nconfig );
+}
+
 int main( int argc, char *argv[] ) {
 
     // Initialize the MPI environment
@@ -352,6 +1130,9 @@ int main( int argc, char *argv[] ) {
     gpu::parallel_init( MPI_COMM_WORLD );
 
     int errors = 0;
+    errors += test_deposit();
+    errors += test_charge();
+    errors += test_push();
     errors += test_energy();
 
     if ( mpi::root() ) {
