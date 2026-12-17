@@ -1,513 +1,281 @@
+/**
+ * @file main.cu
+ * @brief q3d simulation driver
+ *
+ * @details Runs a simulation test / benchmark, selected on the command line.
+ *          The unit tests are in test.cu (`make test`).
+ *
+ *          Example: LWFA (2 modes, laser, moving window) on 1 GPU
+ *
+ *              ./zpic -t lwfa
+ *
+ *          Example: PWFA (1 mode, beam driver), 4 processes sharing 1 GPU
+ *
+ *              ./mpgrun 4 ./zpic -t pwfa -p 2,2
+ *
+ *          See `./zpic -h` for all options.
+ */
+
 #include <unistd.h> // For getopt
 #include <iostream>
+#include <cstdio>
+#include <string>
 
 #include "core/gpu.cuh"
-
-#include "cyl_modes/tiled.cuh"
-#include "cyl_modes/tiled_cyl3.cuh"
-
-#include "parallel/mpi.hpp"
-#include "parallel/partition.hpp"
-#include "util/term.hpp"
-
-#include "core/bounds.hpp"
 #include "core/vec_types.cuh"
-#include "grid/grid.cuh"
-
-// #include "q3d.hpp"
-
-void test_cylgrid( void ) {
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Running " << __func__ << "()...";
-        std::cout << ansi::reset << std::endl;
-    }
-
-    // Parallel partition
-    uint2 partition = make_uint2( 2, 2 );
-
-    uint2 ntiles{ 8, 8 };
-    uint2 nx{ 16, 16 };
-    bounds_2d<unsigned int> gc;
-    gc.x = {1,2};
-    gc.y = {1,2};
-
-    mpi::cart2d parallel( partition, make_int2(1,0) );
-
-    cyl_modes::tiled<float> field( 4, ntiles, nx, gc, parallel );
-
-    if ( mpi::root() ) {
-        std::cout << "field: " << field << '\n';
-
-        std::cout << "mode0: " << field.mode0() << '\n';
-        std::cout << "mode1: " << field.mode(1) << '\n';
-        std::cout << "mode2: " << field.mode(2) << '\n';
-        std::cout << "mode3: " << field.mode(3) << '\n';
-
-        std::cout << ansi::bold;
-        std::cout << "Done!\n";
-        std::cout << ansi::reset;
-    }
-
-}
-
-void test_cyl3_cylgrid( void ) {
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Running " << __func__ << "()...";
-        std::cout << ansi::reset << std::endl;
-    }
-
-    // Parallel partition
-    uint2 partition = make_uint2( 2, 2 );
-
-    uint2 ntiles{ 8, 8 };
-    uint2 nx{ 16, 16 };
-    bounds_2d<unsigned int> gc;
-    gc.x = {1,2};
-    gc.y = {1,2};
-
-    mpi::cart2d parallel( partition, make_int2(1,0) );
-
-    cyl_modes::tiled_cyl3<float> field( 4, ntiles, nx, gc, parallel );
-    field.zero();
-
-    cyl3<float> val0;
-/*
-    val0.z =  1 +     mpi::world_rank();
-    val0.r =  1 + 2 * mpi::world_rank();
-    val0.th = 1 + 3 * mpi::world_rank();
-*/
-    val0 = cyl3<float>{ 1, 2, 3 };
-    field.mode0().set(val0);
-    cyl3<util::complex64> val1{ .1, .2, .3 };
-    field.mode(1).set(val1);
-
-    field.add_from_gc();
-
-    field.copy_to_gc();
-    for( auto i = 0; i < 5; i++)
-       field.x_shift_left( 1 );
-
-    field.kernel3_x( 1., 2., 1. );
-    field.kernel3_y( 1., 2., 1. );
-
-    if ( mpi::root() )
-        std::cout << "Saving data...\n";
-
-    field.mode0().save( fcomp::cyl::z, "test/cylgrid0_z.zdf");
-    field.mode0().save( fcomp::cyl::r, "test/cylgrid0_r.zdf");
-    field.mode0().save( fcomp::cyl::th, "test/cylgrid0_th.zdf");
-
-    field.mode(1).save( fcomp::cyl::z, "test/cylgrid1_z.zdf");
-    field.mode(1).save( fcomp::cyl::r, "test/cylgrid1_r.zdf");
-    field.mode(1).save( fcomp::cyl::th, "test/cylgrid1_th.zdf");
-
-    if ( mpi::root() ) {
-       std::cout << ansi::bold;
-        std::cout << "Done!\n";
-        std::cout << ansi::reset;
-    }
-}
-
-#include "emf.hpp"
-
-void test_emf( void ) {
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Running " << __func__ << "()...";
-        std::cout << ansi::reset << std::endl;
-    }
-    // Parallel partition
-    uint2 partition = make_uint2( 2, 2 );
-    mpi::cart2d parallel( partition, make_int2(1,0) );
-
-    uint2 ntiles{ 8, 8 };
-    uint2 nx{ 16, 16 };
-
-    float2 box{ 12.8, 12.8 };
-    double dt{ 0.03 };
-
-    q3d::emf emf( 4, ntiles, nx, box, dt, parallel );
-
-    if ( mpi::root() ) {
-        std::cout << "field: " << emf << '\n';
-
-        std::cout << "mode0: " << emf.E->mode0() << '\n';
-        std::cout << "mode1: " << emf.B->mode(1) << '\n';
-        std::cout << "mode2: " << emf.E->mode(2) << '\n';
-        std::cout << "mode3: " << emf.B->mode(3) << '\n';
-
-        std::cout << ansi::bold
-                << "Completed " << __func__ << "()\n"
-                << ansi::reset;
-    }
-}
-
-
-#include "laser.hpp"
-#include "q3d.hpp"
-
-
-void test_laser( void ) {
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Running " << __func__ << "()...";
-        std::cout << ansi::reset << std::endl;
-    }
-    // Parallel partition
-    uint2 partition = make_uint2( 1, 4 );
-
-    uint2 ntiles{ 32, 8 };
-    uint2 tile_dims{ 32, 32 };
-    float2 box{ 20.48, 25.6 };
-
-    // double dt = 0.01;
-    auto dt = 0.9 * q3d::simulation::courant( 2, ntiles, tile_dims, box );
-
-    if ( mpi::root() )
-        std::cout << "Using dt = " << dt << '\n';
-
-    // Create simulation
-    q3d::simulation sim( 2, ntiles, tile_dims, box, dt, partition, false );
-
-//    Laser::PlaneWave laser;
-
-    q3d::laser::gaussian laser;
-    laser.W0 = 4.0;
-    laser.focus = 20.48;
-
-    // Common laser parameters
-    laser.start = 15.36;
-    laser.fwhm = 4.0;
-    laser.a0 = 1.0;
-    laser.omega0 = 10.0;
-
-//    laser.sin_pol = 1; laser.cos_pol = 0;
-//    laser.sin_pol = 0; laser.cos_pol = 1;
-    laser.sin_pol = sqrt(2.)/2; laser.cos_pol = sqrt(2.)/2;
-
-    laser.add( sim.emf );
-
-    sim.set_moving_window();
-
-    auto diag = [& sim ]( ) {
-        sim.emf.save( q3d::emf::quantity::e, fcomp::cyl::r, 1 );
-        sim.emf.save( q3d::emf::quantity::e, fcomp::cyl::th, 1 );
-        sim.emf.save( q3d::emf::quantity::e, fcomp::cyl::z, 1 );
-
-        sim.emf.save( q3d::emf::quantity::b, fcomp::cyl::r, 1 );
-        sim.emf.save( q3d::emf::quantity::b, fcomp::cyl::th, 1 );
-        sim.emf.save( q3d::emf::quantity::b, fcomp::cyl::z, 1 );
-    };
-
-    diag();
-
-    auto niter = 1000;
-    for( int i = 0; i <= niter; i ++) {
-        if ( sim.get_iter() % 100 == 0 ) diag();
-        sim.advance_mov_window();
-    }
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold
-                << "Completed " << __func__ << "()\n"
-                << ansi::reset;
-    }
-
-}
-
-#include "species.hpp"
-
-void test_inj( void ) {
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold
-                << "Running " << __func__ << "()...\n"
-                << ansi::reset;
-    }
-
-    int nmodes = 2;
-    uint2 ntiles{ 4, 4 };
-    uint2 nx{ 16, 16 };
-    float2 box{ 4, 4 };
-    auto dt = 0.99 * q3d::simulation::courant( nmodes, ntiles, nx, box );
-
-    // Parallel partition
-    uint2 partition = make_uint2( 2, 2 );
-    mpi::cart2d parallel( partition, make_int2(1,0) );
-
-    uint3 ppc{ 2, 2, 8 };
-    q3d::species electrons( "electrons", -1.0f, ppc );
-
-//    electrons.set_density(q3d::density::step(coord::cyl::z, 1.0, 2.0));
-//    electrons.set_density( q3d::density::slab(coord::cyl::z, 1.0, 2.0, 3.0));
-    electrons.set_density( q3d::density::sphere(1.0, float2{2,2}, 1.0));
-
-    electrons.initialize( nmodes, box, ntiles, nx, dt, 0, parallel );
-    electrons.save( );
-    electrons.save_charge( 0 );
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold
-                << "Completed " << __func__ << "()\n"
-                << ansi::reset;
-    }
-
-}
-
-void test_mov( void ) {
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold
-                << "Running " << __func__ << "()...\n"
-                << ansi::reset;
-    }
-
-    int nmodes = 2;
-    uint2 ntiles{ 4, 4 };
-    uint2 nx{ 32, 32 };
-    float2 box{ 12.8, 12.8 };
-
-    // Parallel partition
-    uint2 partition = make_uint2( 2, 2 );
-    mpi::cart2d parallel( partition, make_int2(1,0) );
-
-    auto dt = 0.99 * q3d::simulation::courant( 2, ntiles, nx, box );
-
-    uint3 ppc{ 2, 2, 8 };
-    q3d::species electrons( "electrons", -1.0f, ppc );
-
-    electrons.set_density( q3d::density::sphere(1.0, float2{2,2}, 1.0));
-
-    // electrons.set_udist( q3d::udist::cold( float3{ 0, 0, 1.e6 } ) );
-    electrons.set_udist( q3d::udist::cold( float3{ 1e6, 0, 0 } ) );
-
-    electrons.initialize( nmodes, box, ntiles, nx, dt, 0, parallel );
-
-    electrons.save_charge(0);
-
-    int niter = 100;
-    for( auto i = 0; i < niter; i ++ ) {
-        auto global_np = electrons.global_np();
-        if ( parallel.root() ) std::cout << "i = " << i << ", total particles: " << global_np << '\n';
-        electrons.advance();
-    }
-
-    electrons.save_charge(0);
-    electrons.save();
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold
-                << "Completed " << __func__ << "()\n"
-                << ansi::reset;
-    }
-}
-
-void test_current( void ) {
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold
-                << "Running " << __func__ << "()...\n"
-                << ansi::reset;
-    }
-
-    int nmodes = 2;
-    uint2 ntiles{ 8, 8 };
-    uint2 nx{ 16, 16 };
-    float2 box{ 12.8, 12.8 };
-
-    // Parallel partition
-    uint2 partition = make_uint2( 2, 2 );
-
-    // auto dt = 0.99 * q3d::courant( ntiles, nx, box );
-    
-    auto dt = 0.05;
-
-    // Create simulation
-    q3d::simulation sim( nmodes, ntiles, nx, box, dt, partition );
-
-    uint3 ppc{ 2, 2, 8 };
-    q3d::species electrons( "electrons", -1.0f, ppc );
-//    electrons.set_density( q3d::density::sphere(1.0, float2{6.4,6.4}, 3.2));
-//    electrons.set_density( q3d::density::sphere(1.0, float2{6.4,0.0}, 3.2));
-
-//    electrons.set_udist( q3d::udist::cold( float3{ 1e6, 1e6, 1.e6 } ) );
-//    electrons.set_udist( q3d::udist::cold( float3{ 0, 0, 1e6 } ) );
-
-    // ux, uy, uz
-    // electrons.set_udist( q3d::udist::cold( float3{ 1e6, 0, 0 } ) );
-    // electrons.set_udist( q3d::udist::cold( float3{ 0, 1e6, 0 } ) );
-    // electrons.set_udist( q3d::udist::cold( float3{ -1e6, 1e6, -1.e6 } ) );
-
-  electrons.set_udist( q3d::udist::cold( float3{ -1e-1, 1e-1, -1e-1 } ) );
-
-    sim.add_species( electrons );
-
-    auto diag = [& sim, & electrons ]( ) {
-        // Save mode 0
-        electrons.save_charge(0);
-
-        // Save mode 0
-        sim.current.save( fcomp::cyl::z, 0 );
-        sim.current.save( fcomp::cyl::r, 0 );
-        sim.current.save( fcomp::cyl::th, 0 );
-
-        // Save mode 1
-        sim.current.save( fcomp::cyl::z, 1 );
-        sim.current.save( fcomp::cyl::r, 1 );
-        sim.current.save( fcomp::cyl::th, 1 );
-
-        sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::z, 0);
-        sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::r, 0);
-        sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::th, 0);
-
-        sim.emf.save(q3d::emf::quantity::b, fcomp::cyl::z, 0);
-        sim.emf.save(q3d::emf::quantity::b, fcomp::cyl::r, 0);
-        sim.emf.save(q3d::emf::quantity::b, fcomp::cyl::th, 0);
-
-        sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::z, 1);
-        sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::r, 1);
-        sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::th, 1);
-
-        sim.emf.save(q3d::emf::quantity::b, fcomp::cyl::z, 1);
-        sim.emf.save(q3d::emf::quantity::b, fcomp::cyl::r, 1);
-        sim.emf.save(q3d::emf::quantity::b, fcomp::cyl::th, 1);
-    };
-
-    diag();
-    for (int i = 0; i < 50 ; i++ ) {
-        sim.advance();
-        diag();
-    }
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold
-                << "Completed " << __func__ << "()\n"
-                << ansi::reset;
-    }
-}
-
-void test_beam( void ) {
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold
-                << "Running " << __func__ << "()...\n"
-                << ansi::reset;
-    }
-
-    int nmodes = 2;
-    uint2 dims { 256, 256 };
-    float2 box { 25.6, 25.6 };
-    uint2 partition { 2, 2 };
-
-    // auto dt = 0.99 * q3d::courant( ntiles, nx, box );
-
-    uint2 nx { 32, 32 };
-    uint2 ntiles { dims.x / nx.x, dims.y / nx.y };
-
-    // auto dt = q3d::simulation::courant( nmodes, dims, box ) * 0.9f;
-
-    // For comparison with the CPU version
-    double dt     = 0.03;
-
-    if ( mpi::root() ) {
-        std::cout << "dt     = " << dt << '\n';
-        std::cout << "ntiles = " << ntiles << '\n';
-    }
-
-    // Create simulation
-    q3d::simulation sim( nmodes, ntiles, nx, box, dt, partition );
-
-
-    uint3 ppc{ 2, 2, static_cast<unsigned int>((nmodes == 1) ? 1 : 4) };
-    q3d::species electrons( "electrons", -1.0f, ppc );
-
-    electrons.set_density( q3d::density::sphere(1.0, float2{20.0,0.0}, 1.6));
-    electrons.set_udist( q3d::udist::cold( float3{ 0, 0, 1e6 } ) );
-
-    sim.add_species( electrons );
-    sim.set_moving_window();
-
-    electrons.save();
-
-    auto diag = [& sim, & electrons ]( ) {
-        // Save mode 0
-        electrons.save_charge(0);
-
-        sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::z, 0);
-        sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::r, 0);
-        sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::th, 0);
-
-        sim.emf.save(q3d::emf::quantity::b, fcomp::cyl::z, 0);
-        sim.emf.save(q3d::emf::quantity::b, fcomp::cyl::r, 0);
-        sim.emf.save(q3d::emf::quantity::b, fcomp::cyl::th, 0);
-
-        sim.current.save( fcomp::cyl::z, 0 );
-        sim.current.save( fcomp::cyl::r, 0 );
-        sim.current.save( fcomp::cyl::th, 0 );
-    };
-
-    for( int i = 0; i < 1000; i++ ) {
-        if ( i % 10 == 0 ) {
-            if ( mpi::root() ) std::cout << "i = " << i << '\n';
-            diag();
-        }
-        sim.advance_mov_window();
-    }
-    diag();
-
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold
-                << "Completed " << __func__ << "()\n"
-                << ansi::reset;
-    }
-
-}
-
+#include "parallel/mpi.hpp"
+#include "util/term.hpp"
 #include "util/timer.hpp"
 
-void test_pwfa( void ) {
+#include "q3d.hpp"
+#include "laser.hpp"
 
-    if ( mpi::root() ) {
-        std::cout << ansi::bold
-                << "Running " << __func__ << "()...\n"
-                << ansi::reset;
+/**
+ * @brief Simulation parameters from the command line
+ *
+ */
+struct run_options {
+    /// @brief Parallel partition (0,0 - automatic, see get_partition())
+    uint2 partition = make_uint2( 0, 0 );
+    /// @brief Global number of tiles (0,0 - test default)
+    uint2 ntiles = make_uint2( 0, 0 );
+    /// @brief Tile size (0,0 - test default)
+    uint2 tile_dims = make_uint2( 0, 0 );
+    /// @brief Number of iterations (0 - test default)
+    int imax = 0;
+    /// @brief Diagnostic output interval (-1 - test default, 0 - none)
+    int ndump = -1;
+
+    /// @brief Global number of tiles, using `def` if not set
+    uint2 get_ntiles( uint2 const def ) const { return ( ntiles.x > 0 ) ? ntiles : def; }
+    /// @brief Tile size, using `def` if not set
+    uint2 get_tile_dims( uint2 const def ) const { return ( tile_dims.x > 0 ) ? tile_dims : def; }
+    /// @brief Number of iterations, using `def` if not set
+    int get_imax( int const def ) const { return ( imax > 0 ) ? imax : def; }
+    /// @brief Diagnostic output interval, using `def` if not set
+    int get_ndump( int const def ) const { return ( ndump >= 0 ) ? ndump : def; }
+
+    /**
+     * @brief Parallel partition: the -p value, or (MPI_Dims_create) a 2D
+     *        partition of all MPI processes
+     *
+     * @note Aborts if the partition does not match the number of MPI
+     *       processes, or has more nodes than tiles along a direction
+     */
+    uint2 get_partition( uint2 const ntiles ) const {
+        uint2 p = partition;
+        if ( p.x == 0 ) {
+            int dims[2] = { 0, 0 };
+            MPI_Dims_create( mpi::size(), 2, dims );
+            p = make_uint2( dims[0], dims[1] );
+        }
+        if ( static_cast<int>( p.x * p.y ) != mpi::size() ) {
+            if ( mpi::root() )
+                std::cerr << "Partition " << p << " does not match the number of MPI processes ("
+                          << mpi::size() << "), aborting...\n";
+            mpi::abort( 1 );
+        }
+        if ( p.x > ntiles.x || p.y > ntiles.y ) {
+            if ( mpi::root() )
+                std::cerr << "Partition " << p << " has more nodes than tiles " << ntiles
+                          << " along a direction, aborting...\n";
+            mpi::abort( 1 );
+        }
+        return p;
+    }
+};
+
+/**
+ * @brief Prints the run time and performance (root only)
+ *
+ * @param sim       Simulation
+ * @param timer     Timer
+ */
+void report( q3d::simulation & sim, timer::clock & timer ) {
+    auto const nmove = sim.get_nmove();
+    if ( sim.parallel.root() ) {
+        std::cout << "Simulation complete at i = " << sim.get_iter()
+                  << ", t = " << sim.get_t() << '\n';
+        auto const time = timer.elapsed( timer::units::s );
+        std::cout << "Elapsed time: " << time << " s\n";
+        // The benchmark script reads the value after "Performance:"
+        std::cout << "Performance: " << nmove / time / 1.e9 << " GPart/s\n";
+    }
+}
+
+/**
+ * @brief Runs the simulation loop (moving window), with the energy
+ *        diagnostic on the first and last iterations, and diagnostics every
+ *        `ndump` iterations (included in the timing)
+ *
+ * @param sim       Simulation
+ * @param imax      Number of iterations
+ * @param ndump     Diagnostic interval (0 - none)
+ * @param diag      Diagnostic function
+ */
+template< class F >
+void run( q3d::simulation & sim, int const imax, int const ndump, F diag ) {
+
+    timer::clock timer;
+    timer.start();
+
+    while ( sim.get_iter() < static_cast<unsigned int>( imax ) ) {
+        unsigned int const n = sim.get_iter();
+        if ( ndump > 0 && n % ndump == 0 ) diag();
+        bool const energy = ( n == 0 || n + 1 == static_cast<unsigned int>( imax ) );
+        sim.advance_mov_window( energy );
+        if ( n == 0 ) sim.energy_info();
     }
 
-    // Purely cylindrical simulation
-    int nmodes = 1;
+    timer.stop();
 
-    uint2 dims { 256, 256 };
-    float2 box { 25.6, 25.6 };
-    
-    uint2 partition{ 1, 1 }; // single GPU
-    // uint2 partition { 2, 2 };
+    if ( ndump > 0 ) diag();
 
-    // auto dt = 0.99 * q3d::courant( ntiles, nx, box );
+    sim.energy_info();
 
-    uint2 tile_dims { 32, 32 };
-    uint2 ntiles { dims.x / tile_dims.x, dims.y / tile_dims.y };
+    report( sim, timer );
+}
 
-    auto dt = q3d::simulation::courant( nmodes, dims, box ) * 0.9f;
+/**
+ * @brief Prints the common run information (root only)
+ */
+void print_info( char const * name, q3d::simulation & sim, int const nmodes, uint2 const partition,
+    uint2 const ntiles, uint2 const tile_dims, uint3 const ppc, uint64_t const np, float const dt,
+    int const imax, int const ndump ) {
 
-    if ( mpi::root() ) {
-        std::cout << "dt     = " << dt << '\n';
-        std::cout << "ntiles = " << ntiles << '\n';
-    }
+    if ( ! sim.parallel.root() ) return;
+    std::cout << ansi::bold << "Running q3d " << name << " test" << ansi::reset << '\n';
+    std::cout << "Modes            : " << nmodes << '\n';
+    std::cout << "MPI partition    : " << partition << '\n';
+    std::cout << "Global tiles     : " << ntiles << '\n';
+    std::cout << "Tile size        : " << tile_dims << '\n';
+    std::cout << "Global grid      : " << ntiles * tile_dims << '\n';
+    std::cout << "Particles / cell : " << ppc << " (z, r, θ, per species)\n";
+    std::cout << "Total particles  : " << np << '\n';
+    std::cout << "dt               : " << dt << '\n';
+    std::cout << "Iterations       : " << imax << " (t = " << imax * double( dt ) << ")\n";
+    std::cout << "Diagnostics      : ";
+    if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
+    else std::cout << "none\n";
+}
+
+/**
+ * @brief Laser wakefield acceleration (2 modes, benchmark)
+ *
+ * @details Gaussian laser (a0 = 2, ω0 = 10, W0 = 4, linear polarization at
+ *          45°) launched into a uniform plasma (step profile at z = 20.48),
+ *          with a moving window and the compensated current filter along z.
+ *          The default grid is 1024 x 128 cells (64 x 8 tiles of 16 x 16),
+ *          box 20.48 x 12.8, 2 x 2 x 8 particles per cell, dt = 0.9 of the
+ *          Courant limit, and the run goes up to t = 4 box.z.
+ *
+ * @note Diagnostics (E and J, modes 0 and 1, and the electron charge) are
+ *       saved every `-d ndump` iterations (default none).
+ *
+ * @param opt   Run options
+ */
+void test_lwfa( run_options const & opt ) {
+
+    int const nmodes = 2;
+    uint2  const tile_dims = opt.get_tile_dims( make_uint2( 16, 16 ) );
+    uint2  const ntiles    = opt.get_ntiles( make_uint2( 1024 / tile_dims.x, 128 / tile_dims.y ) );
+    uint2  const dims      = ntiles * tile_dims;
+    // Cell size 0.02 x 0.1
+    float2 const box       = make_float2( dims.x * 0.02f, dims.y * 0.1f );
+
+    auto const dt = q3d::simulation::courant( nmodes, dims, box ) * 0.9f;
+    int const imax  = opt.get_imax( static_cast<int>( 4 * box.x / dt ) );
+    int const ndump = opt.get_ndump( 0 );
+
+    uint2 const partition = opt.get_partition( ntiles );
 
     // Create simulation
-    q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition);
+    q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition );
 
-    uint3 ppc{ 4, 4, 1 };
+    // Add electrons
+    uint3 const ppc = make_uint3( 2, 2, 8 );
+    q3d::species electrons( "electrons", -1.0f, ppc );
+    electrons.set_density( q3d::density::step( coord::cyl::z, 1.0, 20.48 ) );
+    electrons.push_type = q3d::species::pusher::euler;
+    sim.add_species( electrons );
+
+    // Add Laser
+    q3d::laser::gaussian laser;
+    laser.start   = 20.0;
+    laser.fwhm    = 2.0;
+    laser.a0      = 2.0;
+    laser.omega0  = 10.0;
+    laser.W0      = 4.0;
+    laser.focus   = 20.48;
+    laser.sin_pol = std::sqrt(2.0)/2; laser.cos_pol = std::sqrt(2.0)/2;
+    laser.add( sim.emf );
+
+    // Set moving window and current filtering
+    sim.set_moving_window();
+    sim.current.set_filter( q3d::filter::compensated( q3d::filter::axis::z, 4 ) );
+
+    uint64_t const np = electrons.global_np();
+    print_info( "LWFA", sim, nmodes, partition, ntiles, tile_dims, ppc, np, dt, imax, ndump );
+
+    auto diag = [ & sim, & electrons ]( ) {
+        for( int m = 0; m < 2; m++ ) {
+            sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::z, m);
+            sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::r, m);
+            sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::th, m);
+
+            sim.current.save( fcomp::cyl::z, m );
+            sim.current.save( fcomp::cyl::r, m );
+            sim.current.save( fcomp::cyl::th, m );
+
+            electrons.save_charge( m );
+        }
+    };
+
+    run( sim, imax, ndump, diag );
+}
+
+/**
+ * @brief Plasma wakefield acceleration (1 mode, beam driver, benchmark)
+ *
+ * @details Cold, ultra-relativistic (u_z = 1e6) electron beam (uniform
+ *          sphere of radius 1.6 at z = 23) driving a wake in a uniform plasma
+ *          (step profile at z = 40.96), with a moving window. The default grid
+ *          is 256 x 256 cells (8 x 8 tiles of 32 x 32), box 25.6 x 25.6, 4 x 4
+ *          x 1 particles per cell, dt = 0.9 of the Courant limit, and the run
+ *          goes up to t = 5 box.z.
+ *
+ * @note The initialization is not physically correct (the driver should
+ *       have a Gaussian density profile and its initial self fields should be
+ *       set), but it is good enough as a performance benchmark.
+ * @note Diagnostics (mode 0 E, B and J, and the beam / plasma charge) are
+ *       saved every `-d ndump` iterations (default none).
+ *
+ * @param opt   Run options
+ */
+void test_pwfa( run_options const & opt ) {
+
+    // Purely cylindrical simulation
+    int const nmodes = 1;
+
+    uint2  const tile_dims = opt.get_tile_dims( make_uint2( 32, 32 ) );
+    uint2  const ntiles    = opt.get_ntiles( make_uint2( 256 / tile_dims.x, 256 / tile_dims.y ) );
+    uint2  const dims      = ntiles * tile_dims;
+    // Cell size 0.1 x 0.1
+    float2 const box       = make_float2( dims.x * 0.1f, dims.y * 0.1f );
+
+    auto const dt = q3d::simulation::courant( nmodes, dims, box ) * 0.9f;
+    int const imax  = opt.get_imax( static_cast<int>( 5 * box.x / dt ) );
+    int const ndump = opt.get_ndump( 0 );
+
+    uint2 const partition = opt.get_partition( ntiles );
+
+    // Create simulation
+    q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition );
+
+    uint3 const ppc = make_uint3( 4, 4, 1 );
 
     q3d::species beam( "beam", -1.0f, ppc );
-    beam.set_density( q3d::density::sphere(1.0, float2{23.0,0.0}, 1.6));
+    beam.set_density( q3d::density::sphere( 1.0, float2{ 23.0, 0.0 }, 1.6 ) );
     beam.set_udist( q3d::udist::cold( float3{ 0, 0, 1e6 } ) );
     sim.add_species( beam );
 
@@ -517,12 +285,13 @@ void test_pwfa( void ) {
 
     sim.set_moving_window();
 
-/*
-    auto diag = [& sim, & beam, & plasma ]( ) {
-        // Save mode 0
+    // global_np() is a collective operation
+    uint64_t const np = beam.global_np() + plasma.global_np();
+    print_info( "PWFA", sim, nmodes, partition, ntiles, tile_dims, ppc, np, dt, imax, ndump );
+
+    auto diag = [ & sim, & beam, & plasma ]( ) {
         beam.save_charge(0);
         plasma.save_charge(0);
-        plasma.save();
 
         sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::z, 0);
         sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::r, 0);
@@ -536,136 +305,49 @@ void test_pwfa( void ) {
         sim.current.save( fcomp::cyl::r, 0 );
         sim.current.save( fcomp::cyl::th, 0 );
     };
-*/
 
-    auto diag = [](){};
-
-    if ( mpi::root() )
-        std::cout << "Starting simulation, dt = " << dt << '\n';
-
-    timer::clock timer;
-    timer.start();
-
-    while ( sim.get_t() <= box.x * 5 ) {
-        if ( sim.get_iter() % 100 == 0 ) {
-            if ( mpi::root() ) std::cout << "i = " << sim.get_iter() << '\n';
-            diag();
-        }
-        sim.advance_mov_window();
-    }
-
-    timer.stop();
-
-    if ( mpi::root() ) {
-        std::cout << "Simulation run up to t = " << sim.get_t()
-                << " in " << timer.elapsed(timer::units::s) << " s\n";
-
-        std::cout << ansi::bold;
-        std::cout << "Done!\n";
-        std::cout << ansi::reset; 
-    }
+    run( sim, imax, ndump, diag );
 }
 
+/**
+ * @brief Print command line help
+ *
+ * @param argv0     Program name (from argv[0])
+ */
+void cli_help( char * argv0 ) {
+    std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-p px,py] [-g nx,ny] [-T tx,ty]\n";
+    std::cerr << "       [-n iter] [-d ndump]\n";
+    std::cerr << '\n';
+    std::cerr << "Options:\n";
+    std::cerr << "  -h              Display this message and exit\n";
+    std::cerr << "  -s              Silence information about MPI / CUDA device\n";
+    std::cerr << "  -t <name>       Name of the test to run. Defaults to 'lwfa'\n";
+    std::cerr << "  -p <px,py>      Parallel partition (z, r). Must match the number of MPI\n";
+    std::cerr << "                  processes. Defaults to MPI_Dims_create( P, 2 )\n";
+    std::cerr << "  -g <nx,ny>      Global number of tiles (z, r). Defaults to '64,8' (lwfa)\n";
+    std::cerr << "                  or '8,8' (pwfa)\n";
+    std::cerr << "  -T <tx,ty>      Tile size (cells). Defaults to '16,16' (lwfa) or '32,32'\n";
+    std::cerr << "                  (pwfa); the default number of tiles keeps the default grid\n";
+    std::cerr << "  -n <iter>       Number of iterations. Defaults to t = 4 box.z (lwfa) or\n";
+    std::cerr << "                  t = 5 box.z (pwfa)\n";
+    std::cerr << "  -d <ndump>      Diagnostic output interval, 0 disables diagnostics.\n";
+    std::cerr << "                  Defaults to 0\n";
+    std::cerr << '\n';
+    std::cerr << "Available tests: lwfa, pwfa\n";
+}
 
-void test_lwfa() {
-
-    if ( mpi::root() ) {
-        std::cout << ansi::bold;
-        std::cout << "Running " << __func__ << "()...";
-        std::cout << ansi::reset << std::endl;
-    }
-
-    int nmodes = 2;
-    uint2 dims { 1024, 128 };
-    float2 box { 20.48, 12.8 };
-    
-    //uint2 partition{ 1, 1 }; // single GPU
-    uint2 partition { 2, 2 };
-
-    uint2 nx { 16, 16 };
-    uint2 ntiles { dims.x / nx.x, dims.y / nx.y };
-
-    auto dt = q3d::simulation::courant( nmodes, dims, box ) * 0.9f;
-
-    // Create simulation
-    q3d::simulation sim( nmodes, ntiles, nx, box, dt, partition );
-
-    // Add electrons
-    q3d::species electrons("electrons", -1.0f, make_uint3( 2, 2, 8 ));
-    electrons.set_density( q3d::density::step( coord::cyl::z, 1.0, 20.48 ) );
-    electrons.push_type = q3d::species::pusher::euler;
-    sim.add_species( electrons );
-    
-    // Add Laser
-    q3d::laser::gaussian laser;
-    laser.start   = 20.0;
-    laser.fwhm    = 2.0;
-    laser.a0      = 2.0;
-    laser.omega0  = 10.0;
-    laser.W0      = 4.0;
-    laser.focus   = 20.48;
-    
-    //laser.sin_pol = 1; laser.cos_pol = 0;
-    laser.sin_pol = std::sqrt(2.0)/2; laser.cos_pol = std::sqrt(2.0)/2; 
-
-    laser.add( sim.emf );
-
-    // Set moving window and current filtering
-    sim.set_moving_window();
-    sim.current.set_filter( q3d::filter::compensated( q3d::filter::axis::z, 4 ) );
-
-#if 1
-    // Enable diagnostic output
-    auto diag = [& sim, & electrons ]( ) {
-        sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::z, 0);
-        sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::r, 0);
-        sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::th, 0);
-
-        sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::z, 1);
-        sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::r, 1);
-        sim.emf.save(q3d::emf::quantity::e, fcomp::cyl::th, 1);
-
-        sim.current.save( fcomp::cyl::z, 0);
-        sim.current.save( fcomp::cyl::r, 0);
-        sim.current.save( fcomp::cyl::th, 0);
-
-        sim.current.save( fcomp::cyl::z, 1 );
-        sim.current.save( fcomp::cyl::r, 1 );
-        sim.current.save( fcomp::cyl::th, 1 );
-    
-        electrons.save_charge( 0 );
-        electrons.save_charge( 1 );
-    };
-#else
-    // No diagnostic output
-    auto diag = [](){};
-#endif
-
-    if ( mpi::root() )
-        std::cout << "Starting simulation, dt = " << dt << '\n';
-
-    timer::clock timer;
-    timer.start();
-
-    while( sim.get_t() <= 4 * box.x ) {
-        if ( sim.get_iter() % 100 == 0 ) {
-            if ( mpi::root() )
-                std::cout << "i = " << sim.get_iter() << '\n';
-            diag();
-        }
-        sim.advance_mov_window();
-    }
-
-    timer.stop();
-
-    if ( mpi::root() ) {
-        std::cout << "Simulation run up to t = " << sim.get_t()
-                << " in " << timer.elapsed(timer::units::s) << " s\n";
-
-        std::cout << ansi::bold;
-        std::cout << "Done!\n";
-        std::cout << ansi::reset; 
-    }
+/**
+ * @brief Parses a "x,y" pair of positive integers
+ *
+ * @return true on success
+ */
+bool parse_uint2( char const * str, uint2 & v ) {
+    unsigned int x, y;
+    char extra;
+    if ( std::sscanf( str, " %u , %u %c", &x, &y, &extra ) != 2 ) return false;
+    if ( x == 0 || y == 0 ) return false;
+    v = make_uint2( x, y );
+    return true;
 }
 
 int main( int argc, char *argv[] ) {
@@ -676,22 +358,70 @@ int main( int argc, char *argv[] ) {
     // Initialize the gpu device
     gpu::parallel_init( MPI_COMM_WORLD );
 
-    q3d::sys_info();
+    // Process command line arguments
+    run_options opt;
+    std::string test = "lwfa";
+    int silent = 0;
+    int c;
+    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:" ) ) != -1 ) {
+        bool ok = true;
+        switch ( c ) {
+        case 't':
+            test = optarg;
+            break;
+        case 'p':
+            ok = parse_uint2( optarg, opt.partition );
+            break;
+        case 'g':
+            ok = parse_uint2( optarg, opt.ntiles );
+            break;
+        case 'T':
+            ok = parse_uint2( optarg, opt.tile_dims );
+            break;
+        case 'n':
+            opt.imax = std::atoi( optarg );
+            ok = opt.imax > 0;
+            break;
+        case 'd':
+            opt.ndump = std::atoi( optarg );
+            ok = opt.ndump >= 0;
+            break;
+        case 's':
+            silent = 1;
+            break;
+        case 'h':
+            if ( mpi::root() ) cli_help( argv[0] );
+            mpi::finalize();
+            return 0;
+        default:
+            ok = false;
+        }
+        if ( ! ok ) {
+            if ( mpi::root() ) {
+                std::cerr << "Invalid command line option";
+                if ( optarg ) std::cerr << " '" << optarg << "'";
+                std::cerr << "\n\n";
+                cli_help( argv[0] );
+            }
+            mpi::abort( 1 );
+        }
+    }
 
-    // test_cylgrid();
-    // test_cyl3_cylgrid();
-    
-    // test_emf();
-    // test_laser();
-    
-    // test_inj();
-    // test_mov();
-    // test_current();
+    // Print information about the environment
+    if ( ! silent ) q3d::sys_info();
 
-    // test_beam();
-    // test_pwfa();
-    test_lwfa();
+    if ( test == "lwfa" ) {
+        test_lwfa( opt );
+    } else if ( test == "pwfa" ) {
+        test_pwfa( opt );
+    } else {
+        if ( mpi::root() )
+            std::cerr << "Unknown test '" << test << "', aborting...\n";
+        mpi::abort( 1 );
+    }
 
     // Finalize the MPI environment
     mpi::finalize();
+
+    return 0;
 }
