@@ -2099,11 +2099,11 @@ __device__ inline void get_cart_fld(
  *        / move / deposit), 1 or 2 modes
  *
  * @note Launch with grid( local tiles, blocks_per_tile ) and `Block`
- *       threads, see move_deposit_0(). E, B and current must use the same
- *       tiling (guard cells). Requires
- *         2 * tile_vol * sizeof( cyl3<float> ) + 3 * tile_vol * A::planes * 4
+ *       threads, see move_deposit_0(). E and B must use the same tiling
+ *       (guard cells), the current may use a different one. Requires
+ *         2 * E.tile_vol * sizeof( cyl3<float> ) + 3 * J.tile_vol * A::planes * 4
  *       bytes of dynamic shared memory for 1 mode, plus
- *         2 * tile_vol * sizeof( cyl3<complex_t> ) + 6 * tile_vol * A::planes * 4
+ *         2 * E.tile_vol * sizeof( cyl3<complex_t> ) + 6 * J.tile_vol * A::planes * 4
  *       for 2 modes.
  * @note The current is accumulated in shared memory using the accumulator
  *       type A, in units of q_max, in sets of at most `max_np` particles
@@ -2924,22 +2924,25 @@ inline void dispatch_push_block( int const block, F && f ) {
  * @brief Shared memory required by the fused push / move / deposit kernel
  *
  * @param nmodes    Number of modes (1 or 2)
- * @param vol       Tile volume (E, B and J use the same tiling)
+ * @param fvol      E and B tile volume
+ * @param jvol      J tile volume
  * @param wsize     Accumulator word size times number of planes
  * @return          Shared memory size (bytes)
  */
-inline size_t fused_shm_size( int const nmodes, size_t const vol, size_t const wsize ) {
-    size_t shm = 2 * vol * sizeof( cyl3<float> ) + 3 * vol * wsize;
-    if ( nmodes > 1 ) shm += 2 * vol * sizeof( cyl3<complex_t> ) + 6 * vol * wsize;
+inline size_t fused_shm_size( int const nmodes, size_t const fvol, size_t const jvol, size_t const wsize ) {
+    size_t shm = 2 * fvol * sizeof( cyl3<float> ) + 3 * jvol * wsize;
+    if ( nmodes > 1 ) shm += 2 * fvol * sizeof( cyl3<complex_t> ) + 6 * jvol * wsize;
     return shm;
 }
 
 /**
  * @brief Checks if the fused push / move / deposit kernel can be used
  *
- * @note Requires nmodes <= 2, `fused_push`, the same tiling for E, B and J,
- *       and enough shared memory (e.g. 2 modes, fixed64 and 32 x 32 tiles
- *       require 177 kB, more than the 163 kB available on an A100)
+ * @note Requires nmodes <= 2, `fused_push`, the same tiling for E and B
+ *       (J may differ, e.g. E and B have 3 upper z guard cells with a moving
+ *       window, see emf::yee_shift), and enough shared memory (e.g. 2 modes,
+ *       fixed64 and 32 x 32 tiles require 177 kB, more than the 163 kB
+ *       available on an A100)
  */
 bool species::use_fused( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3<float> & B,
     cyl_modes::tiled_cyl3<float> & J ) const
@@ -2947,9 +2950,8 @@ bool species::use_fused( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3
     if ( ! fused_push || nmodes > 2 ) return false;
 
     auto & E0 = E.mode0(); auto & B0 = B.mode0(); auto & J0 = J.mode0();
-    if ( E0.tile_vol != B0.tile_vol || E0.tile_vol != J0.tile_vol ||
-         E0.inner_offset != J0.inner_offset || B0.inner_offset != J0.inner_offset ||
-         E0.view().tile_ystride() != J0.view().tile_ystride() ) return false;
+    if ( E0.tile_vol != B0.tile_vol || E0.inner_offset != B0.inner_offset ||
+         E0.view().tile_ystride() != B0.view().tile_ystride() ) return false;
 
     size_t wsize = 0;
     acc::dispatch< deposit_fixed64_bits >( deposit_type, [&] ( auto ac ) {
@@ -2957,7 +2959,7 @@ bool species::use_fused( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3
         wsize = A::planes * sizeof( typename A::word );
     });
 
-    return fused_shm_size( nmodes, E0.tile_vol, wsize ) <= gpu::block::shared_mem_size();
+    return fused_shm_size( nmodes, E0.tile_vol, J0.tile_vol, wsize ) <= gpu::block::shared_mem_size();
 }
 
 /**
@@ -3027,7 +3029,7 @@ bool species::push_move( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3
         constexpr int Block  = decltype(bc)::value;
         constexpr int NM     = decltype(mc)::value;
         constexpr int T      = decltype(tc)::value;
-        size_t const shm_size = fused_shm_size( NM, E0.tile_vol, A::planes * sizeof( typename A::word ) );
+        size_t const shm_size = fused_shm_size( NM, E0.tile_vol, J0.tile_vol, A::planes * sizeof( typename A::word ) );
         gpu::block::set_shmem_size( kernel::push_move_deposit<type, A, Block, NM, T>, shm_size );
         kernel::push_move_deposit<type, A, Block, NM, T> <<< grid, Block, shm_size >>> (
             particles -> view(), E0.view(), B0.view(), E1v, B1v, alpha,

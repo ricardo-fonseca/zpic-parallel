@@ -1861,6 +1861,146 @@ int test_filter_z() {
     return test_result( __func__, nconfig );
 }
 
+/**
+ * @brief Tests the moving window shift of E and B in the Yee kernels
+ *        (emf::yee_shift)
+ *
+ * @details Two identical simulations with a moving window (random E and B,
+ *          set before set_moving_window(), electrons with random
+ *          velocities, fixed64 deposit), one with the shift in the Yee
+ *          kernels (3 upper z guard cells) and one with x_shift_left() (2
+ *          upper z guard cells), are advanced until the window moved ~4
+ *          cells. The E and B values (all modes, columns -1 .. nx + 1, all
+ *          rows) and the number of particles must be identical. 1 mode
+ *          (fused kernel), 2 modes (fused and push + move), 3 modes; open,
+ *          pec and pmc upper r boundary.
+ */
+int test_window_shift() {
+    test_header( __func__ );
+
+    uint2 const tile_dims = make_uint2( 16, 8 );
+    uint2 const ntiles    = make_uint2( 4, 2 );
+    uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const dx       = make_float2( 0.25f, 0.2f );
+    float2 const box      = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+
+    struct ws_config { int nmodes; bool fused; };
+    ws_config const configs[] = { { 1, true }, { 2, true }, { 2, false }, { 3, false } };
+
+    using ebc = q3d::emf::bc;
+    using cbc = q3d::current::bc;
+    struct r_config { ebc::type e; cbc::type c; char const * name; };
+    r_config const rbcs[] = {
+        { ebc::none, cbc::none, "open r" },
+        { ebc::pec , cbc::pec , "pec r" },
+        { ebc::pmc , cbc::pmc , "pmc r" },
+    };
+
+    // E and B values, columns -1 .. nx + 1 (all rows) of all local tiles
+    auto values = []( auto & g ) {
+        auto v = g.view();
+        size_t const n = v.tile_vol * v.local_ntiles.x * v.local_ntiles.y;
+        using T = std::remove_cv_t< std::remove_reference_t< decltype( v.d_buffer[0] ) > >;
+        std::vector< T > h( n );
+        gpu::device::memcpy_tohost( h.data(), v.d_buffer, n );
+        std::vector< T > out;
+        int const ys = v.tile_ystride();
+        int const nx = v.tile_dims.x + v.gc.x.lower + 2;   // columns -1 .. nx + 1
+        for( unsigned t = 0; t < v.local_ntiles.x * v.local_ntiles.y; t++ )
+            for( unsigned j = 0; j < v.tile_ext_dims.y; j++ )
+                for( int i = 0; i < nx; i++ ) out.push_back( h[ t * v.tile_vol + j * ys + i ] );
+        return out;
+    };
+    // Compares with ==, so that +0 and -0 are equal (see kernel::yee_store())
+    auto same = []( auto const & a, auto const & b ) {
+        if ( a.size() != b.size() ) return false;
+        for( size_t k = 0; k < a.size(); k++ )
+            if ( !( a[k].z == b[k].z && a[k].r == b[k].r && a[k].th == b[k].th ) ) return false;
+        return true;
+    };
+
+    int nconfig = 0;
+    for( auto const & c : configs ) {
+        for( auto const & rb : rbcs ) {
+            nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
+                float const dt = 0.95f * q3d::simulation::courant( c.nmodes, dx );
+                int const niter = std::ceil( 4.5 * dx.x / dt );
+
+                struct result { std::vector< std::vector< cyl3<float> > > f0; std::vector< std::vector< cyl3< util::complex<float> > > > fm;
+                    uint64_t np; unsigned gcu; bool fused; };
+
+                auto run = [&]( bool const yee_shift ) {
+                    q3d::simulation sim( c.nmodes, ntiles, tile_dims, box, dt, partition, 0 );
+                    q3d::species sp( "electrons", -1.0f, make_uint3( 2, 2, 2 * c.nmodes - 1 ) );
+                    if ( rb.e != ebc::none ) {
+                        auto sbc = sp.get_bc(); sbc.y.upper = q3d::species::bc::reflecting; sp.set_bc( sbc );
+                        auto eb = sim.emf.get_bc(); eb.y.upper = rb.e; sim.emf.set_bc( eb );
+                        auto cb = sim.current.get_bc(); cb.y.upper = rb.c; sim.current.set_bc( cb );
+                    }
+                    sp.fused_push = c.fused;
+                    sp.deposit_type = q3d::species::deposit::fixed64;
+                    sim.add_species( sp );
+
+                    // Random fields (same layout in both runs), set before the moving window
+                    std::mt19937 gen( 4321 + mpi::rank() );
+                    fill_random( sim.emf.E -> mode0(), gen, 0.5f );
+                    fill_random( sim.emf.B -> mode0(), gen, 0.5f );
+                    for( int m = 1; m < c.nmodes; m++ ) {
+                        fill_random( sim.emf.E -> mode(m), gen, 0.5f );
+                        fill_random( sim.emf.B -> mode(m), gen, 0.5f );
+                    }
+                    sim.emf.update_gc();
+
+                    sim.emf.yee_shift = yee_shift;
+                    sim.set_moving_window();
+
+                    set_u( sp.get_particles(), [&]( host_part const & p ) {
+                        auto U = [&]( int const k ) { return float( 0.5 * ( 2 * part_rand( p, 77, k ) - 1 ) ); };
+                        return make_float3( U(0), U(1), U(2) );
+                    });
+
+                    result r;
+                    r.gcu   = sim.emf.E -> mode0().gc.x.upper;
+                    r.fused = sp.use_fused( * sim.emf.E, * sim.emf.B, * sim.current.J );
+
+                    for( int i = 0; i < niter; i++ ) sim.advance_mov_window();
+
+                    r.f0.push_back( values( sim.emf.E -> mode0() ) );
+                    r.f0.push_back( values( sim.emf.B -> mode0() ) );
+                    for( int m = 1; m < c.nmodes; m++ ) {
+                        r.fm.push_back( values( sim.emf.E -> mode(m) ) );
+                        r.fm.push_back( values( sim.emf.B -> mode(m) ) );
+                    }
+                    r.np = sp.global_np( true );
+                    return r;
+                };
+
+                result const ry = run( true );
+                result const rs = run( false );
+
+                bool ok = ( ry.np == rs.np );
+                for( size_t k = 0; k < ry.f0.size(); k++ ) ok = ok && same( ry.f0[k], rs.f0[k] );
+                for( size_t k = 0; k < ry.fm.size(); k++ ) ok = ok && same( ry.fm[k], rs.fm[k] );
+                int okg = ok;
+                MPI_Allreduce( MPI_IN_PLACE, &okg, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD );
+
+                if ( mpi::root() && partition.x == 1 && partition.y == 1 )
+                    printf( "  nmodes %d, %s, %s: %d iterations, upper z gc %u / %u, particles %lu / %lu, %s\n",
+                        c.nmodes, ry.fused ? "fused" : "push + move", rb.name, niter, ry.gcu, rs.gcu,
+                        (unsigned long) ry.np, (unsigned long) rs.np, okg ? "identical" : "different" );
+
+                CHECK( ry.gcu == 3 && rs.gcu == 2, "upper z guard cells %u / %u (expected 3 / 2)", ry.gcu, rs.gcu );
+                CHECK( ry.fused == ( c.fused && c.nmodes <= 2 ) && rs.fused == ry.fused,
+                    "use_fused() %d / %d (expected %d)", ry.fused, rs.fused, c.fused && c.nmodes <= 2 );
+                CHECK( ok, "nmodes %d, fused %d, %s, partition %u,%u: results differ", c.nmodes, c.fused, rb.name,
+                    partition.x, partition.y );
+            });
+        }
+    }
+
+    return test_result( __func__, nconfig );
+}
+
 int main( int argc, char *argv[] ) {
 
     // Initialize the MPI environment
@@ -1878,6 +2018,7 @@ int main( int argc, char *argv[] ) {
     errors += test_moving_window();
     errors += test_tile_exit();
     errors += test_filter_z();
+    errors += test_window_shift();
     errors += test_energy();
 
     if ( mpi::root() ) {

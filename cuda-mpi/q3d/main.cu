@@ -56,6 +56,8 @@ struct run_options {
     q3d::species::exit_track track = q3d::species::default_exit_track;
     /// @brief Implementation of the current filter along z
     q3d::current::filter_impl filter = q3d::current::filter_impl::z_fused;
+    /// @brief Moving window field shift in the Yee kernels (see emf::yee_shift)
+    bool yee_shift = true;
 
     /// @brief Sets the current deposit and push options of a species
     void set_deposit( q3d::species & sp ) const {
@@ -224,6 +226,7 @@ void print_info( char const * name, q3d::simulation & sim, int const nmodes, uin
         << " passes, fused kernel\n";
     else std::cout << "z, " << sim.current.get_filter().get_passes().size() << " passes, one kernel per pass"
         << ( ( opt.filter == q3d::current::filter_impl::pass ) ? "\n" : " (z guard cells only)\n" );
+    std::cout << "Window shift     : " << ( opt.yee_shift ? "in the Yee kernels\n" : "x_shift_left()\n" );
     std::cout << "Iterations       : " << imax << " (t = " << imax * double( dt ) << ")\n";
     std::cout << "Diagnostics      : ";
     if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
@@ -287,6 +290,7 @@ void test_lwfa( run_options const & opt ) {
     laser.add( sim.emf );
 
     // Set moving window and current filtering
+    sim.emf.yee_shift = opt.yee_shift;
     sim.set_moving_window();
     sim.current.set_filter( q3d::filter::compensated( q3d::filter::axis::z, 4 ) );
     sim.current.filter_mode = opt.filter;
@@ -366,6 +370,7 @@ void test_pwfa( run_options const & opt ) {
     opt.set_deposit( plasma );
     sim.add_species( plasma );
 
+    sim.emf.yee_shift = opt.yee_shift;
     sim.set_moving_window();
 
     // global_np() is a collective operation
@@ -399,7 +404,7 @@ void test_pwfa( run_options const & opt ) {
  */
 void cli_help( char * argv0 ) {
     std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-p px,py] [-g nx,ny] [-T tx,ty]\n";
-    std::cerr << "       [-n iter] [-d ndump] [-m mode] [-k block] [-x mode] [-f mode]\n";
+    std::cerr << "       [-n iter] [-d ndump] [-m mode] [-k block] [-x mode] [-f mode] [-w mode]\n";
     std::cerr << '\n';
     std::cerr << "Options:\n";
     std::cerr << "  -h              Display this message and exit\n";
@@ -432,6 +437,8 @@ void cli_help( char * argv0 ) {
     std::cerr << "                  one kernel when possible), 'zgc' (one kernel per pass, z guard\n";
     std::cerr << "                  cells updated between passes) or 'pass' (one kernel per pass,\n";
     std::cerr << "                  all guard cells and images updated between passes)\n";
+    std::cerr << "  -w <mode>       Moving window shift of E and B: 'yee' (default, in the Yee\n";
+    std::cerr << "                  kernels, 3 upper z guard cells) or 'shift' (separate shift kernel)\n";
     std::cerr << '\n';
     std::cerr << "Available tests: lwfa, pwfa\n";
 }
@@ -463,7 +470,7 @@ int main( int argc, char *argv[] ) {
     std::string test = "lwfa";
     int silent = 0;
     int c;
-    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:m:k:x:f:" ) ) != -1 ) {
+    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:m:k:x:f:w:" ) ) != -1 ) {
         bool ok = true;
         switch ( c ) {
         case 't':
@@ -490,6 +497,11 @@ int main( int argc, char *argv[] ) {
             if ( std::string( optarg ) == "off" ) opt.track = q3d::species::exit_track::off;
             else if ( std::string( optarg ) == "loop" ) opt.track = q3d::species::exit_track::loop;
             else if ( std::string( optarg ) == "after" ) opt.track = q3d::species::exit_track::after;
+            else ok = false;
+            break;
+        case 'w':
+            if ( std::string( optarg ) == "yee" ) opt.yee_shift = true;
+            else if ( std::string( optarg ) == "shift" ) opt.yee_shift = false;
             else ok = false;
             break;
         case 'f':
