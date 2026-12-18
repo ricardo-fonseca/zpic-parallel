@@ -1346,7 +1346,8 @@ inline void get_path( int const ir0, float2 const dt_dx, float3 const pu,
  * split2d_cyl() for equal crossing times), and the segment end points are
  * the crossing points of split_points(), shifted to the segment cell. This
  * gives the same segments as split2d_cyl(), bit for bit, with a single
- * call site of f (and only one segment live at a time).
+ * call site of f (and only one segment live at a time). The deposited
+ * current is the same to roundoff (fma contraction, see species::splitter).
  *
  * @tparam Unroll   Fully unroll the segment loop (otherwise a single copy
  *                  of the loop body, i.e. of f, is kept)

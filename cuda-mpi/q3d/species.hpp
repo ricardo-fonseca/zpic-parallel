@@ -335,8 +335,9 @@ public:
      * - ordered_loop:  as ordered, without unrolling the loop (a single copy
      *                  of the segment deposit)
      *
-     * All give the same segments, bit for bit, so the same current with the
-     * fixed64 accumulator (exact sums).
+     * All give the same segments, bit for bit, and the same current to
+     * roundoff: the segment deposits are inlined in different code, where
+     * the compiler may contract different multiply / add pairs into fma.
      */
     enum class splitter { cases = 0, ordered, ordered_loop };
 

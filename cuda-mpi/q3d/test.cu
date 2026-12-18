@@ -1733,12 +1733,16 @@ int test_tile_exit() {
  *          random fields) are advanced 1 step with push_move(), using the
  *          cases, ordered and ordered_loop splitters, with 1 block per tile
  *          (species::move_blocks) and a single particle set per tile. The
- *          splitters give the same segments, bit for bit, so with the
- *          fixed64 accumulator (exact sums) the deposited current (all tile
- *          values, all modes) must be identical; with fp32 it must agree to
- *          roundoff. The particles must be identical. 1 mode (fused
- *          kernel), 2 modes (fused, and push + move with move_deposit_1), 3
- *          modes (deposit_m + move_deposit_0).
+ *          splitters give the same segments, bit for bit, but the segment
+ *          deposits are inlined in different code, where the compiler may
+ *          contract different multiply / add pairs into fma, so the
+ *          deposited current (all tile values, all modes) must agree to
+ *          roundoff (max. difference < 1e-6 of the max. value), with the
+ *          fixed64 (exact sums) and fp32 accumulators. With the fixed64
+ *          accumulator and the emulator (no fma contraction differences)
+ *          the current is identical. The particles must be identical. 1
+ *          mode (fused kernel), 2 modes (fused, and push + move with
+ *          move_deposit_1), 3 modes (deposit_m + move_deposit_0).
  */
 int test_splitter() {
     test_header( __func__ );
@@ -1865,13 +1869,8 @@ int test_splitter() {
                 else snprintf( buf, sizeof( buf ), ", %s rel. diff. %.1e", split_name[k], rel );
                 info += buf;
 
-                if ( c.dep == deposit::fixed64 ) {
-                    CHECK( sizes && ok[0], "nmodes %d, fused %d, %s, partition %u,%u: %s current differs from cases (rel. %g)",
-                        c.nmodes, fused, dep, partition.x, partition.y, split_name[k], rel );
-                } else {
-                    CHECK( sizes && rel < 1e-6, "nmodes %d, fused %d, %s, partition %u,%u: %s current differs from cases (rel. %g)",
-                        c.nmodes, fused, dep, partition.x, partition.y, split_name[k], rel );
-                }
+                CHECK( sizes && rel < 1e-6, "nmodes %d, fused %d, %s, partition %u,%u: %s current differs from cases (rel. %g)",
+                    c.nmodes, fused, dep, partition.x, partition.y, split_name[k], rel );
                 CHECK( ok[1], "nmodes %d, fused %d, %s, partition %u,%u: %s particles differ from cases",
                     c.nmodes, fused, dep, partition.x, partition.y, split_name[k] );
             }
