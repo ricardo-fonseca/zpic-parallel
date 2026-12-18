@@ -335,13 +335,39 @@ class current {
     }
 
     /**
-     * @brief Update only the z guard cells between the passes of a filter
-     *        along z (default), see apply_filter()
-     *
-     * @note Gives the same result as updating all guard cells and the images
-     *       after every pass (false), which is kept for testing
+     * @brief Get the current filter
      */
-    bool filter_z_gc = true;
+    const filter::digital & get_filter() const noexcept { return filter; }
+
+    /**
+     * @brief Implementation of a filter along z, see apply_filter()
+     *
+     * All give the same result (bit for bit), the other filter directions
+     * always use `pass`:
+     * - pass:      one kernel per pass, all guard cells and images are
+     *              updated after every pass (reference, kept for testing)
+     * - z_gc:      one kernel per pass, only the z guard cells (and the z
+     *              wall images) are updated between passes
+     * - z_fused:   all passes in a single kernel per mode, if possible (see
+     *              filter_fused()), otherwise z_gc
+     */
+    enum class filter_impl { pass, z_gc, z_fused };
+
+    /// @brief Implementation of a filter along z (default z_fused)
+    filter_impl filter_mode = filter_impl::z_fused;
+
+    /// @brief Maximum number of passes of the fused z filter
+    static constexpr int filter_z_max_passes = 16;
+
+    /**
+     * @brief Returns true if apply_filter() uses the fused z filter kernel
+     *
+     * @note Requires filter_mode = z_fused, a filter along z with at most
+     *       filter_z_max_passes passes, and fewer passes than the tile size
+     *       along z, a single rank along z (the neighbouring tiles must all
+     *       be local), and enough shared memory.
+     */
+    bool filter_fused() const;
 
     /**
      * @brief Apply digital filter to all modes
@@ -351,11 +377,44 @@ class current {
      *       after every pass. Guard cells and images must be valid on entry
      *       (see advance()).
      *
-     * @note For a filter along z only (and filter_z_gc set), only the z
-     *       guard cells are updated between passes (and the images if there
-     *       are z walls), see current.cu.
+     * @note For a filter along z only, see filter_mode and current.cu.
      */
     void apply_filter();
+
+    private:
+
+    /**
+     * @brief Device scratch buffer (edge columns of all tiles) for the fused
+     *        z filter, grown as needed
+     */
+    struct scratch_buffer {
+        char * ptr = nullptr;
+        std::size_t size = 0;
+
+        scratch_buffer() = default;
+        scratch_buffer( const scratch_buffer & ) = delete;
+        scratch_buffer & operator=( const scratch_buffer & ) = delete;
+        ~scratch_buffer() { gpu::device::free( ptr ); }
+
+        /// @brief Get a buffer of at least n bytes
+        char * get( std::size_t const n ) {
+            if ( n > size ) {
+                gpu::device::free( ptr );
+                ptr  = gpu::device::malloc<char>( n );
+                size = n;
+            }
+            return ptr;
+        }
+    } filter_scratch;
+
+    /// @brief Shared memory available per block (bytes, 0 - not queried yet)
+    mutable std::size_t filter_shm_limit = 0;
+
+    /// @brief Shared memory needed by the fused z filter kernel for the mode m grid (bytes)
+    std::size_t filter_z_shm( int m ) const;
+
+    /// @brief All passes of the (z) filter in a single kernel per mode
+    void apply_filter_z_fused();
 };
 
 } // namespace q3d

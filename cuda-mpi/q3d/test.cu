@@ -1730,27 +1730,27 @@ int test_tile_exit() {
 }
 
 /**
- * @brief Tests the filter along z with only the z guard cells updated between
- *        passes (current::filter_z_gc)
+ * @brief Tests the implementations of the filter along z
+ *        (current::filter_mode)
  *
- * @details Two identical currents (random raw deposit in all tile values,
+ * @details Three identical currents (random raw deposit in all tile values,
  *          including guard cells) advanced with current::advance() (guard
  *          cell sums, fold / normalization, guard cells / images, filter),
- *          with filter_z_gc set and not set, must give identical results
- *          (all tile values, including guard cells). 1, 2 and 3 modes,
- *          compensated (order 4, 5 passes) and binomial (1 pass) filters
- *          along z, periodic z, open z, and pec / pmc z walls, open / pec /
- *          pmc upper r boundary.
+ *          with filter_mode pass (reference), z_gc and z_fused, must give
+ *          identical results (all tile values, including guard cells). 1, 2
+ *          and 3 modes, periodic z, open z, and pec / pmc z walls, open /
+ *          pec / pmc upper r boundary, and the geometries / filters:
+ *          - 4 x 4 tiles of 16 x 8: compensated order 4 (5 passes),
+ *            binomial order 1 (1 pass)
+ *          - 3 x 4 tiles of 8 x 8: compensated order 6 (7 passes, the
+ *            largest fused filter for 8 cell tiles), binomial order 2
+ *          - 1 x 4 tiles of 16 x 8 (a single tile along z): compensated
+ *            order 4
+ *          The fused kernel must be used if and only if there is a single
+ *          rank along z.
  */
-int test_filter_gc() {
+int test_filter_z() {
     test_header( __func__ );
-
-    uint2 const tile_dims = make_uint2( 16, 16 );
-    uint2 const ntiles    = make_uint2( 4, 2 );
-    uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
-    float2 const dx       = make_float2( 0.25f, 0.2f );
-    float2 const box      = make_float2( dx.x * gdims.x, dx.y * gdims.y );
-    float const dt        = 0.95f * q3d::simulation::courant( 3, dx );
 
     using bc = q3d::current::bc;
     struct fgc_config { bool periodic_z; bc::type z, r; char const * name; };
@@ -1763,9 +1763,16 @@ int test_filter_gc() {
     };
 
     struct flt_config { q3d::filter::digital f; char const * name; };
-    flt_config const filters[] = {
-        { q3d::filter::compensated( q3d::filter::axis::z, 4 ), "compensated z, order 4" },
-        { q3d::filter::binomial( q3d::filter::axis::z, 1 ), "binomial z, order 1" },
+    struct geometry { uint2 tile_dims, ntiles; std::vector< flt_config > filters; };
+    std::vector< geometry > const geometries = {
+        { make_uint2( 16, 8 ), make_uint2( 4, 4 ), {
+            { q3d::filter::compensated( q3d::filter::axis::z, 4 ), "compensated z, order 4" },
+            { q3d::filter::binomial( q3d::filter::axis::z, 1 ), "binomial z, order 1" } } },
+        { make_uint2( 8, 8 ), make_uint2( 3, 4 ), {
+            { q3d::filter::compensated( q3d::filter::axis::z, 6 ), "compensated z, order 6" },
+            { q3d::filter::binomial( q3d::filter::axis::z, 2 ), "binomial z, order 2" } } },
+        { make_uint2( 16, 8 ), make_uint2( 1, 4 ), {
+            { q3d::filter::compensated( q3d::filter::axis::z, 4 ), "compensated z, order 4" } } },
     };
 
     // All tile values of a grid (host copy)
@@ -1780,48 +1787,73 @@ int test_filter_gc() {
         return b;
     };
 
+    using impl = q3d::current::filter_impl;
+
     int nconfig = 0;
-    for( int nmodes = 1; nmodes <= 3; nmodes++ ) {
-        for( auto const & c : configs ) {
-            for( auto const & fc : filters ) {
-                nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
-                    q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition, c.periodic_z ? 1 : 0 );
-                    q3d::current ja( nmodes, ntiles, tile_dims, box, dt, sim.parallel );
-                    q3d::current jb( nmodes, ntiles, tile_dims, box, dt, sim.parallel );
+    for( auto const & geo : geometries ) {
+        uint2 const tile_dims = geo.tile_dims;
+        uint2 const ntiles    = geo.ntiles;
+        uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+        float2 const dx       = make_float2( 0.25f, 0.2f );
+        float2 const box      = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+        float const dt        = 0.95f * q3d::simulation::courant( 3, dx );
 
-                    for( auto * j : { &ja, &jb } ) {
-                        auto b = j -> get_bc();
-                        b.x.lower = b.x.upper = c.z;
-                        b.y.upper = c.r;
-                        j -> set_bc( b );
-                        j -> set_filter( fc.f );
-                    }
-                    jb.filter_z_gc = false;
+        for( int nmodes = 1; nmodes <= 3; nmodes++ ) {
+            for( auto const & c : configs ) {
+                for( auto const & fc : geo.filters ) {
+                    nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
+                        q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition, c.periodic_z ? 1 : 0 );
+                        q3d::current jr( nmodes, ntiles, tile_dims, box, dt, sim.parallel );
+                        q3d::current jg( nmodes, ntiles, tile_dims, box, dt, sim.parallel );
+                        q3d::current jf( nmodes, ntiles, tile_dims, box, dt, sim.parallel );
+                        jr.filter_mode = impl::pass;
+                        jg.filter_mode = impl::z_gc;
+                        jf.filter_mode = impl::z_fused;
 
-                    // Identical random raw deposit
-                    for( auto * j : { &ja, &jb } ) {
-                        std::mt19937 gen( 2024 + mpi::rank() );
-                        fill_random( j -> J -> mode0(), gen, 1.0f );
-                        for( int m = 1; m < nmodes; m++ ) fill_random( j -> J -> mode(m), gen, 1.0f );
-                    }
-                    auto const raw = values( ja.J -> mode0() );
+                        for( auto * j : { &jr, &jg, &jf } ) {
+                            auto b = j -> get_bc();
+                            b.x.lower = b.x.upper = c.z;
+                            b.y.upper = c.r;
+                            j -> set_bc( b );
+                            j -> set_filter( fc.f );
 
-                    ja.advance();
-                    jb.advance();
+                            // Identical random raw deposit
+                            std::mt19937 gen( 2024 + mpi::rank() );
+                            fill_random( j -> J -> mode0(), gen, 1.0f );
+                            for( int m = 1; m < nmodes; m++ ) fill_random( j -> J -> mode(m), gen, 1.0f );
+                        }
+                        auto const raw = values( jr.J -> mode0() );
 
-                    bool same = true;
-                    same = same && ( values( ja.J -> mode0() ) == values( jb.J -> mode0() ) );
-                    for( int m = 1; m < nmodes; m++ )
-                        same = same && ( values( ja.J -> mode(m) ) == values( jb.J -> mode(m) ) );
-                    int ok = same;
-                    MPI_Allreduce( MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD );
+                        bool const fused = jf.filter_fused();
+                        CHECK( fused == ( partition.x == 1 ), "filter_fused() %d with partition %u,%u",
+                            fused, partition.x, partition.y );
+                        CHECK( ! jr.filter_fused() && ! jg.filter_fused(), "filter_fused() true without z_fused" );
 
-                    if ( mpi::root() && partition.x == 1 && partition.y == 1 )
-                        printf( "  nmodes %d, %s, %s: %s\n", nmodes, c.name, fc.name, ok ? "identical" : "different" );
-                    CHECK( same, "nmodes %d, %s, %s, partition %u,%u: results differ", nmodes, c.name, fc.name,
-                        partition.x, partition.y );
-                    CHECK( values( ja.J -> mode0() ) != raw, "current not modified" );
-                });
+                        for( auto * j : { &jr, &jg, &jf } ) j -> advance();
+
+                        bool same_g = true, same_f = true;
+                        same_g = same_g && ( values( jg.J -> mode0() ) == values( jr.J -> mode0() ) );
+                        same_f = same_f && ( values( jf.J -> mode0() ) == values( jr.J -> mode0() ) );
+                        for( int m = 1; m < nmodes; m++ ) {
+                            auto const ref = values( jr.J -> mode(m) );
+                            same_g = same_g && ( values( jg.J -> mode(m) ) == ref );
+                            same_f = same_f && ( values( jf.J -> mode(m) ) == ref );
+                        }
+                        int ok[2] = { same_g, same_f };
+                        MPI_Allreduce( MPI_IN_PLACE, ok, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD );
+
+                        if ( mpi::root() && partition.x == 1 && partition.y == 1 )
+                            printf( "  %u x %u tiles of %u x %u, nmodes %d, %s, %s: z_gc %s, z_fused%s %s\n",
+                                ntiles.x, ntiles.y, tile_dims.x, tile_dims.y, nmodes, c.name, fc.name,
+                                ok[0] ? "identical" : "different", fused ? "" : " (not fused)",
+                                ok[1] ? "identical" : "different" );
+                        CHECK( same_g, "%u x %u tiles, nmodes %d, %s, %s, partition %u,%u: z_gc results differ",
+                            ntiles.x, ntiles.y, nmodes, c.name, fc.name, partition.x, partition.y );
+                        CHECK( same_f, "%u x %u tiles, nmodes %d, %s, %s, partition %u,%u: z_fused results differ",
+                            ntiles.x, ntiles.y, nmodes, c.name, fc.name, partition.x, partition.y );
+                        CHECK( values( jr.J -> mode0() ) != raw, "current not modified" );
+                    });
+                }
             }
         }
     }
@@ -1845,7 +1877,7 @@ int main( int argc, char *argv[] ) {
     errors += test_push_move();
     errors += test_moving_window();
     errors += test_tile_exit();
-    errors += test_filter_gc();
+    errors += test_filter_z();
     errors += test_energy();
 
     if ( mpi::root() ) {

@@ -388,6 +388,197 @@ void current_images(
     current_bc::tile_bc( J_grid.tile_buffer( tile_idx ), J_grid, edges, m, false );
 }
 
+/**
+ * @brief Kernel passes of the fused z filter (kernel parameter)
+ */
+struct filter_z_passes {
+    int n;
+    float a[ current::filter_z_max_passes ];
+    float b[ current::filter_z_max_passes ];
+    float c[ current::filter_z_max_passes ];
+};
+
+/**
+ * @brief Copy the tile columns read by the fused z filter of the
+ *        neighbouring tiles to a scratch buffer
+ *
+ * For P passes the fused filter of tile t reads columns -P .. nx + P. The
+ * columns -1 .. nx + 1 are in the tile buffer (guard cells included), the
+ * others are read from the neighbours' edge columns, stored by this kernel
+ * for rows 0 .. ny (first upper r guard row included), 2 (P - 1) values
+ * per row:
+ *
+ *  j = 0 .. P-2:       column nx - P + j, read as columns -P .. -2 by the
+ *                      upper z neighbour
+ *  j = P-1 .. 2P-3:    column j - P + 3 (2 .. P), read as columns
+ *                      nx + 2 .. nx + P by the lower z neighbour
+ *
+ * @note Launch with grid( local_ntiles.x, local_ntiles.y ), only for P > 1.
+ *       The fused filter writes the tile buffers, so the neighbours' values
+ *       can not be read from the grid in the same kernel.
+ *
+ * @param J_grid    Current grid (mode m)
+ * @param strips    Scratch buffer, 2 (P - 1) (ny + 1) values per tile
+ * @param P         Number of passes, 1 < P < nx
+ */
+template< typename T >
+__global__
+void current_filter_z_strips( const grid::tiled_cyl3_view<T> J_grid,
+    cyl3<T> * __restrict__ strips, int const P ) {
+
+    const uint2 tile_idx = { blockIdx.x, blockIdx.y };
+    const int tid     = tile_idx.y * J_grid.local_ntiles.x + tile_idx.x;
+    const int nx      = J_grid.tile_dims.x;
+    const int nrows   = J_grid.tile_dims.y + 1;
+    const int ws      = 2 * P - 2;
+    const int ystride = J_grid.tile_ystride();
+
+    cyl3<T> const * __restrict__ J = J_grid.tile_data( tile_idx );
+    cyl3<T> * __restrict__ s = & strips[ tid * ws * nrows ];
+
+    for( int idx = gpu::block::thread_rank(); idx < ws * nrows; idx += gpu::block::num_threads() ) {
+        const int iy = idx / ws;
+        const int j  = idx % ws;
+        const int ix = ( j < P - 1 ) ? nx - P + j : j - P + 3;
+        s[ idx ] = J[ iy * ystride + ix ];
+    }
+}
+
+/**
+ * @brief Fused z filter, all passes in shared memory
+ *
+ * Gives the same result (bit for bit) as one kernel3_x() pass per kernel,
+ * with the guard cells and the z wall images updated between passes (see
+ * current::apply_filter()). With a single rank along z each tile row is a
+ * section of a global row, g = g0 + ix, and the per pass algorithm is:
+ *
+ *  - every pass computes g = 0 .. NX (the first upper guard column, ext)
+ *  - periodic z: the guard cells g = -1, NX, NX + 1 are copies of
+ *    g = NX - 1, 0, 1, i.e. a periodic convolution
+ *  - open z: g = -1 and g = NX + 1 are left unchanged
+ *  - pec / pmc z walls: the z wall images (stage 1 of set_images()) are
+ *    set after every pass
+ *
+ * The tile window, columns -P .. nx + P (P passes) and rows 0 .. ny (ext),
+ * is loaded to shared memory and every pass is computed on columns
+ * 1 - P .. nx + P - 1, clipped to 0 .. NX at non periodic z boundaries.
+ * Columns within p of the window edges are wrong after pass p, but these
+ * are never read for the columns 0 .. nx stored at the end. Rows -1 and
+ * ny + 1 are not read by a z pass and are not modified.
+ *
+ * @note The r guard cells, axis / upper r wall images (invariant under a z
+ *       pass) and the z guard cells of internal tile boundaries must be
+ *       updated afterwards: copy_to_gc() and set_images().
+ *
+ * @note Launch with grid( local_ntiles.x, local_ntiles.y ), a single rank
+ *       along z, 0 < P < nx, and 2 (nx + 2P + 1)(ny + 1) cyl3<T> values of
+ *       dynamic shared memory.
+ *
+ * @param J_grid    Current grid (mode m), guard cells and images valid on entry
+ * @param strips    Edge columns of all tiles (current_filter_z_strips()),
+ *                  not used if P = 1
+ * @param passes    Filter passes
+ * @param local_bc  Local rank boundary conditions
+ */
+template< typename T >
+__global__
+void current_filter_z( const grid::tiled_cyl3_view<T> J_grid,
+    cyl3<T> const * __restrict__ strips, const filter_z_passes passes,
+    const current::bc_type local_bc ) {
+
+    auto * shm = gpu::block::shared_mem< cyl3<T> >();
+
+    const uint2 tile_idx = { blockIdx.x, blockIdx.y };
+    const int P       = passes.n;
+    const int nx      = J_grid.tile_dims.x;
+    const int ntx     = J_grid.local_ntiles.x;
+    const int nrows   = J_grid.tile_dims.y + 1;     // rows 0 .. ny
+    const int W       = nx + 2 * P + 1;             // columns -P .. nx + P
+    const int ws      = 2 * P - 2;
+    const int ystride = J_grid.tile_ystride();
+
+    cyl3<T> * A = & shm[ 0 ];
+    cyl3<T> * B = & shm[ W * nrows ];
+
+    // Neighbouring tiles along z (all on this rank)
+    const bool periodic = ( local_bc.x.lower == current::bc::periodic );
+    const int tx  = tile_idx.x;
+    const int lnb = ( tx > 0       ) ? tx - 1 : ( periodic ? ntx - 1 : -1 );
+    const int unb = ( tx < ntx - 1 ) ? tx + 1 : ( periodic ? 0       : -1 );
+
+    cyl3<T> * __restrict__ J = J_grid.tile_data( tile_idx );
+    cyl3<T> const * lstrip = ( ws > 0 && lnb >= 0 ) ? & strips[ ( tile_idx.y * ntx + lnb ) * ws * nrows ] : nullptr;
+    cyl3<T> const * ustrip = ( ws > 0 && unb >= 0 ) ? & strips[ ( tile_idx.y * ntx + unb ) * ws * nrows ] : nullptr;
+
+    // Load the window to both buffers, values beyond a non periodic edge are never used
+    for( int idx = gpu::block::thread_rank(); idx < W * nrows; idx += gpu::block::num_threads() ) {
+        const int iy = idx / W;
+        const int ix = idx % W - P;
+        cyl3<T> v{};
+        if ( ix >= -1 && ix <= nx + 1 ) {
+            v = J[ iy * ystride + ix ];
+        } else if ( ix < -1 ) {
+            if ( lstrip ) v = lstrip[ iy * ws + ix + P ];
+        } else {
+            if ( ustrip ) v = ustrip[ iy * ws + ix - nx + P - 3 ];
+        }
+        A[ idx ] = v;
+        B[ idx ] = v;
+    }
+
+    // Columns computed by every pass
+    int lo = 1 - P;
+    int hi = nx + P - 1;
+    if ( ! periodic ) {
+        const int g0 = tx * nx;
+        const int NX = ntx * nx;
+        if ( lo < -g0 )     lo = -g0;
+        if ( hi > NX - g0 ) hi = NX - g0;
+    }
+    const int w = hi - lo + 1;
+
+    const current_bc::tile_edges edges( local_bc, tile_idx.x, tile_idx.y, J_grid.local_ntiles );
+
+    gpu::block::sync();
+
+    for( int p = 0; p < P; p++ ) {
+        const float a = passes.a[p];
+        const float b = passes.b[p];
+        const float c = passes.c[p];
+
+        // Same expression as kernel::kernel3_x()
+        for( int idx = gpu::block::thread_rank(); idx < w * nrows; idx += gpu::block::num_threads() ) {
+            const int iy = idx / w;
+            const int k  = iy * W + idx % w + lo + P;
+            B[ k ] = A[ k - 1 ] * a +
+                     A[ k     ] * b +
+                     A[ k + 1 ] * c;
+        }
+
+        gpu::block::sync();
+
+        // z wall images (stage 1 of set_images()), only on the edge tiles since P < nx
+        if ( edges.z_walls() ) {
+            for( int iy = gpu::block::thread_rank(); iy < nrows; iy += gpu::block::num_threads() ) {
+                if ( edges.z_lower != current::bc::none )
+                    current_bc::lower_conducting< coord::cyl::z >( & B[ iy * W + P ], 1, edges.z_lower, false );
+                if ( edges.z_upper != current::bc::none )
+                    current_bc::upper_conducting< coord::cyl::z >( & B[ iy * W + P + nx ], 1, edges.z_upper, false );
+            }
+            gpu::block::sync();
+        }
+
+        cyl3<T> * tmp = A; A = B; B = tmp;
+    }
+
+    // Store columns 0 .. nx, rows 0 .. ny
+    for( int idx = gpu::block::thread_rank(); idx < ( nx + 1 ) * nrows; idx += gpu::block::num_threads() ) {
+        const int iy = idx / ( nx + 1 );
+        const int ix = idx % ( nx + 1 );
+        J[ iy * ystride + ix ] = A[ iy * W + ix + P ];
+    }
+}
+
 } // namespace kernel
 
 /**
@@ -446,13 +637,95 @@ void current::set_images() {
 }
 
 /**
+ * @brief Shared memory needed by the fused z filter kernel for the mode m
+ *        grid (bytes)
+ */
+std::size_t current::filter_z_shm( int m ) const {
+    const auto P = filter.get_passes().size();
+    const auto tile_dims = J -> get_tile_dims();
+    const std::size_t nval = 2 * ( tile_dims.x + 2 * P + 1 ) * ( tile_dims.y + 1 );
+    return nval * ( ( m == 0 ) ? sizeof( cyl3<float> ) : sizeof( cyl3< util::complex<float> > ) );
+}
+
+bool current::filter_fused() const {
+
+    if ( filter_mode != filter_impl::z_fused ) return false;
+    if ( filter.get_dirs() != q3d::filter::axis::z ) return false;
+
+    const auto P = filter.get_passes().size();
+    if ( P < 1 || P > static_cast<std::size_t>( filter_z_max_passes ) ) return false;
+
+    // The edge tiles must hold all the physical z boundaries in their window
+    if ( P >= J -> get_tile_dims().x ) return false;
+
+    // All z neighbours must be local
+    if ( J -> get_part().dims.x != 1 ) return false;
+
+    if ( filter_shm_limit == 0 ) filter_shm_limit = gpu::block::shared_mem_size();
+    return filter_z_shm( ( nmodes > 1 ) ? 1 : 0 ) <= filter_shm_limit;
+}
+
+/**
+ * @brief All passes of the z filter in a single kernel per mode
+ *
+ * @note Guard cells and images must be valid on entry. The r guard cells,
+ *       the z guard cells of internal tile boundaries and the images must
+ *       be updated afterwards (copy_to_gc(), set_images()).
+ */
+void current::apply_filter_z_fused() {
+
+    auto const & fp = filter.get_passes();
+    const int P = fp.size();
+
+    kernel::filter_z_passes passes;
+    passes.n = P;
+    for( int k = 0; k < P; k++ ) {
+        passes.a[k] = fp[k].a;
+        passes.b[k] = fp[k].b;
+        passes.c[k] = fp[k].c;
+    }
+
+    const uint2 ntiles    = J -> get_local_ntiles();
+    const uint2 tile_dims = J -> get_tile_dims();
+    const dim3 grid( ntiles.x, ntiles.y );
+    const dim3 block( 256 );
+
+    // Edge columns of all tiles, sized for the largest (complex) type
+    const std::size_t nstrip = static_cast<std::size_t>( 2 * P - 2 ) * ( tile_dims.y + 1 ) * ntiles.x * ntiles.y;
+    char * const scratch = ( P > 1 ) ? filter_scratch.get( nstrip * sizeof( cyl3< util::complex<float> > ) ) : nullptr;
+
+    {
+        auto & g = mode0();
+        if ( P > 1 ) kernel::current_filter_z_strips <<< grid, block >>> (
+            g.view(), reinterpret_cast< cyl3<float> * >( scratch ), P );
+        const std::size_t shm_size = filter_z_shm( 0 );
+        gpu::block::set_shmem_size( kernel::current_filter_z< float >, shm_size );
+        kernel::current_filter_z <<< grid, block, shm_size >>> (
+            g.view(), reinterpret_cast< cyl3<float> * >( scratch ), passes, local_bc );
+    }
+
+    for( int m = 1; m < nmodes; m++ ) {
+        using C = util::complex<float>;
+        auto & g = mode(m);
+        if ( P > 1 ) kernel::current_filter_z_strips <<< grid, block >>> (
+            g.view(), reinterpret_cast< cyl3<C> * >( scratch ), P );
+        const std::size_t shm_size = filter_z_shm( m );
+        gpu::block::set_shmem_size( kernel::current_filter_z< C >, shm_size );
+        kernel::current_filter_z <<< grid, block, shm_size >>> (
+            g.view(), reinterpret_cast< cyl3<C> * >( scratch ), passes, local_bc );
+    }
+}
+
+/**
  * @brief Apply digital filter to all modes
  *
- * @note For a filter along z only (and filter_z_gc set), the passes do not
- *       read the r guard cells, so only the z guard cells are updated
- *       between passes (copy_to_gc_x()), and the r guard cells and images
- *       are only set after the last pass. This gives the same result as
- *       updating all guard cells and setting the images after every pass:
+ * @note For a filter along z only (filter_mode z_gc, or z_fused when
+ *       filter_fused() is false), the passes do not read the r guard
+ *       cells, so only the z guard cells are updated between passes
+ *       (copy_to_gc_x()), and the r guard cells and images are only set
+ *       after the last pass. This gives the same result as updating all
+ *       guard cells and setting the images after every pass (filter_mode
+ *       pass):
  *       - The first upper r guard row (computed by every pass, upper_ext)
  *         is computed from the same values as the first row of the tile
  *         above (its z guard cells come from the z neighbor's guard row,
@@ -463,14 +736,28 @@ void current::set_images() {
  *         pass (linear, ±1 factors are exact).
  *       - The z wall images, in the z guard cells, are read by the next pass
  *         and are still set after every pass.
+ *
+ * @note With filter_mode z_fused, and if filter_fused() is true, all
+ *       passes are done in a single kernel per mode (plus a kernel copying
+ *       the tile edge columns), see kernel::current_filter_z(), followed by
+ *       the same final guard cell / image update.
  */
 void current::apply_filter() {
 
     auto const & passes = filter.get_passes();
     if ( passes.empty() ) return;
 
-    if ( ! filter_z_gc || filter.get_dirs() != q3d::filter::axis::z ) {
+    if ( filter_mode == filter_impl::pass || filter.get_dirs() != q3d::filter::axis::z ) {
         filter.apply( *J, true, [this]{ set_images(); } );
+        return;
+    }
+
+    if ( filter_fused() ) {
+        apply_filter_z_fused();
+
+        // Update all guard cells and images
+        J -> copy_to_gc();
+        set_images();
         return;
     }
 

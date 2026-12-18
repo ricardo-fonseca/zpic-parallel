@@ -54,6 +54,8 @@ struct run_options {
     bool fused = true;
     /// @brief Tracking of the particles leaving their tiles in the move kernels
     q3d::species::exit_track track = q3d::species::default_exit_track;
+    /// @brief Implementation of the current filter along z
+    q3d::current::filter_impl filter = q3d::current::filter_impl::z_fused;
 
     /// @brief Sets the current deposit and push options of a species
     void set_deposit( q3d::species & sp ) const {
@@ -215,6 +217,13 @@ void print_info( char const * name, q3d::simulation & sim, int const nmodes, uin
         default: std::cout << "not tracked (bnd_check() in the sort)";
     }
     std::cout << " (always bnd_check() with reflecting boundaries)\n";
+    std::cout << "Current filter   : ";
+    if ( sim.current.get_filter().empty() ) std::cout << "none\n";
+    else if ( sim.current.get_filter().get_dirs() != q3d::filter::axis::z ) std::cout << "one kernel per pass\n";
+    else if ( sim.current.filter_fused() ) std::cout << "z, " << sim.current.get_filter().get_passes().size()
+        << " passes, fused kernel\n";
+    else std::cout << "z, " << sim.current.get_filter().get_passes().size() << " passes, one kernel per pass"
+        << ( ( opt.filter == q3d::current::filter_impl::pass ) ? "\n" : " (z guard cells only)\n" );
     std::cout << "Iterations       : " << imax << " (t = " << imax * double( dt ) << ")\n";
     std::cout << "Diagnostics      : ";
     if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
@@ -280,6 +289,7 @@ void test_lwfa( run_options const & opt ) {
     // Set moving window and current filtering
     sim.set_moving_window();
     sim.current.set_filter( q3d::filter::compensated( q3d::filter::axis::z, 4 ) );
+    sim.current.filter_mode = opt.filter;
 
     uint64_t const np = electrons.global_np();
     print_info( "LWFA", sim, nmodes, partition, ntiles, tile_dims, ppc, np, dt, imax, ndump, opt );
@@ -389,7 +399,7 @@ void test_pwfa( run_options const & opt ) {
  */
 void cli_help( char * argv0 ) {
     std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-p px,py] [-g nx,ny] [-T tx,ty]\n";
-    std::cerr << "       [-n iter] [-d ndump] [-m mode] [-k block] [-x mode]\n";
+    std::cerr << "       [-n iter] [-d ndump] [-m mode] [-k block] [-x mode] [-f mode]\n";
     std::cerr << '\n';
     std::cerr << "Options:\n";
     std::cerr << "  -h              Display this message and exit\n";
@@ -418,6 +428,10 @@ void cli_help( char * argv0 ) {
     std::cerr << "  -x <mode>       Tracking of the particles leaving their tiles in the move\n";
     std::cerr << "                  kernels: 'off' (default, the sort uses bnd_check()), 'loop' (inside the\n";
     std::cerr << "                  particle loop) or 'after' (after the particle loop)\n";
+    std::cerr << "  -f <mode>       Current filter along z (lwfa): 'fused' (default, all passes in\n";
+    std::cerr << "                  one kernel when possible), 'zgc' (one kernel per pass, z guard\n";
+    std::cerr << "                  cells updated between passes) or 'pass' (one kernel per pass,\n";
+    std::cerr << "                  all guard cells and images updated between passes)\n";
     std::cerr << '\n';
     std::cerr << "Available tests: lwfa, pwfa\n";
 }
@@ -449,7 +463,7 @@ int main( int argc, char *argv[] ) {
     std::string test = "lwfa";
     int silent = 0;
     int c;
-    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:m:k:x:" ) ) != -1 ) {
+    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:m:k:x:f:" ) ) != -1 ) {
         bool ok = true;
         switch ( c ) {
         case 't':
@@ -476,6 +490,12 @@ int main( int argc, char *argv[] ) {
             if ( std::string( optarg ) == "off" ) opt.track = q3d::species::exit_track::off;
             else if ( std::string( optarg ) == "loop" ) opt.track = q3d::species::exit_track::loop;
             else if ( std::string( optarg ) == "after" ) opt.track = q3d::species::exit_track::after;
+            else ok = false;
+            break;
+        case 'f':
+            if ( std::string( optarg ) == "fused" ) opt.filter = q3d::current::filter_impl::z_fused;
+            else if ( std::string( optarg ) == "zgc" ) opt.filter = q3d::current::filter_impl::z_gc;
+            else if ( std::string( optarg ) == "pass" ) opt.filter = q3d::current::filter_impl::pass;
             else ok = false;
             break;
         case 'k':
