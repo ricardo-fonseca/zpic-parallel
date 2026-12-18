@@ -416,8 +416,8 @@ void cli_help( char * argv0 ) {
               << " for fixed64, " << q3d::species::opt_push_block( q3d::species::deposit::fp32 ) << " for float), or 'split'\n";
     std::cerr << "                  to use separate push and move kernels\n";
     std::cerr << "  -x <mode>       Tracking of the particles leaving their tiles in the move\n";
-    std::cerr << "                  kernels: 'off' (the sort uses bnd_check()), 'loop' (inside the\n";
-    std::cerr << "                  particle loop) or 'after' (after the particle loop, default)\n";
+    std::cerr << "                  kernels: 'off' (default, the sort uses bnd_check()), 'loop' (inside the\n";
+    std::cerr << "                  particle loop) or 'after' (after the particle loop)\n";
     std::cerr << '\n';
     std::cerr << "Available tests: lwfa, pwfa\n";
 }

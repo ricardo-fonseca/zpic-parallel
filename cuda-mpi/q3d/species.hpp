@@ -305,17 +305,21 @@ public:
      */
     enum class exit_track { off = 0, loop, after };
 
-    /// @brief Default tile exit tracking mode (provisional, to be set from
-    ///        benchmarks)
-    static constexpr exit_track default_exit_track = exit_track::after;
+    /**
+     * @brief Default tile exit tracking mode
+     *
+     * @note Tracking gives no gain in the LWFA benchmark (2 modes, 2048 x 256
+     *       cells, 16 x 16 tiles, A100), GPart/s, off / loop / after:
+     *       - fixed64, fused:        4.44 / 4.33 / 4.34
+     *       - fixed64, push + move:  4.45 / 4.31 / 4.44
+     *       - fp32, fused:           3.57 / 3.63 / 3.58
+     *       - fp32, push + move:     3.42 / 3.43 / 3.39
+     */
+    static constexpr exit_track default_exit_track = exit_track::off;
 
     /**
      * @brief Tile exit tracking mode (see exit_track), used if possible (see
      *        track_exit())
-     *
-     * @note LWFA (2 modes, 2048 x 256 cells, A100), loop vs. off: fixed64
-     *       4.33 vs 4.44 GPart/s (fused), 4.31 vs 4.45 (push + move); fp32
-     *       3.63 vs 3.57 (fused), 3.43 vs 3.42 (push + move)
      */
     exit_track tile_exit_mode;
 
