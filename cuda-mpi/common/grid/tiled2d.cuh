@@ -1878,7 +1878,7 @@ class tiled2d {
      * @brief Perform a convolution with a 3 point kernel [a,b,c] along x
      * 
      * @note Guard cells must be up to date on entry. Guard cells are updated
-     *       on exit.
+     *       on exit, unless `update_gc` is false.
      * 
      * @param a             Kernel value a
      * @param b             Kernel value b
@@ -1887,9 +1887,16 @@ class tiled2d {
      *                      upper x guard column and first upper y guard row,
      *                      see kernel::kernel3_x(). Requires gc.x.upper >= 2
      *                      and gc.y.upper >= 1
+     * @param update_gc     (optional) Update the guard cells (copy_to_gc())
+     *                      after the convolution, defaults to true. If false
+     *                      the caller must update them, e.g. copy_to_gc_x()
+     *                      between consecutive passes along x (which only
+     *                      read the x guard cells), and copy_to_gc() after
+     *                      the last one.
      */
     template < typename S >
-    void kernel3_x( S const a, S const b, S const c, bool const upper_ext = false ) {
+    void kernel3_x( S const a, S const b, S const c, bool const upper_ext = false,
+        bool const update_gc = true ) {
 
         if (( gc.x.lower > 0) && (gc.x.upper > 0)) {
 
@@ -1912,7 +1919,7 @@ class tiled2d {
             ); 
 
             // Update guard cells
-            copy_to_gc();
+            if ( update_gc ) copy_to_gc();
 
         } else {
             util::fatal( "kernel3_x() requires at least 1 guard cell at both the lower and upper x boundaries." );
