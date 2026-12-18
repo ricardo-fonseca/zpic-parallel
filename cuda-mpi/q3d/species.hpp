@@ -341,8 +341,16 @@ public:
      */
     enum class splitter { cases = 0, ordered, ordered_loop };
 
-    /// @brief Default trajectory splitter
-    static constexpr splitter default_splitter = splitter::cases;
+    /**
+     * @brief Default trajectory splitter
+     *
+     * @note LWFA benchmark on an A100 (2 modes, 2048 x 256 cells, 16 x 16
+     *       tiles, fixed64), GPart/s, cases / ordered / ordered_loop:
+     *       - fused kernel, block 384:   5.05 / 5.39 / 5.31
+     *       - push + move:               4.94 / 5.01 / 4.98
+     *       (ptxas, fused kernel, block 384: 96 / 32 / 12 bytes of spills)
+     */
+    static constexpr splitter default_splitter = splitter::ordered;
 
     /// @brief Trajectory splitter used by the current deposit (see splitter)
     splitter split_type = default_splitter;
@@ -372,16 +380,20 @@ public:
      * @note LWFA benchmark on an A100 (2 modes, 2048 x 256 cells, 16 x 16
      *       tiles, Euler pusher), block size 128 / 256 / 384 / 512, and
      *       separate push + move kernels:
-     *       - fixed64: 3.88 / 4.39 / 4.44 / 4.41 GPart/s, push + move 4.44
-     *       - fp32:    2.79 / 2.84 / 3.33 / 3.58 GPart/s, push + move 3.42
+     *       - case by case splitter (splitter::cases):
+     *         - fixed64: 3.88 / 4.39 / 4.44 / 4.41 GPart/s, push + move 4.44
+     *         - fp32:    2.79 / 2.84 / 3.33 / 3.58 GPart/s, push + move 3.42
+     *       - time ordered splitter (splitter::ordered, default), fixed64:
+     *         - 256 / 384 / 512: 4.88 / 5.39 / 5.43 GPart/s, push + move 5.01
      *       (2 modes, Euler: 128 / 121 / 80 / 64 registers, spills at 384
-     *       and 512)
+     *       and 512; with splitter::ordered and fixed64, 32 / 92 bytes of
+     *       spills at 384 / 512)
      *
      * @param d     Current deposit accumulator
      * @return      Block size
      */
-    static constexpr int opt_push_block( deposit const d ) {
-        return ( d == deposit::fixed64 ) ? 384 : 512;
+    static constexpr int opt_push_block( deposit const ) {
+        return 512;
     }
 
     /// @brief Maximum number of particles deposited per accumulator set

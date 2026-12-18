@@ -445,9 +445,9 @@ void cli_help( char * argv0 ) {
     std::cerr << "                  one kernel when possible), 'zgc' (one kernel per pass, z guard\n";
     std::cerr << "                  cells updated between passes) or 'pass' (one kernel per pass,\n";
     std::cerr << "                  all guard cells and images updated between passes)\n";
-    std::cerr << "  -l <splitter>   Trajectory splitter of the current deposit: 'cases' (default,\n";
-    std::cerr << "                  case by case), 'ordered' (time ordered, unrolled loop) or 'loop'\n";
-    std::cerr << "                  (time ordered, loop not unrolled), see species::splitter\n";
+    std::cerr << "  -l <splitter>   Trajectory splitter of the current deposit: 'ordered' (default,\n";
+    std::cerr << "                  time ordered, unrolled loop), 'loop' (time ordered, loop not\n";
+    std::cerr << "                  unrolled) or 'cases' (case by case), see species::splitter\n";
     std::cerr << "  -w <mode>       Moving window shift of E and B: 'yee' (default, in the Yee\n";
     std::cerr << "                  kernels) or 'shift' (separate shift kernel)\n";
     std::cerr << '\n';
