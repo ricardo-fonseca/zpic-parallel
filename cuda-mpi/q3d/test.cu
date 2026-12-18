@@ -1729,6 +1729,106 @@ int test_tile_exit() {
     return test_result( __func__, nconfig );
 }
 
+/**
+ * @brief Tests the filter along z with only the z guard cells updated between
+ *        passes (current::filter_z_gc)
+ *
+ * @details Two identical currents (random raw deposit in all tile values,
+ *          including guard cells) advanced with current::advance() (guard
+ *          cell sums, fold / normalization, guard cells / images, filter),
+ *          with filter_z_gc set and not set, must give identical results
+ *          (all tile values, including guard cells). 1, 2 and 3 modes,
+ *          compensated (order 4, 5 passes) and binomial (1 pass) filters
+ *          along z, periodic z, open z, and pec / pmc z walls, open / pec /
+ *          pmc upper r boundary.
+ */
+int test_filter_gc() {
+    test_header( __func__ );
+
+    uint2 const tile_dims = make_uint2( 16, 16 );
+    uint2 const ntiles    = make_uint2( 4, 2 );
+    uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const dx       = make_float2( 0.25f, 0.2f );
+    float2 const box      = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+    float const dt        = 0.95f * q3d::simulation::courant( 3, dx );
+
+    using bc = q3d::current::bc;
+    struct fgc_config { bool periodic_z; bc::type z, r; char const * name; };
+    fgc_config const configs[] = {
+        { true , bc::periodic, bc::none, "periodic z, open r" },
+        { true , bc::periodic, bc::pec , "periodic z, pec r" },
+        { false, bc::none    , bc::pmc , "open z, pmc r" },
+        { false, bc::pec     , bc::pmc , "pec z, pmc r" },
+        { false, bc::pmc     , bc::pec , "pmc z, pec r" },
+    };
+
+    struct flt_config { q3d::filter::digital f; char const * name; };
+    flt_config const filters[] = {
+        { q3d::filter::compensated( q3d::filter::axis::z, 4 ), "compensated z, order 4" },
+        { q3d::filter::binomial( q3d::filter::axis::z, 1 ), "binomial z, order 1" },
+    };
+
+    // All tile values of a grid (host copy)
+    auto values = []( auto & g ) {
+        auto v = g.view();
+        size_t const n = v.tile_vol * v.local_ntiles.x * v.local_ntiles.y;
+        using T = std::remove_reference_t< decltype( v.d_buffer[0] ) >;
+        std::vector< std::remove_cv_t<T> > h( n );
+        gpu::device::memcpy_tohost( h.data(), v.d_buffer, n );
+        std::vector< uint8_t > b( n * sizeof( T ) );
+        std::memcpy( b.data(), h.data(), b.size() );
+        return b;
+    };
+
+    int nconfig = 0;
+    for( int nmodes = 1; nmodes <= 3; nmodes++ ) {
+        for( auto const & c : configs ) {
+            for( auto const & fc : filters ) {
+                nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
+                    q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition, c.periodic_z ? 1 : 0 );
+                    q3d::current ja( nmodes, ntiles, tile_dims, box, dt, sim.parallel );
+                    q3d::current jb( nmodes, ntiles, tile_dims, box, dt, sim.parallel );
+
+                    for( auto * j : { &ja, &jb } ) {
+                        auto b = j -> get_bc();
+                        b.x.lower = b.x.upper = c.z;
+                        b.y.upper = c.r;
+                        j -> set_bc( b );
+                        j -> set_filter( fc.f );
+                    }
+                    jb.filter_z_gc = false;
+
+                    // Identical random raw deposit
+                    for( auto * j : { &ja, &jb } ) {
+                        std::mt19937 gen( 2024 + mpi::rank() );
+                        fill_random( j -> J -> mode0(), gen, 1.0f );
+                        for( int m = 1; m < nmodes; m++ ) fill_random( j -> J -> mode(m), gen, 1.0f );
+                    }
+                    auto const raw = values( ja.J -> mode0() );
+
+                    ja.advance();
+                    jb.advance();
+
+                    bool same = true;
+                    same = same && ( values( ja.J -> mode0() ) == values( jb.J -> mode0() ) );
+                    for( int m = 1; m < nmodes; m++ )
+                        same = same && ( values( ja.J -> mode(m) ) == values( jb.J -> mode(m) ) );
+                    int ok = same;
+                    MPI_Allreduce( MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD );
+
+                    if ( mpi::root() && partition.x == 1 && partition.y == 1 )
+                        printf( "  nmodes %d, %s, %s: %s\n", nmodes, c.name, fc.name, ok ? "identical" : "different" );
+                    CHECK( same, "nmodes %d, %s, %s, partition %u,%u: results differ", nmodes, c.name, fc.name,
+                        partition.x, partition.y );
+                    CHECK( values( ja.J -> mode0() ) != raw, "current not modified" );
+                });
+            }
+        }
+    }
+
+    return test_result( __func__, nconfig );
+}
+
 int main( int argc, char *argv[] ) {
 
     // Initialize the MPI environment
@@ -1745,6 +1845,7 @@ int main( int argc, char *argv[] ) {
     errors += test_push_move();
     errors += test_moving_window();
     errors += test_tile_exit();
+    errors += test_filter_gc();
     errors += test_energy();
 
     if ( mpi::root() ) {

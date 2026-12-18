@@ -446,6 +446,53 @@ void current::set_images() {
 }
 
 /**
+ * @brief Apply digital filter to all modes
+ *
+ * @note For a filter along z only (and filter_z_gc set), the passes do not
+ *       read the r guard cells, so only the z guard cells are updated
+ *       between passes (copy_to_gc_x()), and the r guard cells and images
+ *       are only set after the last pass. This gives the same result as
+ *       updating all guard cells and setting the images after every pass:
+ *       - The first upper r guard row (computed by every pass, upper_ext)
+ *         is computed from the same values as the first row of the tile
+ *         above (its z guard cells come from the z neighbor's guard row,
+ *         itself equal to the first row of the tile above), so it already
+ *         holds the value the r guard cell update would copy.
+ *       - The axis images on row 0 (z, θ: ± row 1; r: 0 for even m) and the
+ *         upper r wall node values are mapped to the same images by a z
+ *         pass (linear, ±1 factors are exact).
+ *       - The z wall images, in the z guard cells, are read by the next pass
+ *         and are still set after every pass.
+ */
+void current::apply_filter() {
+
+    auto const & passes = filter.get_passes();
+    if ( passes.empty() ) return;
+
+    if ( ! filter_z_gc || filter.get_dirs() != q3d::filter::axis::z ) {
+        filter.apply( *J, true, [this]{ set_images(); } );
+        return;
+    }
+
+    bool const z_walls = is_conducting( local_bc.x.lower ) || is_conducting( local_bc.x.upper );
+
+    for( size_t k = 0; k < passes.size(); k++ ) {
+        auto const & p = passes[k];
+        J -> kernel3_x( p.a, p.b, p.c, true, false );
+
+        if ( k + 1 < passes.size() ) {
+            // Only the z guard cells (and z wall images) are read by the next pass
+            J -> copy_to_gc_x();
+            if ( z_walls ) set_images();
+        }
+    }
+
+    // Update all guard cells and images
+    J -> copy_to_gc();
+    set_images();
+}
+
+/**
  * @brief Advance electric current to next iteration
  *
  * 1. Add up current deposited on guard cells (internal boundaries)

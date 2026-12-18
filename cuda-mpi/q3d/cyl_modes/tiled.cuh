@@ -329,11 +329,13 @@ class tiled {
      * @param b             Kernel value b
      * @param c             Kernel value c
      * @param upper_ext     (optional) see grid::tiled2d::kernel3_x
+     * @param update_gc     (optional) see grid::tiled2d::kernel3_x
      */
     template < typename S >
-    void kernel3_x( S const a, S const b, S const c, bool const upper_ext = false ) {
-        grid_0.kernel3_x( a, b, c, upper_ext );
-        for ( auto & g : grid_m ) g.kernel3_x( a, b, c, upper_ext );
+    void kernel3_x( S const a, S const b, S const c, bool const upper_ext = false,
+        bool const update_gc = true ) {
+        grid_0.kernel3_x( a, b, c, upper_ext, update_gc );
+        for ( auto & g : grid_m ) g.kernel3_x( a, b, c, upper_ext, update_gc );
     }
 
     /**

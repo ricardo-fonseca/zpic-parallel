@@ -335,16 +335,27 @@ class current {
     }
 
     /**
+     * @brief Update only the z guard cells between the passes of a filter
+     *        along z (default), see apply_filter()
+     *
+     * @note Gives the same result as updating all guard cells and the images
+     *       after every pass (false), which is kept for testing
+     */
+    bool filter_z_gc = true;
+
+    /**
      * @brief Apply digital filter to all modes
      * 
      * @note Every pass also processes the first upper guard column / row
      *       (upper wall nodes), and the wall / axis images are refreshed
      *       after every pass. Guard cells and images must be valid on entry
      *       (see advance()).
+     *
+     * @note For a filter along z only (and filter_z_gc set), only the z
+     *       guard cells are updated between passes (and the images if there
+     *       are z walls), see current.cu.
      */
-    void apply_filter() {
-        filter.apply( *J, true, [this]{ set_images(); } );
-    }
+    void apply_filter();
 };
 
 } // namespace q3d
