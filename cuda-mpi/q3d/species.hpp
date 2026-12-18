@@ -324,6 +324,40 @@ public:
     exit_track tile_exit_mode;
 
     /**
+     * @brief Trajectory splitter used by the current deposit
+     *
+     * - cases:         all segments are found first (case by case, up to 3
+     *                  segments), then the current of each mode is deposited
+     *                  for all segments
+     * - ordered:       crossings in time order, each segment is deposited
+     *                  (all modes of the kernel) as soon as it is found, in a
+     *                  fully unrolled loop (as em3d::dep::dep_current())
+     * - ordered_loop:  as ordered, without unrolling the loop (a single copy
+     *                  of the segment deposit)
+     *
+     * All give the same segments, bit for bit, so the same current with the
+     * fixed64 accumulator (exact sums).
+     */
+    enum class splitter { cases = 0, ordered, ordered_loop };
+
+    /// @brief Default trajectory splitter
+    static constexpr splitter default_splitter = splitter::cases;
+
+    /// @brief Trajectory splitter used by the current deposit (see splitter)
+    splitter split_type = default_splitter;
+
+    /**
+     * @brief Number of blocks per tile of the move / deposit kernels, 0
+     *        (default) - automatic (several blocks per tile if there are few
+     *        tiles)
+     *
+     * @note With 1 block per tile and a single particle set per tile (see
+     *       deposit_max_np) the fixed64 current deposit is deterministic
+     *       (no float atomics to global memory), used by the tests
+     */
+    int move_blocks = 0;
+
+    /**
      * @brief Block size for the fused push / move / deposit kernel (see
      *        push_move()): 128, 256, 384 or 512, or 0 (default) to use
      *        opt_push_block( deposit_type )

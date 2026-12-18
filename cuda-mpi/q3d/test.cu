@@ -1726,6 +1726,169 @@ int test_tile_exit() {
 }
 
 /**
+ * @brief Tests the trajectory splitters of the current deposit
+ *        (species::splitter)
+ *
+ * @details Three identical particle sets (random velocities, u_i up to 2,
+ *          random fields) are advanced 1 step with push_move(), using the
+ *          cases, ordered and ordered_loop splitters, with 1 block per tile
+ *          (species::move_blocks) and a single particle set per tile. The
+ *          splitters give the same segments, bit for bit, so with the
+ *          fixed64 accumulator (exact sums) the deposited current (all tile
+ *          values, all modes) must be identical; with fp32 it must agree to
+ *          roundoff. The particles must be identical. 1 mode (fused
+ *          kernel), 2 modes (fused, and push + move with move_deposit_1), 3
+ *          modes (deposit_m + move_deposit_0).
+ */
+int test_splitter() {
+    test_header( __func__ );
+
+    uint2 const tile_dims = make_uint2( 16, 8 );
+    uint2 const ntiles    = make_uint2( 4, 2 );
+    uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const dx       = make_float2( 0.25f, 0.2f );
+    float2 const box      = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+    float const dt        = 0.95f * q3d::simulation::courant( 3, dx );
+
+    using deposit  = q3d::species::deposit;
+    using splitter = q3d::species::splitter;
+    struct sp_config { int nmodes; bool fused; deposit dep; };
+    sp_config const configs[] = {
+        { 1, true , deposit::fixed64 },
+        { 2, true , deposit::fixed64 },
+        { 2, false, deposit::fixed64 },
+        { 3, false, deposit::fixed64 },
+        { 2, true , deposit::fp32    },
+        { 2, false, deposit::fp32    },
+    };
+    splitter const splits[] = { splitter::cases, splitter::ordered, splitter::ordered_loop };
+    char const * const split_name[] = { "cases", "ordered", "loop" };
+
+    // All tile values (as floats) of all current modes
+    auto current_values = [&]( q3d::current & cur, int const nmodes ) {
+        std::vector<float> out;
+        auto add = [&]( auto & g ) {
+            auto v = g.view();
+            size_t const n = v.tile_vol * v.local_ntiles.x * v.local_ntiles.y;
+            using T = std::remove_cv_t< std::remove_reference_t< decltype( v.d_buffer[0] ) > >;
+            std::vector< T > h( n );
+            gpu::device::memcpy_tohost( h.data(), v.d_buffer, n );
+            size_t const nf = n * sizeof( T ) / sizeof( float );
+            size_t const o = out.size();
+            out.resize( o + nf );
+            std::memcpy( & out[o], h.data(), nf * sizeof( float ) );
+        };
+        add( cur.J -> mode0() );
+        for( int m = 1; m < nmodes; m++ ) add( cur.J -> mode(m) );
+        return out;
+    };
+
+    /// @brief Particle data, for comparison
+    using pdata = std::tuple< int, int, float, float, float, float, float, float, float, float >;
+    auto tile_particles = [&]( q3d::species & sp ) {
+        std::vector<int> np, off;
+        auto hp = host_particles( sp.get_particles(), np, off );
+        std::vector< std::vector< pdata > > r( np.size() );
+        for( auto const & p : hp )
+            r[ p.tile ].push_back( pdata{ p.cell[0], p.cell[1], p.x.x, p.x.y, p.u.x, p.u.y, p.u.z,
+                p.th.x, p.th.y, p.q } );
+        for( auto & t : r ) std::sort( t.begin(), t.end() );
+        return r;
+    };
+
+    int nconfig = 0;
+    for( auto const & c : configs ) {
+        nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
+            uint3 const ppc = make_uint3( 2, 2, 2 * c.nmodes - 1 );
+
+            std::vector<float> J[3];
+            std::vector< std::vector< pdata > > P[3];
+            long ncross[3] = { 0, 0, 0 };   // z only, r only, z and r
+            bool fused = false;
+
+            for( int k = 0; k < 3; k++ ) {
+                test_setup ts( c.nmodes, ntiles, tile_dims, box, dt, partition, ppc, 2.0f );
+                std::vector< std::vector<hcyl3> > Eh, Bh;
+                random_fields( ts, c.nmodes, Eh, Bh );
+
+                ts.elec.fused_push   = c.fused;
+                ts.elec.deposit_type = c.dep;
+                ts.elec.split_type   = splits[k];
+                ts.elec.move_blocks  = 1;
+                fused = ts.elec.use_fused( * ts.sim.emf.E, * ts.sim.emf.B, * ts.sim.current.J );
+
+                std::vector<int> np0, off0;
+                auto const h0 = host_particles( ts.elec.get_particles(), np0, off0 );
+
+                ts.sim.current.zero();
+                ts.elec.push_move( * ts.sim.emf.E, * ts.sim.emf.B, * ts.sim.current.J );
+
+                J[k] = current_values( ts.sim.current, c.nmodes );
+                P[k] = tile_particles( ts.elec );
+
+                // Cell crossings (the particles are not sorted by push_move())
+                if ( k == 0 ) {
+                    std::vector<int> np1, off1;
+                    auto const h1 = host_particles( ts.elec.get_particles(), np1, off1 );
+                    for( size_t i = 0; i < h0.size() && i < h1.size(); i++ ) {
+                        bool const cz = h0[i].cell[0] != h1[i].cell[0];
+                        bool const cr = h0[i].cell[1] != h1[i].cell[1];
+                        if ( cz && ! cr ) ncross[0]++;
+                        if ( ! cz && cr ) ncross[1]++;
+                        if ( cz && cr ) ncross[2]++;
+                    }
+                }
+            }
+            MPI_Allreduce( MPI_IN_PLACE, ncross, 3, MPI_LONG, MPI_SUM, MPI_COMM_WORLD );
+
+            double jmax = 0;
+            for( auto v : J[0] ) jmax = std::max( jmax, (double) std::abs( v ) );
+            MPI_Allreduce( MPI_IN_PLACE, &jmax, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+
+            char const * const dep = ( c.dep == deposit::fixed64 ) ? "fixed64" : "fp32";
+            std::string info;
+            for( int k = 1; k < 3; k++ ) {
+                double dmax = 0;
+                bool const sizes = ( J[k].size() == J[0].size() );
+                bool ident = sizes;
+                for( size_t i = 0; sizes && i < J[0].size(); i++ ) {
+                    if ( std::memcmp( & J[k][i], & J[0][i], sizeof( float ) ) ) ident = false;
+                    dmax = std::max( dmax, (double) std::abs( J[k][i] - J[0][i] ) );
+                }
+                int ok[2] = { ident, P[k] == P[0] };
+                MPI_Allreduce( MPI_IN_PLACE, ok, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD );
+                MPI_Allreduce( MPI_IN_PLACE, &dmax, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+                double const rel = ( jmax > 0 ) ? dmax / jmax : dmax;
+
+                char buf[128];
+                if ( ok[0] ) snprintf( buf, sizeof( buf ), ", %s identical", split_name[k] );
+                else snprintf( buf, sizeof( buf ), ", %s rel. diff. %.1e", split_name[k], rel );
+                info += buf;
+
+                if ( c.dep == deposit::fixed64 ) {
+                    CHECK( sizes && ok[0], "nmodes %d, fused %d, %s, partition %u,%u: %s current differs from cases (rel. %g)",
+                        c.nmodes, fused, dep, partition.x, partition.y, split_name[k], rel );
+                } else {
+                    CHECK( sizes && rel < 1e-6, "nmodes %d, fused %d, %s, partition %u,%u: %s current differs from cases (rel. %g)",
+                        c.nmodes, fused, dep, partition.x, partition.y, split_name[k], rel );
+                }
+                CHECK( ok[1], "nmodes %d, fused %d, %s, partition %u,%u: %s particles differ from cases",
+                    c.nmodes, fused, dep, partition.x, partition.y, split_name[k] );
+            }
+
+            if ( mpi::root() && partition.x == 1 && partition.y == 1 )
+                printf( "  nmodes %d, %s, %s: crossings z %ld, r %ld, z and r %ld%s\n",
+                    c.nmodes, fused ? "fused" : "push + move", dep, ncross[0], ncross[1], ncross[2], info.c_str() );
+
+            CHECK( fused == ( c.fused && c.nmodes <= 2 ), "use_fused() %d (expected %d)", fused, c.fused && c.nmodes <= 2 );
+            CHECK( ncross[2] > 0, "nmodes %d: no particles crossing in both z and r", c.nmodes );
+        });
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
  * @brief Tests the implementations of the filter along z
  *        (current::filter_mode)
  *
@@ -2071,6 +2234,7 @@ int main( int argc, char *argv[] ) {
     errors += test_push_move();
     errors += test_moving_window();
     errors += test_tile_exit();
+    errors += test_splitter();
     errors += test_filter_z();
     errors += test_window_shift();
     errors += test_energy();
