@@ -62,7 +62,7 @@ int constexpr opt_charge_min_blocks = 1024;
  * @param parallel          Parallel partition
  */
 void species::initialize( const int nmodes_, float2 const box_, uint2 const global_ntiles, uint2 const tile_dims,
-    double const dt_, int const id_, mpi::cart2d & parallel ) {
+    double const dt_, int const id_, mpi::cart2d & parallel, bool const moving_window ) {
     
     // Store number of cylindrical modes
     if ( nmodes_ < 1 || nmodes_ > max_push_modes ) {
@@ -113,6 +113,12 @@ void species::initialize( const int nmodes_, float2 const box_, uint2 const glob
 
     // Reference maximum number of local particles
     unsigned int max_part = 1.2 * local_dims.x * local_dims.y * ppc.x * ppc.y * ppc.z;
+
+    // Moving window along z (before validating the boundary conditions)
+    if ( moving_window ) {
+        if ( parallel.periodic.x ) util::fatal( "species: the moving window requires non periodic z boundaries" );
+        mov_window.init( dx.x );
+    }
 
     // Periodic parallel domains override open (default) boundaries
     if ( parallel.periodic.x ) {

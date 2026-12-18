@@ -430,9 +430,12 @@ public:
      * @param dt                Time step
      * @param id                Species unique identifier
      * @param parallel          Parallel configuration
+     * @param moving_window     Use a moving window along z (requires
+     *                          species::bc::open z boundaries, the default
+     *                          for non periodic z)
      */
     virtual void initialize( const int nmodes, float2 const box_, uint2 const global_ntiles, uint2 const tile_dims,
-    double const dt_, int const id_, mpi::cart2d & parallel );
+    double const dt_, int const id_, mpi::cart2d & parallel, bool const moving_window );
 
     /**
      * @brief Destroy the Species object
@@ -539,31 +542,9 @@ public:
     species::bc_type get_bc( ) const noexcept { return global_bc; }
 
     /**
-     * @brief Turns on the moving window algorithm
-     * 
-     * Sets both x boundaries to species::bc::open.
-     * 
-     * @note Must be called after initialize() (which sets the cell size) and
-     *       before the simulation starts (iter = 0); calls util::fatal()
-     *       otherwise or if the x boundaries are periodic.
+     * @brief Moving window information
      */
-    void set_moving_window() { 
-        if ( iter != 0 ) {
-            util::fatal( "set_moving_window() must be called after initialize() and before the first iteration" );
-        }
-
-        // Use the global values, local values are bc::comm on internal ranks
-        if ( global_bc.x.lower == species::bc::periodic ) {
-            util::fatal( "Unable to set_moving_window() with periodic x boundaries" );
-        }
-
-        mov_window.init( dx.x );
-
-        // Correct boundary conditions
-        auto new_bc = global_bc;
-        new_bc.x.lower = new_bc.x.upper = species::bc::open;
-        set_bc( new_bc );
-    }
+    moving_window const & get_moving_window() const noexcept { return mov_window; }
 
     /**
      * @brief Inject particles in the specified range of the simulation
@@ -731,33 +712,7 @@ public:
     * This routine will:
     * 1. Advance momenta, positions and deposit current (push_move())
     * 2. Process boundary conditions
-    * 3. Sort particles according to tiles
-    * 
-    * @param emf       EM fields
-    * @param current   Electric current density
-    */
-    virtual void advance( emf const &emf, current &current ){
-
-        // Advance momenta, positions and deposit current
-        bool const checked = push_move( * emf.E, * emf.B, * current.J );
-
-        // Process physical boundary conditions
-        process_bc();
-
-        // Sort particles according to tile
-        particles -> tile_sort( *tmp, *sort, nullptr, checked );
-
-        // Increase internal iteration number
-        iter++;
-    }
-
-    /**
-    * @brief Advance particles 1 iteration
-    * 
-    * This routine will:
-    * 1. Advance momenta, positions and deposit current (push_move())
-    * 2. Process boundary conditions
-    * 3. Handle moving window algorithm
+    * 3. Handle moving window algorithm (if active)
     * 4. Sort particles according to tiles
     * 
     * @note The window move is checked at time (iter+1)*dt, i.e. the same
@@ -767,7 +722,7 @@ public:
     * @param emf       EM fields
     * @param current   Electric current density
     */
-    virtual void advance_mov_window( emf const &emf, current &current ){
+    virtual void advance( emf const &emf, current &current ){
 
         if ( mov_window.needs_move((iter+1) * dt ) ) {
             // Advance momenta, positions, deposit current and shift particles

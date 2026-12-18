@@ -147,7 +147,7 @@ void run( q3d::simulation & sim, int const imax, int const ndump, double const t
         }
         if ( ndump > 0 && n % ndump == 0 ) diag();
         bool const energy = ( n == 0 || n + 1 == static_cast<unsigned int>( imax ) );
-        sim.advance_mov_window( energy );
+        sim.advance( energy );
         if ( n == 0 ) sim.energy_info();
     }
 
@@ -266,7 +266,7 @@ void test_lwfa( run_options const & opt ) {
     uint2 const partition = opt.get_partition( ntiles );
 
     // Create simulation
-    q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition );
+    q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition, axis_type::moving_window );
 
     // Add electrons
     uint3 const ppc = make_uint3( 2, 2, 8 );
@@ -291,7 +291,6 @@ void test_lwfa( run_options const & opt ) {
 
     // Set moving window and current filtering
     sim.emf.yee_shift = opt.yee_shift;
-    sim.set_moving_window();
     sim.current.set_filter( q3d::filter::compensated( q3d::filter::axis::z, 4 ) );
     sim.current.filter_mode = opt.filter;
 
@@ -353,7 +352,7 @@ void test_pwfa( run_options const & opt ) {
     uint2 const partition = opt.get_partition( ntiles );
 
     // Create simulation
-    q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition );
+    q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition, axis_type::moving_window );
 
     uint3 const ppc = make_uint3( 4, 4, 1 );
 
@@ -371,7 +370,6 @@ void test_pwfa( run_options const & opt ) {
     sim.add_species( plasma );
 
     sim.emf.yee_shift = opt.yee_shift;
-    sim.set_moving_window();
 
     // global_np() is a collective operation
     uint64_t const np = beam.global_np() + plasma.global_np();
@@ -438,7 +436,7 @@ void cli_help( char * argv0 ) {
     std::cerr << "                  cells updated between passes) or 'pass' (one kernel per pass,\n";
     std::cerr << "                  all guard cells and images updated between passes)\n";
     std::cerr << "  -w <mode>       Moving window shift of E and B: 'yee' (default, in the Yee\n";
-    std::cerr << "                  kernels, 3 upper z guard cells) or 'shift' (separate shift kernel)\n";
+    std::cerr << "                  kernels) or 'shift' (separate shift kernel)\n";
     std::cerr << '\n';
     std::cerr << "Available tests: lwfa, pwfa\n";
 }

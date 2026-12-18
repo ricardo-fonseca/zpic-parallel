@@ -193,7 +193,7 @@ void pec_walls(
  *
  * Folds the moving window shift (grid::tiled2d::x_shift_left( 1 )) into the
  * Yee kernels: column i takes the new value of column i + 1. This requires
- * 3 upper z guard cells (see emf::set_moving_window()) and the B advance on
+ * 3 upper z guard cells (set by emf() with a moving window) and the B advance on
  * one extra column (ext = 1): after the Yee step E is then correct on
  * columns 0 .. nx + 1 and B on columns 0 .. nx, so the new interior values
  * (columns 1 .. nx) are the same, bit for bit, as the ones x_shift_left()
@@ -205,11 +205,11 @@ void pec_walls(
  *       the neighbouring tile, as set by current::advance() (without the
  *       shift these E values are overwritten by the guard cell update).
  *
- * On the last tile of the upper z edge of the global domain (open, moving
- * window) the Yee step is done as without the shift (ext = 0), the column
- * nx - 1 takes the value evolved on the first upper guard column, and the
- * columns nx + 1 and nx + 2 are zeroed, as x_shift_left() does with 2 upper
- * guard cells.
+ * The last column (nx + 2) is zeroed, as x_shift_left() does. On the last
+ * tile of the upper z edge of the global domain (open, moving window) the
+ * Yee step is done as without the shift (ext = 0), so that column nx - 1
+ * takes the value evolved on the first upper guard column, as with
+ * x_shift_left().
  *
  * @warning Must be called by all threads in the block
  *
@@ -217,12 +217,11 @@ void pec_walls(
  * @param tile_id   Tile id
  * @param local     Field tile (shared memory, full tile buffer)
  * @param shift     0 - no shift (plain copy), 1 - shift left 1 cell
- * @param edge      Last tile at the upper z edge of the global domain
  */
 template< typename T >
 __device__
 void yee_store( grid::tiled_cyl3_view<T> const & fld_grid, int const tile_id,
-    cyl3<T> const * const __restrict__ local, int const shift, bool const edge )
+    cyl3<T> const * const __restrict__ local, int const shift )
 {
     cyl3<T> * const __restrict__ buffer = fld_grid.tile_buffer( tile_id );
 
@@ -235,13 +234,10 @@ void yee_store( grid::tiled_cyl3_view<T> const & fld_grid, int const tile_id,
     const int ext_y   = fld_grid.tile_ext_dims.y;
     const int ystride = fld_grid.tile_ystride();
 
-    // First zeroed column (tile buffer coordinates)
-    const int izero = edge ? fld_grid.gc.x.lower + fld_grid.tile_dims.x + 1 : ext_x - 1;
-
     for( int idx = gpu::block::thread_rank(); idx < ext_x * ext_y; idx += gpu::block::num_threads() ) {
         const int i = idx % ext_x;
         const int j = idx / ext_x;
-        buffer[ i + j * ystride ] = ( i < izero ) ? local[ ( i + 1 ) + j * ystride ] : cyl3<T>{};
+        buffer[ i + j * ystride ] = ( i < ext_x - 1 ) ? local[ ( i + 1 ) + j * ystride ] : cyl3<T>{};
     }
 }
 
@@ -356,8 +352,8 @@ void yee0(
     gpu::block::sync();
 
     // Copy data to global memory (shifted if the window moves)
-    yee_store( E_grid, tile_id, E_local, shift, edge );
-    yee_store( B_grid, tile_id, B_local, shift, edge );
+    yee_store( E_grid, tile_id, E_local, shift );
+    yee_store( B_grid, tile_id, B_local, shift );
 }
 
 /**
@@ -583,8 +579,8 @@ void yeem(
     gpu::block::sync();
 
     // Copy data to global memory (shifted if the window moves)
-    yee_store( E_grid, tile_id, E_local, shift, edge );
-    yee_store( B_grid, tile_id, B_local, shift, edge );
+    yee_store( E_grid, tile_id, E_local, shift );
+    yee_store( B_grid, tile_id, B_local, shift );
 }
 
 
@@ -612,87 +608,6 @@ void emf::move_window() {
     }
 }
 
-
-namespace kernel {
-
-/**
- * @brief Copy a field tile to a grid with more upper z guard cells
- *
- * @note Launch with grid( local_ntiles.x, local_ntiles.y ). Both grids have
- *       the same tiles and lower z / r guard cells. Columns of `dst` beyond
- *       the extent of `src` are zeroed.
- */
-template< typename T >
-__global__
-void copy_gc_x( grid::tiled_cyl3_view<T> dst, grid::tiled_cyl3_view<T> src ) {
-    const uint2 tile_idx = { blockIdx.x, blockIdx.y };
-    cyl3<T> * const __restrict__ d = dst.tile_buffer( tile_idx );
-    cyl3<T> const * const __restrict__ s = src.tile_buffer( tile_idx );
-
-    const int dx = dst.tile_ext_dims.x;
-    const int sx = src.tile_ext_dims.x;
-    const int dys = dst.tile_ystride();
-    const int sys = src.tile_ystride();
-
-    for( int idx = gpu::block::thread_rank(); idx < dx * static_cast<int>( dst.tile_ext_dims.y ); idx += gpu::block::num_threads() ) {
-        const int i = idx % dx;
-        const int j = idx / dx;
-        d[ i + j * dys ] = ( i < sx ) ? s[ i + j * sys ] : cyl3<T>{};
-    }
-}
-
-} // namespace kernel
-
-/**
- * @brief Reallocate E and B with `gcu` upper z guard cells, keeping the
- *        field values
- *
- * @note The new guard cells are set with update_gc(). Used by
- *       set_moving_window() (see yee_shift).
- *
- * @param gcu   Number of upper z guard cells (larger than the current value)
- */
-void emf::set_upper_z_gc( unsigned int const gcu ) {
-
-    auto & E0 = E -> mode0();
-    bounds_2d<unsigned int> gc = E0.gc;
-    if ( gcu <= gc.x.upper ) return;
-    gc.x.upper = gcu;
-
-    const uint2 tile_dims     = E -> get_tile_dims();
-    const uint2 global_dims   = E -> get_global_dims();
-    const uint2 global_ntiles = make_uint2( global_dims.x / tile_dims.x, global_dims.y / tile_dims.y );
-    const auto & parallel     = E -> get_part();
-
-    auto realloc = [&]( std::unique_ptr< cyl_modes::tiled_cyl3<float> > & fld ) {
-        auto nfld = std::make_unique< cyl_modes::tiled_cyl3<float> >( nmodes, global_ntiles, tile_dims, gc, parallel );
-        nfld -> set_name( fld -> get_name() );
-
-        const uint2 ntiles = fld -> get_local_ntiles();
-        dim3 grid( ntiles.x, ntiles.y );
-        kernel::copy_gc_x <<< grid, 64 >>> ( nfld -> mode0().view(), fld -> mode0().view() );
-        for( int m = 1; m < nmodes; m++ )
-            kernel::copy_gc_x <<< grid, 64 >>> ( nfld -> mode(m).view(), fld -> mode(m).view() );
-        gpu::device::sync();
-
-        fld = std::move( nfld );
-    };
-
-    realloc( E );
-    realloc( B );
-
-    // Check that shared memory can still hold the E and B tiles (see emf())
-    const auto req_mem_size = 2 * E -> mode0().tile_vol *
-        (( nmodes == 1 ) ? sizeof( cyl_float3 ) : sizeof( cyl_cfloat3 ));
-    if ( gpu::block::shared_mem_size() < req_mem_size ) {
-        std::ostringstream msg;
-        msg << "Tile size too large " << tile_dims << " (plus " << gcu << " upper z guard cells),"
-            << " insufficient local memory for EMF object.";
-        util::fatal( msg.str() );
-    }
-
-    update_gc();
-}
 
 /**
  * @brief Advance EM fields 1 time step (no current)
@@ -1146,8 +1061,8 @@ void yee0J(
     gpu::block::sync();
 
     // Copy data to global memory (shifted if the window moves)
-    yee_store( E_grid, tile_id, E_local, shift, edge );
-    yee_store( B_grid, tile_id, B_local, shift, edge );
+    yee_store( E_grid, tile_id, E_local, shift );
+    yee_store( B_grid, tile_id, B_local, shift );
 }
 
 __device__ void yeemJ_e( 
@@ -1279,8 +1194,8 @@ void yeemJ(
     gpu::block::sync();
 
     // Copy data to global memory (shifted if the window moves)
-    yee_store( E_grid, tile_id, E_local, shift, edge );
-    yee_store( B_grid, tile_id, B_local, shift, edge );
+    yee_store( E_grid, tile_id, E_local, shift );
+    yee_store( B_grid, tile_id, B_local, shift );
 
 }
 

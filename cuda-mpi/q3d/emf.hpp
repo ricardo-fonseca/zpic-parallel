@@ -170,24 +170,12 @@ class emf {
     void move_window( );
 
     /**
-     * @brief The moving window shift is done in the Yee kernels (set by
-     *        set_moving_window(), see yee_shift)
-     */
-    bool shift_in_yee = false;
-
-    /**
      * @brief True if the window moves at the end of the next time step and
-     *        the shift is done in the Yee kernels
+     *        the shift is done in the Yee kernels (see yee_shift)
      */
     bool yee_shift_due() const {
-        return shift_in_yee && mov_window.needs_move( ( iter + 1 ) * dt );
+        return yee_shift && mov_window.needs_move( ( iter + 1 ) * dt );
     }
-
-    /**
-     * @brief Reallocate E and B with more upper z guard cells, keeping the
-     *        field values (see emf.cu)
-     */
-    void set_upper_z_gc( unsigned int const gcu );
 
     public:
 
@@ -209,9 +197,13 @@ class emf {
      * @param box           Simulation box size (sim. units)
      * @param dt            Time step
      * @param parallel      Parallel partition 
+     * @param moving_window (optional) Use a moving window along z, defaults
+     *                      to false. Requires non periodic z boundaries,
+     *                      sets both z boundaries to emf::bc::none, and
+     *                      uses 3 upper z guard cells (see yee_shift)
      */
     emf( unsigned int nmodes, uint2 const global_ntiles, uint2 const tile_dims, float2 const box, 
-        double const dt, const mpi::cart2d & parallel ) :
+        double const dt, const mpi::cart2d & parallel, bool const moving_window = false ) :
         dx( make_float2( box.x / ( tile_dims.x * global_ntiles.x ), box.y / ( tile_dims.y * global_ntiles.y ) ) ),
         dt( dt ),
         iter(0),
@@ -229,10 +221,18 @@ class emf {
             util::fatal( msg.str() );
         }
 
+        // Moving window along z
+        if ( moving_window ) {
+            if ( parallel.periodic.x ) util::fatal( "emf: the moving window requires non periodic z boundaries" );
+            mov_window.init( dx.x );
+        }
+
         // Guard cells (1 below, 2 above)
         // These are required for the Yee solver AND for field interpolation
+        // The moving window shift in the Yee kernels requires 3 upper z
+        // guard cells (see kernel::yee_store())
         bounds_2d<unsigned int> gc;
-        gc.x = {1,2};
+        gc.x = { 1, moving_window ? 3u : 2u };
         gc.y = {1,2};
 
         E = std::make_unique< cyl_modes::tiled_cyl3<float> > ( nmodes, global_ntiles, tile_dims, gc, parallel );
@@ -332,46 +332,16 @@ class emf {
      *
      * Each tile writes its new values shifted left by one cell when the
      * window moves (see kernel::yee_store()), instead of a separate
-     * grid::tiled2d::x_shift_left() and z guard cell update. The result is
-     * the same, bit for bit. Requires 3 upper z guard cells for E and B
-     * (instead of 2), so set_moving_window() reallocates E and B.
-     *
-     * @note Must be set before calling set_moving_window()
+     * grid::tiled2d::x_shift_left() and z guard cell update (false). The
+     * result is the same, bit for bit. Both use the 3 upper z guard cells of
+     * a moving window simulation.
      */
     bool yee_shift = true;
 
     /**
-     * @brief Sets moving window algorithm
-     * 
-     * This method can only be called before the simulation has started (iter = 0)
-     * 
-     * @note With yee_shift set (default) E and B are reallocated with 3
-     *       upper z guard cells (field values are kept), so views / pointers
-     *       to the previous E and B grids are no longer valid.
+     * @brief Moving window information
      */
-    void set_moving_window() { 
-        if ( iter != 0 ) {
-            util::fatal( "set_moving_window() called with iter != 0" );
-        }
-
-        // Use the global values, local values may have been reset on internal ranks
-        if ( global_bc.x.lower == emf::bc::periodic ) {
-            util::fatal( "Unable to set_moving_window() with periodic x boundaries" );
-        }
-
-        mov_window.init( dx.x );
-
-        // Correct boundary conditions
-        auto new_bc = global_bc;
-        new_bc.x.lower = new_bc.x.upper = emf::bc::none;
-        set_bc( new_bc );
-
-        // Shift in the Yee kernels, requires 3 upper z guard cells
-        if ( yee_shift ) {
-            set_upper_z_gc( 3 );
-            shift_in_yee = true;
-        }
-    }
+    moving_window const & get_moving_window() const noexcept { return mov_window; }
 
     /**
      * @brief Updates all guard cells (all modes) after the field values have

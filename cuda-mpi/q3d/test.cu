@@ -532,7 +532,7 @@ struct test_setup {
     test_setup( int const nmodes, uint2 const ntiles, uint2 const tile_dims, float2 const box,
         float const dt, uint2 const partition, uint3 const ppc, float const umax,
         bool const reflecting = true, bool const mov_window = false ) :
-        sim( nmodes, ntiles, tile_dims, box, dt, partition, mov_window ? 0 : 1 ),
+        sim( nmodes, ntiles, tile_dims, box, dt, partition, mov_window ? axis_type::moving_window : axis_type::periodic ),
         elec( "electrons", -1.0f, ppc ),
         gen( 1234 + mpi::rank() )
     {
@@ -540,7 +540,6 @@ struct test_setup {
             auto sbc = elec.get_bc(); sbc.y.upper = q3d::species::bc::reflecting; elec.set_bc( sbc );
         }
         sim.add_species( elec );
-        if ( mov_window ) sim.set_moving_window();
 
         for( int k = 0; k < 3; k++ ) {
             random_u( umax );
@@ -607,7 +606,8 @@ int test_q_max() {
         for( int mw = 0; mw < 2; mw++ ) {
             for( float const m_q : { -1.0f, 1.0f } ) {
                 nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
-                    q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition, mw ? 0 : 1 );
+                    q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition,
+                        mw ? axis_type::moving_window : axis_type::periodic );
                     q3d::species sp( "species", m_q, make_uint3( 2, ppcr, 3 ) );
                     if ( mw ) sp.set_density( q3d::density::step( coord::cyl::z, 2.5, 0.5 * box.x ) );
                     else      sp.set_density( q3d::density::uniform( 2.5 ) );
@@ -615,7 +615,6 @@ int test_q_max() {
                     auto ebc = sim.emf.get_bc(); ebc.y.upper = q3d::emf::bc::pec; sim.emf.set_bc( ebc );
                     auto cbc = sim.current.get_bc(); cbc.y.upper = q3d::current::bc::pec; sim.current.set_bc( cbc );
                     sim.add_species( sp );
-                    if ( mw ) sim.set_moving_window();
 
                     std::mt19937 gen( 4321 + mpi::rank() );
                     std::uniform_real_distribution<float> U( -0.5, 0.5 );
@@ -624,8 +623,7 @@ int test_q_max() {
                     // With the moving window, run until the plasma fills the box
                     int const niter = mw ? std::ceil( 0.5 * box.x / dt ) + 2 : 20;
                     for( int i = 0; i < niter; i++ ) {
-                        if ( mw ) sim.advance_mov_window();
-                        else      sim.advance();
+                        sim.advance();
                     }
 
                     std::vector<int> np, off;
@@ -697,7 +695,7 @@ int test_energy() {
 
     auto nconfig = for_all_partitions( ntiles, [&]( uint2 const partition ) {
 
-        q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition, 1 );
+        q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition, axis_type::periodic );
 
         auto ebc = sim.emf.get_bc(); ebc.y.upper = q3d::emf::bc::pec; sim.emf.set_bc( ebc );
         auto cbc = sim.current.get_bc(); cbc.y.upper = q3d::current::bc::pec; sim.current.set_bc( cbc );
@@ -1460,7 +1458,7 @@ int test_push_move() {
     uint2 const nt = make_uint2( 4, 2 );
     nconfig += for_all_partitions( nt, [&]( uint2 const partition ) {
         float2 const bx = make_float2( dx.x * nt.x * td.x, dx.y * nt.y * td.y );
-        q3d::simulation sim( 2, nt, td, bx, dt, partition, 1 );
+        q3d::simulation sim( 2, nt, td, bx, dt, partition, axis_type::periodic );
         q3d::species sp( "electrons", -1.0f, make_uint3( 1, 2, 3 ) );
         sim.add_species( sp );
         sp.deposit_type = deposit::fixed64;
@@ -1475,7 +1473,7 @@ int test_push_move() {
 
 /**
  * @brief Tests the particle cell shift of the moving window
- *        (species::advance_mov_window())
+ *        (species::advance() with a moving window)
  *
  * @details Uniform plasma at rest (ppc.z = 2, positions inside the cell
  *          ±0.25) and no fields, so the particles do not move. After the
@@ -1502,20 +1500,19 @@ int test_moving_window() {
     for( auto const & c : configs ) {
         nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
             float const dt = 0.95f * q3d::simulation::courant( c.nmodes, dx );
-            q3d::simulation sim( c.nmodes, ntiles, tile_dims, box, dt, partition, 0 );
+            q3d::simulation sim( c.nmodes, ntiles, tile_dims, box, dt, partition, axis_type::moving_window );
             q3d::species sp( "electrons", -1.0f, make_uint3( 2, 2, 2 * c.nmodes - 1 ) );
             auto sbc = sp.get_bc(); sbc.y.upper = q3d::species::bc::reflecting; sp.set_bc( sbc );
             auto ebc = sim.emf.get_bc(); ebc.y.upper = q3d::emf::bc::pec; sim.emf.set_bc( ebc );
             auto cbc = sim.current.get_bc(); cbc.y.upper = q3d::current::bc::pec; sim.current.set_bc( cbc );
             sp.fused_push = c.fused;
             sim.add_species( sp );
-            sim.set_moving_window();
 
             uint64_t const np0 = sp.global_np( true );
 
             // Window moves 3 cells
             int const niter = std::ceil( 3.5 * dx.x / dt );
-            for( int i = 0; i < niter; i++ ) sim.advance_mov_window();
+            for( int i = 0; i < niter; i++ ) sim.advance();
 
             uint64_t const np1 = sp.global_np( true );
 
@@ -1591,8 +1588,8 @@ void permute_tiles( cyl_part::particles & part, std::mt19937 & gen ) {
  *          removed), periodic z or moving window (cell shift and injection).
  *          The particles of the reference are randomly permuted inside each
  *          tile, as the particle order is not deterministic on the GPU.
- *          After a few iterations (species::advance() /
- *          advance_mov_window(), the fields are not advanced) the particles
+ *          After a few iterations (species::advance( emf, current ), the
+ *          fields are not advanced) the particles
  *          of each tile must be the same (in any order) and inside their
  *          tile. 1 mode (fused kernel), 2 modes (fused, and push + move with
  *          move_deposit_1) and 3 modes (deposit_m + move_deposit_0), fixed64
@@ -1693,8 +1690,7 @@ int test_tile_exit() {
             }
             for( int i = 0; i < 4; i++ ) {
                 for( auto * ts : { &ta, &tb } ) {
-                    if ( c.mw ) ts -> elec.advance_mov_window( ts -> sim.emf, ts -> sim.current );
-                    else        ts -> elec.advance( ts -> sim.emf, ts -> sim.current );
+                    ts -> elec.advance( ts -> sim.emf, ts -> sim.current );
                 }
             }
 
@@ -1802,7 +1798,8 @@ int test_filter_z() {
             for( auto const & c : configs ) {
                 for( auto const & fc : geo.filters ) {
                     nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
-                        q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition, c.periodic_z ? 1 : 0 );
+                        q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition,
+                            c.periodic_z ? axis_type::periodic : axis_type::bounded );
                         q3d::current jr( nmodes, ntiles, tile_dims, box, dt, sim.parallel );
                         q3d::current jg( nmodes, ntiles, tile_dims, box, dt, sim.parallel );
                         q3d::current jf( nmodes, ntiles, tile_dims, box, dt, sim.parallel );
@@ -1865,12 +1862,12 @@ int test_filter_z() {
  * @brief Tests the moving window shift of E and B in the Yee kernels
  *        (emf::yee_shift)
  *
- * @details Pairs of identical simulations with a moving window, one with
- *          the shift in the Yee kernels (3 upper z guard cells) and one
- *          with x_shift_left() (2 upper z guard cells), are advanced until
- *          the window moved ~4 cells. Random E and B are set before
- *          set_moving_window(). The E and B values (all modes, columns
- *          -1 .. nx + 1, all rows) are compared:
+ * @details Pairs of identical simulations with a moving window (3 upper z
+ *          guard cells), one with the shift in the Yee kernels and one with
+ *          x_shift_left(), are advanced until the window moved ~4 cells,
+ *          starting from random E and B (all values, including guard
+ *          cells). The E and B values (all modes, all tile values) are
+ *          compared:
  *          1. Fields only: emf::advance( current ) with a fixed random
  *             current (guard cells updated), and emf::advance() (no
  *             current). Deterministic, the values must be identical. 1, 2
@@ -1900,7 +1897,7 @@ int test_window_shift() {
         { ebc::pmc , cbc::pmc , "pmc r" },
     };
 
-    // E or B values (as floats), columns -1 .. nx + 1 (all rows) of all local tiles
+    // E or B values (as floats), all values of all local tiles
     auto values = []( auto & g, std::vector<float> & out ) {
         auto v = g.view();
         size_t const n = v.tile_vol * v.local_ntiles.x * v.local_ntiles.y;
@@ -1909,7 +1906,7 @@ int test_window_shift() {
         std::vector< T > h( n );
         gpu::device::memcpy_tohost( h.data(), v.d_buffer, n );
         int const ys = v.tile_ystride();
-        int const nx = v.tile_dims.x + v.gc.x.lower + 2;   // columns -1 .. nx + 1
+        int const nx = v.tile_ext_dims.x;
         for( unsigned t = 0; t < v.local_ntiles.x * v.local_ntiles.y; t++ )
             for( unsigned j = 0; j < v.tile_ext_dims.y; j++ )
                 for( int i = 0; i < nx; i++ ) {
@@ -1925,7 +1922,7 @@ int test_window_shift() {
         return out;
     };
 
-    // Common setup: r boundaries, random fields (before the moving window)
+    // Common setup: r boundaries, species, random fields
     auto setup = [&]( q3d::simulation & sim, int const nmodes, r_config const & rb, q3d::species * sp ) {
         if ( rb.e != ebc::none ) {
             auto eb = sim.emf.get_bc(); eb.y.upper = rb.e; sim.emf.set_bc( eb );
@@ -1957,10 +1954,9 @@ int test_window_shift() {
                     unsigned gcu[2];
                     std::vector<float> res[2];
                     for( int k = 0; k < 2; k++ ) {
-                        q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition, 0 );
+                        q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition, axis_type::moving_window );
                         setup( sim, nmodes, rb, nullptr );
                         sim.emf.yee_shift = ( k == 0 );
-                        sim.set_moving_window();
                         gcu[k] = sim.emf.E -> mode0().gc.x.upper;
 
                         if ( with_j ) {
@@ -1988,7 +1984,7 @@ int test_window_shift() {
                             nmodes, with_j ? "current" : "no current", rb.name, niter, gcu[0], gcu[1],
                             ok ? "identical" : "different" );
 
-                    CHECK( gcu[0] == 3 && gcu[1] == 2, "upper z guard cells %u / %u (expected 3 / 2)", gcu[0], gcu[1] );
+                    CHECK( gcu[0] == 3 && gcu[1] == 3, "upper z guard cells %u / %u (expected 3 / 3)", gcu[0], gcu[1] );
                     CHECK( same, "fields only, nmodes %d, %s, %s, partition %u,%u: results differ", nmodes,
                         with_j ? "current" : "no current", rb.name, partition.x, partition.y );
                 });
@@ -2011,13 +2007,12 @@ int test_window_shift() {
                 bool fused[2];
                 std::vector<float> res[2];
                 for( int k = 0; k < 2; k++ ) {
-                    q3d::simulation sim( c.nmodes, ntiles, tile_dims, box, dt, partition, 0 );
+                    q3d::simulation sim( c.nmodes, ntiles, tile_dims, box, dt, partition, axis_type::moving_window );
                     q3d::species sp( "electrons", -1.0f, make_uint3( 2, 2, 2 * c.nmodes - 1 ) );
                     sp.fused_push = c.fused;
                     sp.deposit_type = q3d::species::deposit::fixed64;
                     setup( sim, c.nmodes, rb, & sp );
                     sim.emf.yee_shift = ( k == 0 );
-                    sim.set_moving_window();
 
                     set_u( sp.get_particles(), [&]( host_part const & p ) {
                         auto U = [&]( int const i ) { return float( 0.5 * ( 2 * part_rand( p, 77, i ) - 1 ) ); };
@@ -2025,7 +2020,7 @@ int test_window_shift() {
                     });
                     fused[k] = sp.use_fused( * sim.emf.E, * sim.emf.B, * sim.current.J );
 
-                    for( int i = 0; i < niter; i++ ) sim.advance_mov_window();
+                    for( int i = 0; i < niter; i++ ) sim.advance();
 
                     res[k] = all_values( sim, c.nmodes );
                     np[k] = sp.global_np( true );
