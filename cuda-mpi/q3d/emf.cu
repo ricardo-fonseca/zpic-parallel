@@ -200,6 +200,11 @@ void pec_walls(
  * takes from the neighbouring tile after the guard cell update. The guard
  * cells are set afterwards by copy_to_gc() / process_bc().
  *
+ * @note The new E on column nx + 1 uses the current on the first upper
+ *       guard column, so the current guard cells must hold the values of
+ *       the neighbouring tile, as set by current::advance() (without the
+ *       shift these E values are overwritten by the guard cell update).
+ *
  * On the last tile of the upper z edge of the global domain (open, moving
  * window) the Yee step is done as without the shift (ext = 0), the column
  * nx - 1 takes the value evolved on the first upper guard column, and the
