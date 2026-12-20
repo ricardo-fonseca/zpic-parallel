@@ -398,7 +398,8 @@ class emf {
      *       average of |Re(F_m exp(i m θ))|^2.
      * @note Field values on conducting (pec / pmc) wall nodes (z walls: E_r,
      *       E_θ, B_z; upper r wall: E_z, E_θ, B_r) are included with half
-     *       the cell volume. The axial row is not included.
+     *       the cell volume. E_r, B_θ and B_z on the axis are included
+     *       with the volume of the cylinder r < Δr/2.
      * 
      * @param ene_E     Electric field energy
      * @param ene_b     Magnetic field energy

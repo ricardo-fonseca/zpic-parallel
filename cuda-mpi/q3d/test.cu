@@ -192,8 +192,9 @@ struct host_walls {
  *          With conducting walls the box is 0 < z < N_z (wall nodes i = 0 and
  *          i = N_z) and r < R = N_r - 1/2 (wall node J = N_r), and the
  *          control volumes are clipped to the box. Without walls only the
- *          nodes i < N_z / J < N_r are used, unclipped. Row J = 0 (axis) is
- *          not included.
+ *          nodes i < N_z / J < N_r are used, unclipped. Control volumes are
+ *          also clipped to r > 0 (axis row: E_r, B_θ, B_z hold r < 1/2,
+ *          E_z, E_θ, B_r at r = -1/2 have zero volume).
  */
 template< class T, class V >
 double host_mode_energy( V const & Eg, V const & Bg, int const m, float2 const dx,
@@ -234,7 +235,7 @@ double host_mode_energy( V const & Eg, V const & Bg, int const m, float2 const d
             for( int j = 0; j <= (int) tdims.y; j++ ) {
                 int const J = ( t0.y + ty ) * tdims.y + j;
                 // Each global node is used once (from the tile that holds it)
-                if ( J == 0 || J > jmax || ( j == (int) tdims.y && J < (int) gdims.y ) ) continue;
+                if ( J > jmax || ( j == (int) tdims.y && J < (int) gdims.y ) ) continue;
                 for( int i = 0; i <= (int) tdims.x; i++ ) {
                     int const I = ( t0.x + tx ) * tdims.x + i;
                     if ( I > imax || ( i == (int) tdims.x && I < (int) gdims.x ) ) continue;
@@ -712,7 +713,7 @@ int test_q_max() {
  *          - the field energy reported by simulation::get_energy() (per mode)
  *            is the global field energy before the advance, as returned by
  *            emf::get_energy(), and the latter matches the energy computed
- *            on the host from the tile buffers (wall nodes included)
+ *            on the host from the tile buffers (wall and axis nodes included)
  *          - the total energy is conserved, and much better than with the
  *            field energy taken after the field advance (1 time step after
  *            the particle energy)

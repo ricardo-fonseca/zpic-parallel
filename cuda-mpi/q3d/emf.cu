@@ -1433,6 +1433,9 @@ struct energy_walls {
  * @details Volume weights (in units of 2π Δz Δr), for global row J:
  *          - r:    E_r, B_θ, B_z at r = J Δr: J Δr
  *                  E_z, E_θ, B_r at r = ( J - 1/2 ) Δr: ( J - 1/2 ) Δr
+ *          - axis (J = 0): E_r, B_θ, B_z on the axis hold the cylinder
+ *            r < Δr/2 (weight Δr/8, the volume used by the axial B_z
+ *            update); E_z, E_θ, B_r at r = -Δr/2 are images (weight 0)
  *          - z:    1 for all components
  *          Field components that sit on a conducting wall node only have
  *          half a cell inside the box:
@@ -1442,8 +1445,6 @@ struct energy_walls {
  *          so the sum is the integral over the box for pec and pmc walls.
  *          For pec walls the tangential E and normal B wall values are 0,
  *          for pmc walls they are not.
- * 
- * @note The axial row (J = 0) is not included
  * 
  * @note Launch with grid( local_ntiles.x, local_ntiles.y ), the block size
  *       must be a multiple of the warp size (at most 1024 threads)
@@ -1482,15 +1483,13 @@ void get_energy(
     cyl_double3 tile_ene_E{0,0,0};
     cyl_double3 tile_ene_B{0,0,0};
 
-    // Axial cells are not included
-    int const j0 = ( ir0 > 0 ) ? 0 : 1;
     // Upper wall nodes are on the first upper guard cell
     int const range_z = nx + ( z_upper ? 1 : 0 );
-    int const range_r = ny - j0 + ( r_upper ? 1 : 0 );
+    int const range_r = ny + ( r_upper ? 1 : 0 );
 
     for( int idx = gpu::block::thread_rank(); idx < range_z * range_r; idx += gpu::block::num_threads() ) {
         int const i = idx % range_z;
-        int const j = idx / range_z + j0;
+        int const j = idx / range_z;
 
         // z weights: E_r, E_θ, B_z (wz_n, on the z nodes), E_z, B_r, B_θ (wz_c)
         double const wz_n = ( ( i == 0 && z_lower ) || i == nx ) ? 0.5 : 1.0;
@@ -1498,8 +1497,8 @@ void get_energy(
 
         // r weights: E_r, B_θ, B_z (wr_c), E_z, E_θ, B_r (wr_m)
         int const J = j + ir0;
-        double const wr_c = ( j < ny ) ? J * dr : 0.0;
-        double const wr_m = ( j < ny ) ? ( J - 0.5 ) * dr : 0.5 * ( J - 0.75 ) * dr;
+        double const wr_c = ( J == 0 ) ? 0.125 * dr : ( ( j < ny ) ? J * dr : 0.0 );
+        double const wr_m = ( J == 0 ) ? 0.0 : ( ( j < ny ) ? ( J - 0.5 ) * dr : 0.5 * ( J - 0.75 ) * dr );
 
         auto const efld = tile_E[ j * jstride + i ];
         auto const bfld = tile_B[ j * jstride + i ];
@@ -1526,7 +1525,8 @@ void get_energy(
  * @brief Get EM field energy
  * 
  * @note The energy will be recalculated each time this routine is called;
- * @note Axial cell values (row 0) are currently being ignored
+ * @note The axial row includes the E_r, B_θ, B_z values on the axis, with the
+ *       volume of the cylinder r < Δr/2
  * @note Field values on conducting (pec / pmc) wall nodes are included with
  *       half the cell volume (see kernel::get_energy())
  * @note Fields are expanded as F(θ) = F_0 + Re Σ F_m exp(i m θ), so the θ
