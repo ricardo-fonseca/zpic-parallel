@@ -324,49 +324,6 @@ public:
     exit_track tile_exit_mode;
 
     /**
-     * @brief Trajectory splitter used by the current deposit
-     *
-     * - cases:         all segments are found first (case by case, up to 3
-     *                  segments), then the current of each mode is deposited
-     *                  for all segments
-     * - ordered:       crossings in time order, each segment is deposited
-     *                  (all modes of the kernel) as soon as it is found, in a
-     *                  fully unrolled loop (as em3d::dep::dep_current())
-     * - ordered_loop:  as ordered, without unrolling the loop (a single copy
-     *                  of the segment deposit)
-     *
-     * All give the same segments, bit for bit, and the same current to
-     * roundoff: the segment deposits are inlined in different code, where
-     * the compiler may contract different multiply / add pairs into fma.
-     */
-    enum class splitter { cases = 0, ordered, ordered_loop };
-
-    /**
-     * @brief Default trajectory splitter
-     *
-     * @note LWFA benchmark on an A100 (2 modes, 2048 x 256 cells, 16 x 16
-     *       tiles, fixed64), GPart/s, cases / ordered / ordered_loop:
-     *       - fused kernel, block 384:   5.05 / 5.39 / 5.31
-     *       - push + move:               4.94 / 5.01 / 4.98
-     *       (ptxas, fused kernel, block 384: 96 / 32 / 12 bytes of spills)
-     */
-    static constexpr splitter default_splitter = splitter::ordered;
-
-    /// @brief Trajectory splitter used by the current deposit (see splitter)
-    splitter split_type = default_splitter;
-
-    /**
-     * @brief Number of blocks per tile of the move / deposit kernels, 0
-     *        (default) - automatic (several blocks per tile if there are few
-     *        tiles)
-     *
-     * @note With 1 block per tile and a single particle set per tile (see
-     *       deposit_max_np) the fixed64 current deposit is deterministic
-     *       (no float atomics to global memory), used by the tests
-     */
-    int move_blocks = 0;
-
-    /**
      * @brief Block size for the fused push / move / deposit kernel (see
      *        push_move()): 128, 256, 384 or 512, or 0 (default) to use
      *        opt_push_block( deposit_type )
@@ -380,14 +337,13 @@ public:
      * @note LWFA benchmark on an A100 (2 modes, 2048 x 256 cells, 16 x 16
      *       tiles, Euler pusher), block size 128 / 256 / 384 / 512, and
      *       separate push + move kernels:
-     *       - case by case splitter (splitter::cases):
+     *       - fixed64, 256 / 384 / 512: 4.88 / 5.39 / 5.43 GPart/s, push +
+     *         move 5.01 (32 / 92 bytes of spills at 384 / 512)
+     *       - earlier, with a case by case trajectory split (see
+     *         kernel::for_each_segment()):
      *         - fixed64: 3.88 / 4.39 / 4.44 / 4.41 GPart/s, push + move 4.44
      *         - fp32:    2.79 / 2.84 / 3.33 / 3.58 GPart/s, push + move 3.42
-     *       - time ordered splitter (splitter::ordered, default), fixed64:
-     *         - 256 / 384 / 512: 4.88 / 5.39 / 5.43 GPart/s, push + move 5.01
-     *       (2 modes, Euler: 128 / 121 / 80 / 64 registers, spills at 384
-     *       and 512; with splitter::ordered and fixed64, 32 / 92 bytes of
-     *       spills at 384 / 512)
+     *       (2 modes, Euler: 128 / 121 / 80 / 64 registers)
      *
      * @param d     Current deposit accumulator
      * @return      Block size

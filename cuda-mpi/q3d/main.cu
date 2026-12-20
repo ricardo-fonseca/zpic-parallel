@@ -54,8 +54,6 @@ struct run_options {
     bool fused = true;
     /// @brief Tracking of the particles leaving their tiles in the move kernels
     q3d::species::exit_track track = q3d::species::default_exit_track;
-    /// @brief Trajectory splitter used by the current deposit
-    q3d::species::splitter split = q3d::species::default_splitter;
     /// @brief Implementation of the current filter along z
     q3d::current::filter_impl filter = q3d::current::filter_impl::z_fused;
     /// @brief Moving window field shift in the Yee kernels (see emf::yee_shift)
@@ -67,7 +65,6 @@ struct run_options {
         sp.push_block   = push_block;
         sp.fused_push   = fused;
         sp.tile_exit_mode = track;
-        sp.split_type = split;
     }
 
     /// @brief Global number of tiles, using `def` if not set
@@ -215,12 +212,6 @@ void print_info( char const * name, q3d::simulation & sim, int const nmodes, uin
     else if ( nmodes > 2 ) std::cout << "push + move kernels (nmodes > 2)\n";
     else std::cout << "fused kernel, block " << ( ( opt.push_block > 0 ) ? opt.push_block :
         q3d::species::opt_push_block( opt.deposit ) ) << " (if it fits in shared memory)\n";
-    std::cout << "Splitter         : ";
-    switch( opt.split ) {
-        case q3d::species::splitter::ordered:      std::cout << "ordered (unrolled)\n"; break;
-        case q3d::species::splitter::ordered_loop: std::cout << "ordered (loop)\n"; break;
-        default: std::cout << "cases\n";
-    }
     std::cout << "Tile exit        : ";
     switch( opt.track ) {
         case q3d::species::exit_track::loop:  std::cout << "tracked in the particle loop"; break;
@@ -412,7 +403,6 @@ void test_pwfa( run_options const & opt ) {
 void cli_help( char * argv0 ) {
     std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-p px,py] [-g nx,ny] [-T tx,ty]\n";
     std::cerr << "       [-n iter] [-d ndump] [-m mode] [-k block] [-x mode] [-f mode] [-w mode]\n";
-    std::cerr << "       [-l splitter]\n";
     std::cerr << '\n';
     std::cerr << "Options:\n";
     std::cerr << "  -h              Display this message and exit\n";
@@ -445,9 +435,6 @@ void cli_help( char * argv0 ) {
     std::cerr << "                  one kernel when possible), 'zgc' (one kernel per pass, z guard\n";
     std::cerr << "                  cells updated between passes) or 'pass' (one kernel per pass,\n";
     std::cerr << "                  all guard cells and images updated between passes)\n";
-    std::cerr << "  -l <splitter>   Trajectory splitter of the current deposit: 'ordered' (default,\n";
-    std::cerr << "                  time ordered, unrolled loop), 'loop' (time ordered, loop not\n";
-    std::cerr << "                  unrolled) or 'cases' (case by case), see species::splitter\n";
     std::cerr << "  -w <mode>       Moving window shift of E and B: 'yee' (default, in the Yee\n";
     std::cerr << "                  kernels) or 'shift' (separate shift kernel)\n";
     std::cerr << '\n';
@@ -481,7 +468,7 @@ int main( int argc, char *argv[] ) {
     std::string test = "lwfa";
     int silent = 0;
     int c;
-    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:m:k:x:f:w:l:" ) ) != -1 ) {
+    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:m:k:x:f:w:" ) ) != -1 ) {
         bool ok = true;
         switch ( c ) {
         case 't':
@@ -508,12 +495,6 @@ int main( int argc, char *argv[] ) {
             if ( std::string( optarg ) == "off" ) opt.track = q3d::species::exit_track::off;
             else if ( std::string( optarg ) == "loop" ) opt.track = q3d::species::exit_track::loop;
             else if ( std::string( optarg ) == "after" ) opt.track = q3d::species::exit_track::after;
-            else ok = false;
-            break;
-        case 'l':
-            if ( std::string( optarg ) == "cases" ) opt.split = q3d::species::splitter::cases;
-            else if ( std::string( optarg ) == "ordered" ) opt.split = q3d::species::splitter::ordered;
-            else if ( std::string( optarg ) == "loop" ) opt.split = q3d::species::splitter::ordered_loop;
             else ok = false;
             break;
         case 'w':

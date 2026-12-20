@@ -831,7 +831,10 @@ inline void split_points(
     float εr = 0;
 
 #if 0
-    // Original code - keep for reference
+    // Original code - keep for reference (comparison with other codes). Not
+    // used: the radial position at the z-split, sqrt( xz² + yz² ) - ir,
+    // cancels at large radii, and the r-split fraction assumes a straight
+    // line in (z,r) instead of the curved path (see the notes above)
     #warning Using original split2d_cyl
 
     // z-split
@@ -922,127 +925,6 @@ inline void split_points(
 }
 
 /**
- * @brief Split particle trajectory into segments fitting in a single cell
- *        (case by case, see species::splitter)
- * 
- * @note The crossing points are found by split_points()
- * 
- * @param ix        Initial cell index (iz, ir)
- * @param x0        Initial position inside cell (z, r)
- * @param delta     Particle motion (Δz, Δr)
- * @param deltai    [out] Cell motion
- * @param t0        Initial transverse position (x, y)
- * @param tdelta    Transverse particle motion (Δx, Δy)
- * @param v0_ix     [out] 1st segment cell index (iz, ir)
- * @param v0_x0     [out] 1st segment initial position (z0, r0)
- * @param v0_x1     [out] 1st segment final position (z1, r1)
- * @param v0_t0     [out] 1st segment initial transverse position (x0, y0)
- * @param v0_t1     [out] 1st segment final transverse position (x1, y1)
- * @param v1_ix     [out] 2nd segment cell index (iz, ir) 
- * @param v1_x0     [out] 2nd segment initial position (z0, r0) 
- * @param v1_x1     [out] 2nd segment final position (z1, r1) 
- * @param v1_t0     [out] 2nd segment initial transverse position (x0, y0)
- * @param v1_t1     [out] 2nd segment final transverse position (x1, y1) 
- * @param v2_ix     [out] 3rd segment cell index (iz, ir) 
- * @param v2_x0     [out] 3rd segment initial position (z0, r0) 
- * @param v2_x1     [out] 3rd segment final position (z1, r1) 
- * @param v2_t0     [out] 3rd segment initial transverse position (x0, y0)
- * @param v2_t1     [out] 3rd segment final transverse position (x1, y1) 
- * @param cross     [out] Cell edge crossing
- */
-__device__ 
-inline void split2d_cyl( 
-    const int ir0, const int2 ix, const float2 x0, const float2 delta, int2 & deltai,
-    const float2 t0, const float2 tdelta,
-    int2 & v0_ix, float2 & v0_x0, float2 & v0_x1, float2 & v0_t0, float2 & v0_t1,
-    int2 & v1_ix, float2 & v1_x0, float2 & v1_x1, float2 & v1_t0, float2 & v1_t1,
-    int2 & v2_ix, float2 & v2_x0, float2 & v2_x1, float2 & v2_t0, float2 & v2_t1,
-    int2 & cross
-) {
-    cyl_split sp;
-    split_points( ir0, ix, x0, delta, t0, tdelta, sp );
-
-    float2 const x1 = sp.x1;
-    float2 const t1 = sp.t1;
-    deltai = sp.deltai;
-    cross  = sp.cross;
-
-    float const εz = sp.εz, εr = sp.εr;
-    float const zs = sp.pz.x, rz = sp.pz.y, xz = sp.tz.x, yz = sp.tz.y;
-    float const zr = sp.pr.x, rs = sp.pr.y, xr = sp.tr.x, yr = sp.tr.y;
-
-    // Set 1st segment initial positions
-    // This will be the same for any particle
-    v0_ix = ix; v0_x0 = x0; v0_t0 = t0;
-
-    // assume no splits, fill in other options later
-    v0_x1 = x1; v0_t1 = t1;
-
-    // z-cross only
-    if ( cross.x && ! cross.y ) {
-        v0_x1 = make_float2( zs, rz );
-        v0_t1 = make_float2( xz, yz );
-
-        v1_ix = make_int2( ix.x + deltai.x, ix.y );
-        v1_x0 = make_float2( -zs, rz );
-        v1_x1 = make_float2( x1.x - deltai.x, x1.y );
-
-        v1_t0 = v0_t1;
-        v1_t1 = t1;
-    }
-
-    // r-cross only
-    if ( ! cross.x && cross.y ) {
-        v0_x1 = make_float2( zr, rs );
-        v0_t1 = make_float2( xr, yr );
-
-        v1_ix = make_int2( ix.x, ix.y + deltai.y );
-        v1_x0 = make_float2( zr, -rs );
-        v1_x1 = make_float2( x1.x, x1.y - deltai.y );
-
-        v1_t0 = v0_t1;
-        v1_t1 = t1;
-    }
-
-    // crossing on 2 directions
-    if ( cross.x && cross.y ) {
-        if ( εz < εr ) {
-            // z-cross first
-            v0_x1 = make_float2( zs, rz );
-            v0_t1 = make_float2( xz, yz );
-
-            v1_ix = make_int2( ix.x + deltai.x, ix.y );
-            v1_x0 = make_float2( -zs, rz );
-            v1_x1 = make_float2( zr - deltai.x, rs );
-            v1_t0 = make_float2( xz, yz );
-            v1_t1 = make_float2( xr, yr );
-
-            v2_x0 = make_float2( zr - deltai.x, -rs );
-            v2_t0 = make_float2( xr, yr );
-        } else {
-            // r-cross first
-            v0_x1 = make_float2( zr, rs );
-            v0_t1 = make_float2( xr, yr );
-
-            v1_ix = make_int2( ix.x, ix.y + deltai.y );
-            v1_x0 = make_float2( zr, -rs );
-            v1_x1 = make_float2( zs, rz - deltai.y );
-            v1_t0 = make_float2( xr, yr );
-            v1_t1 = make_float2( xz, yz );
-
-            v2_x0 = make_float2( -zs, rz - deltai.y );
-            v2_t0 = make_float2( xz, yz );
-
-        }
-
-        v2_ix = make_int2( ix.x + deltai.x, ix.y + deltai.y );
-        v2_x1 = make_float2( x1.x  - deltai.x, x1.y - deltai.y );
-        v2_t1 = t1;
-    }
-}
-
-
-/**
  * @brief Kernel for moving particles without depositing current
  * 
  * @param part          Particle data
@@ -1115,7 +997,7 @@ void move(
         auto Δz = dt_dz * rg * pu.z;
         float2 delta = make_float2( Δz, Δr );
 
-        // Same rounding as split2d_cyl (no fma contraction)
+        // Same rounding as split_points() (no fma contraction)
         auto x1 = make_float2( __fadd_rn( x0.x, delta.x ), __fadd_rn( x0.y, delta.y ) );
         // Check for cell crossings
         auto deltai = make_int2(
@@ -1148,28 +1030,7 @@ void move(
 }
 
 /**
- * @brief Particle trajectory over 1 time step, split into segments fitting
- *        in a single cell (see split2d_cyl())
- */
-struct cyl_traj {
-    /// @brief Cell motion
-    int2 deltai;
-    /// @brief Cell edge crossings
-    int2 cross;
-    /// @brief Particle motion (Δz, Δr)
-    float2 delta;
-    /// @brief New angular position (cos θ, sin θ)
-    float2 th;
-
-    // Segments: cell index, initial / final (z,r) and (x,y) positions
-    int2 v0_ix; float2 v0_x0, v0_x1, v0_t0, v0_t1; 
-    int2 v1_ix; float2 v1_x0, v1_x1, v1_t0, v1_t1; 
-    int2 v2_ix; float2 v2_x0, v2_x1, v2_t0, v2_t1; 
-};
-
-/**
- * @brief Particle motion over 1 time step (shared by get_traj() and
- *        get_path())
+ * @brief Particle motion over 1 time step (see get_path())
  * 
  * @param ir0       Radial cell index of the tile lower edge (global)
  * @param dt_dx     Ratio between time step and cell size (z/r)
@@ -1231,84 +1092,6 @@ inline void traj_motion( int const ir0, float2 const dt_dx, float3 const pu,
 }
 
 /**
- * @brief Gets the particle trajectory over 1 time step (see cyl_traj)
- * 
- * @param ir0       Radial cell index of the tile lower edge (global)
- * @param dt_dx     Ratio between time step and cell size (z/r)
- * @param pu        Particle generalized velocity
- * @param ix0       Particle cell (tile local)
- * @param x0        Particle position inside the cell
- * @param thi       Particle angular position (cos θ, sin θ)
- * @param t         [out] Particle trajectory
- */
-__device__
-inline void get_traj( int const ir0, float2 const dt_dx, float3 const pu,
-    int2 const ix0, float2 const x0, float2 const thi, cyl_traj & t )
-{
-    float2 t0, tdelta;
-    traj_motion( ir0, dt_dx, pu, ix0, x0, thi, t.delta, t0, tdelta, t.th );
-
-    // Check for cell crossings and split trajectory
-    split2d_cyl( 
-        ir0, ix0, x0, t.delta, t.deltai,
-        t0, tdelta,
-        t.v0_ix, t.v0_x0, t.v0_x1, t.v0_t0, t.v0_t1,
-        t.v1_ix, t.v1_x0, t.v1_x1, t.v1_t0, t.v1_t1,
-        t.v2_ix, t.v2_x0, t.v2_x1, t.v2_t0, t.v2_t1,
-        t.cross
-    );
-}
-
-/**
- * @brief Stores the new particle position (see get_traj())
- *
- * @return  New (shifted) cell index
- */
-__device__
-inline int2 store_pos( cyl_traj const & t, int2 const ix0, float2 const x0, int2 const shift,
-    int2 & ix, float2 & x, float2 & th )
-{
-    // Same rounding as split2d_cyl (no fma contraction)
-    x = make_float2( 
-        __fadd_rn( x0.x, t.delta.x ) - t.deltai.x,
-        __fadd_rn( x0.y, t.delta.y ) - t.deltai.y
-    );
-    int2 const ix1 = make_int2(
-        ix0.x + t.deltai.x + shift.x,
-        ix0.y + t.deltai.y + shift.y
-    );
-    ix = ix1;
-    th = t.th;
-    return ix1;
-}
-
-/**
- * @brief Deposit the mode 0 current of all trajectory segments
- */
-template< class A >
-__device__
-inline void dep_traj_0( cyl_traj const & t, float const q,
-    typename A::word * __restrict__ J, int const plane, int const stride )
-{
-                                  dep_current_seg_0<A>( t.v0_ix, t.v0_x0, t.v0_x1, t.v0_t0, t.v0_t1, q, J, plane, stride );
-    if ( t.cross.x || t.cross.y ) dep_current_seg_0<A>( t.v1_ix, t.v1_x0, t.v1_x1, t.v1_t0, t.v1_t1, q, J, plane, stride );
-    if ( t.cross.x && t.cross.y ) dep_current_seg_0<A>( t.v2_ix, t.v2_x0, t.v2_x1, t.v2_t0, t.v2_t1, q, J, plane, stride );
-}
-
-/**
- * @brief Deposit the mode m > 0 current of all trajectory segments
- */
-template< class A >
-__device__
-inline void dep_traj_m( int const m, cyl_traj const & t, float const q,
-    typename A::word * __restrict__ J, int const plane, int const stride )
-{
-                                  dep_current_seg<A>( m, t.v0_ix, t.v0_x0, t.v0_x1, t.v0_t0, t.v0_t1, q, J, plane, stride );
-    if ( t.cross.x || t.cross.y ) dep_current_seg<A>( m, t.v1_ix, t.v1_x0, t.v1_x1, t.v1_t0, t.v1_t1, q, J, plane, stride );
-    if ( t.cross.x && t.cross.y ) dep_current_seg<A>( m, t.v2_ix, t.v2_x0, t.v2_x1, t.v2_t0, t.v2_t1, q, J, plane, stride );
-}
-
-/**
  * @brief Particle trajectory over 1 time step, as crossing points (see
  *        get_path() and for_each_segment())
  */
@@ -1326,7 +1109,6 @@ struct cyl_path {
 /**
  * @brief Gets the particle trajectory over 1 time step (see cyl_path)
  *
- * @note Same motion and crossing points as get_traj()
  */
 __device__
 inline void get_path( int const ir0, float2 const dt_dx, float3 const pu,
@@ -1339,25 +1121,30 @@ inline void get_path( int const ir0, float2 const dt_dx, float3 const pu,
 
 /**
  * @brief Calls f( ix, x0, x1, t0, t1 ) for each segment of the trajectory,
- *        in time order (time ordered split, see species::splitter)
+ *        in time order
  *
  * At most 2 crossings (3 segments). The next crossing is the z crossing if
- * it comes first (εz < εr), otherwise the r crossing (the same choice as
- * split2d_cyl() for equal crossing times), and the segment end points are
- * the crossing points of split_points(), shifted to the segment cell. This
- * gives the same segments as split2d_cyl(), bit for bit, with a single
- * call site of f (and only one segment live at a time). The deposited
- * current is the same to roundoff (fma contraction, see species::splitter).
+ * it comes first (εz < εr), otherwise the r crossing (r first for equal
+ * crossing times), and the segment end points are the crossing points of
+ * split_points(), shifted to the segment cell. Each segment is deposited
+ * (all the modes of the kernel) as soon as it is found, so only one segment
+ * is live at a time.
  *
- * @tparam Unroll   Fully unroll the segment loop (otherwise a single copy
- *                  of the loop body, i.e. of f, is kept)
+ * @note This time ordered split replaced a case by case split (all the
+ *       segments found first, then the current of each mode deposited for
+ *       all segments), with the same segments, bit for bit. LWFA benchmark
+ *       on an A100 (2 modes, 2048 x 256 cells, 16 x 16 tiles, fixed64),
+ *       GPart/s, case by case / time ordered / time ordered without
+ *       unrolling the loop: fused kernel (block 384) 5.05 / 5.39 / 5.31,
+ *       push + move 4.94 / 5.01 / 4.98 (ptxas, fused kernel, block 384:
+ *       96 / 32 / 12 bytes of spills). The loop must be fully unrolled.
  * @param ix        Initial cell
  * @param x0        Initial position inside the cell
  * @param p         Particle trajectory (get_path())
  * @param f         Segment function f( int2 ix, float2 x0, float2 x1,
  *                  float2 t0, float2 t1 )
  */
-template< bool Unroll, class F >
+template< class F >
 __device__
 inline void for_each_segment( int2 const ix, float2 const x0, cyl_path const & p, F && f )
 {
@@ -1395,13 +1182,8 @@ inline void for_each_segment( int2 const ix, float2 const x0, cyl_path const & p
         return axis >= 0;
     };
 
-    if constexpr ( Unroll ) {
-        #pragma unroll
-        for( int k = 0; k < 3; k++ ) if ( ! body() ) break;
-    } else {
-        #pragma unroll 1
-        for( int k = 0; k < 3; k++ ) if ( ! body() ) break;
-    }
+    #pragma unroll
+    for( int k = 0; k < 3; k++ ) if ( ! body() ) break;
 }
 
 /**
@@ -1413,7 +1195,7 @@ __device__
 inline int2 store_pos( cyl_path const & p, int2 const ix0, float2 const x0, int2 const shift,
     int2 & ix, float2 & x, float2 & th )
 {
-    // Same rounding as split2d_cyl (no fma contraction)
+    // Same rounding as split_points() (no fma contraction)
     x = make_float2( 
         __fadd_rn( x0.x, p.delta.x ) - p.sp.deltai.x,
         __fadd_rn( x0.y, p.delta.y ) - p.sp.deltai.y
@@ -1473,7 +1255,7 @@ struct no_tile_exit {
  * @param exit              (in/out) Tracking data for the particles leaving
  *                          their tiles, ignored if `Track` is 0
  */
-template< class A, species::splitter S, int Track >
+template< class A, int Track >
 __global__ __launch_bounds__(opt_move_block) 
 void move_deposit_0(
     cyl_part::particles_view part,
@@ -1537,26 +1319,16 @@ void move_deposit_0(
             int2   const ix0 = ix[i];
             float2 const x0  = x[i];
 
-            if constexpr ( S == species::splitter::cases ) {
-                cyl_traj t;
-                get_traj( ir0, dt_dx, u[i], ix0, x0, th[i], t );
+            cyl_path p;
+            get_path( ir0, dt_dx, u[i], ix0, x0, th[i], p );
 
-                dep_traj_0<A>( t, q[i] * qscale, J0, plane0, jstride );
+            float const pq = q[i] * qscale;
+            for_each_segment( ix0, x0, p,
+                [&]( int2 const sc, float2 const sx0, float2 const sx1, float2 const st0, float2 const st1 ) {
+                    dep_current_seg_0<A>( sc, sx0, sx1, st0, st1, pq, J0, plane0, jstride );
+                } );
 
-                // Store new position, check if the particle left the tile (if tracked)
-                tracker.check( i, store_pos( t, ix0, x0, shift, ix[i], x[i], th[i] ) );
-            } else {
-                cyl_path p;
-                get_path( ir0, dt_dx, u[i], ix0, x0, th[i], p );
-
-                float const pq = q[i] * qscale;
-                for_each_segment< S == species::splitter::ordered >( ix0, x0, p,
-                    [&]( int2 const sc, float2 const sx0, float2 const sx1, float2 const st0, float2 const st1 ) {
-                        dep_current_seg_0<A>( sc, sx0, sx1, st0, st1, pq, J0, plane0, jstride );
-                    } );
-
-                tracker.check( i, store_pos( p, ix0, x0, shift, ix[i], x[i], th[i] ) );
-            }
+            tracker.check( i, store_pos( p, ix0, x0, shift, ix[i], x[i], th[i] ) );
         }
 
         gpu::block::sync();
@@ -1611,7 +1383,7 @@ void move_deposit_0(
  * @param exit              (in/out) Tracking data for the particles leaving
  *                          their tiles, ignored if `Track` is 0
  */
-template< class A, species::splitter S, int Track >
+template< class A, int Track >
 __global__ __launch_bounds__(opt_move_block) 
 void move_deposit_1(
     cyl_part::particles_view const part,
@@ -1684,28 +1456,17 @@ void move_deposit_1(
 
             float const pq = q[i] * qscale;
 
-            if constexpr ( S == species::splitter::cases ) {
-                cyl_traj t;
-                get_traj( ir0, dt_dx, u[i], ix0, x0, th[i], t );
+            cyl_path p;
+            get_path( ir0, dt_dx, u[i], ix0, x0, th[i], p );
 
-                dep_traj_0<A>( t, pq, J0, plane0, jstride );
-                dep_traj_m<A>( 1, t, pq, J1, plane1, jstride );
+            // Modes 0 and 1 of each segment
+            for_each_segment( ix0, x0, p,
+                [&]( int2 const sc, float2 const sx0, float2 const sx1, float2 const st0, float2 const st1 ) {
+                    dep_current_seg_0<A>( sc, sx0, sx1, st0, st1, pq, J0, plane0, jstride );
+                    dep_current_seg<A>( 1, sc, sx0, sx1, st0, st1, pq, J1, plane1, jstride );
+                } );
 
-                // Store new position, check if the particle left the tile (if tracked)
-                tracker.check( i, store_pos( t, ix0, x0, shift, ix[i], x[i], th[i] ) );
-            } else {
-                cyl_path p;
-                get_path( ir0, dt_dx, u[i], ix0, x0, th[i], p );
-
-                // Modes 0 and 1 of each segment
-                for_each_segment< S == species::splitter::ordered >( ix0, x0, p,
-                    [&]( int2 const sc, float2 const sx0, float2 const sx1, float2 const st0, float2 const st1 ) {
-                        dep_current_seg_0<A>( sc, sx0, sx1, st0, st1, pq, J0, plane0, jstride );
-                        dep_current_seg<A>( 1, sc, sx0, sx1, st0, st1, pq, J1, plane1, jstride );
-                    } );
-
-                tracker.check( i, store_pos( p, ix0, x0, shift, ix[i], x[i], th[i] ) );
-            }
+            tracker.check( i, store_pos( p, ix0, x0, shift, ix[i], x[i], th[i] ) );
         }
 
         gpu::block::sync();
@@ -1756,7 +1517,7 @@ void move_deposit_1(
  * @param q_max             Maximum particle charge (|q| <= q_max)
  * @param max_np            Maximum number of particles per set (A::sets only)
  */
-template< class A, species::splitter S >
+template< class A >
 __global__ __launch_bounds__(opt_move_block) 
 void deposit_m(
     const int m,
@@ -1813,22 +1574,16 @@ void deposit_m(
 
         // Deposit current (mode m)
         for( int i = set_begin + gpu::block::thread_rank(); i < set_end; i += gpu::block::num_threads() ) {
-            if constexpr ( S == species::splitter::cases ) {
-                cyl_traj t;
-                get_traj( ir0, dt_dx, u[i], ix[i], x[i], th[i], t );
-                dep_traj_m<A>( m, t, q[i] * qscale, Jm, plane, jstride );
-            } else {
-                int2   const ix0 = ix[i];
-                float2 const x0  = x[i];
-                cyl_path p;
-                get_path( ir0, dt_dx, u[i], ix0, x0, th[i], p );
+            int2   const ix0 = ix[i];
+            float2 const x0  = x[i];
+            cyl_path p;
+            get_path( ir0, dt_dx, u[i], ix0, x0, th[i], p );
 
-                float const pq = q[i] * qscale;
-                for_each_segment< S == species::splitter::ordered >( ix0, x0, p,
-                    [&]( int2 const sc, float2 const sx0, float2 const sx1, float2 const st0, float2 const st1 ) {
-                        dep_current_seg<A>( m, sc, sx0, sx1, st0, st1, pq, Jm, plane, jstride );
-                    } );
-            }
+            float const pq = q[i] * qscale;
+            for_each_segment( ix0, x0, p,
+                [&]( int2 const sc, float2 const sx0, float2 const sx1, float2 const st0, float2 const st1 ) {
+                    dep_current_seg<A>( m, sc, sx0, sx1, st0, st1, pq, Jm, plane, jstride );
+                } );
         }
 
         gpu::block::sync();
@@ -2395,7 +2150,7 @@ __device__ inline void get_cart_fld(
  * @param exit           (in/out) Tracking data for the particles leaving their
  *                       tiles, ignored if `Track` is 0
  */
-template< species::pusher type, class A, species::splitter S, int Block, int nmodes, int Track >
+template< species::pusher type, class A, int Block, int nmodes, int Track >
 __global__ __launch_bounds__(Block, opt_fused_sm_blocks)
 void push_move_deposit(
     cyl_part::particles_view const part,
@@ -2518,30 +2273,18 @@ void push_move_deposit(
             // Move particle and deposit current
             float const pqs = pq * qscale;
 
-            if constexpr ( S == species::splitter::cases ) {
-                cyl_traj t;
-                get_traj( ir0, dt_dx, pu, pix, px, pth, t );
+            cyl_path p;
+            get_path( ir0, dt_dx, pu, pix, px, pth, p );
 
-                dep_traj_0<A>( t, pqs, J0, plane0, jstride );
-                if constexpr ( nmodes > 1 ) dep_traj_m<A>( 1, t, pqs, J1, plane1, jstride );
+            // Modes 0 and 1 (if any) of each segment
+            for_each_segment( pix, px, p,
+                [&]( int2 const sc, float2 const sx0, float2 const sx1, float2 const st0, float2 const st1 ) {
+                    dep_current_seg_0<A>( sc, sx0, sx1, st0, st1, pqs, J0, plane0, jstride );
+                    if constexpr ( nmodes > 1 ) dep_current_seg<A>( 1, sc, sx0, sx1, st0, st1, pqs, J1, plane1, jstride );
+                } );
 
-                // Store result, check if the particle left the tile (if tracked)
-                u[i] = pu;
-                tracker.check( i, store_pos( t, pix, px, shift, ix[i], x[i], th[i] ) );
-            } else {
-                cyl_path p;
-                get_path( ir0, dt_dx, pu, pix, px, pth, p );
-
-                // Modes 0 and 1 (if any) of each segment
-                for_each_segment< S == species::splitter::ordered >( pix, px, p,
-                    [&]( int2 const sc, float2 const sx0, float2 const sx1, float2 const st0, float2 const st1 ) {
-                        dep_current_seg_0<A>( sc, sx0, sx1, st0, st1, pqs, J0, plane0, jstride );
-                        if constexpr ( nmodes > 1 ) dep_current_seg<A>( 1, sc, sx0, sx1, st0, st1, pqs, J1, plane1, jstride );
-                    } );
-
-                u[i] = pu;
-                tracker.check( i, store_pos( p, pix, px, shift, ix[i], x[i], th[i] ) );
-            }
+            u[i] = pu;
+            tracker.check( i, store_pos( p, pix, px, shift, ix[i], x[i], th[i] ) );
         }
 
         gpu::block::sync();
@@ -2926,23 +2669,6 @@ void species::process_bc() {
 }
 
 /**
- * @brief Calls f( std::integral_constant< species::splitter, S > ) for a
- *        trajectory splitter, see species::splitter
- */
-template < typename F >
-inline void dispatch_splitter( species::splitter const s, F && f ) {
-    switch( s ) {
-    case species::splitter::ordered:
-        f( std::integral_constant< species::splitter, species::splitter::ordered >{} ); break;
-    case species::splitter::ordered_loop:
-        f( std::integral_constant< species::splitter, species::splitter::ordered_loop >{} ); break;
-    case species::splitter::cases:
-    default:
-        f( std::integral_constant< species::splitter, species::splitter::cases >{} ); break;
-    }
-}
-
-/**
  * @brief Calls f( std::integral_constant<int, Track> ) for a tile exit
  *        tracking mode (0 - off, 1 - loop, 2 - after), see
  *        species::tile_exit_mode
@@ -2997,7 +2723,6 @@ bool species::move( cyl_modes::tiled_cyl3<float> & current, const int2 shift )
     // If number of tiles is small use multiple blocks per tile
     int tile_blocks = opt_move_min_blocks / nlt;
     if ( tile_blocks < 1 ) tile_blocks = 1;
-    if ( move_blocks > 0 ) tile_blocks = move_blocks;
     dim3 grid( nlt, tile_blocks );
     auto block = opt_move_block;
 
@@ -3007,17 +2732,16 @@ bool species::move( cyl_modes::tiled_cyl3<float> & current, const int2 shift )
     bool const track = track_exit();
     part2d::tile_exit_view const exit = track ? particles -> tile_exit( *sort ) : part2d::tile_exit_view{};
 
-    auto launch = [&] ( auto ac, auto sc, auto tc ) {
+    auto launch = [&] ( auto ac, auto tc ) {
         using A = typename decltype(ac)::type;
-        constexpr auto S = decltype(sc)::value;
         constexpr int T = decltype(tc)::value;
         constexpr size_t wsize = A::planes * sizeof( typename A::word );
 
         switch (nmodes) {
         case 1: {
             size_t shm_size = 3 * J0.tile_vol * wsize;
-            gpu::block::set_shmem_size( kernel::move_deposit_0<A,S,T>, shm_size );
-            kernel::move_deposit_0<A,S,T> <<< grid, block, shm_size >>> ( 
+            gpu::block::set_shmem_size( kernel::move_deposit_0<A,T>, shm_size );
+            kernel::move_deposit_0<A,T> <<< grid, block, shm_size >>> ( 
                 particles -> view(), J0.view(),
                 dt_dx, q_max, deposit_max_np, shift, d_nmove, exit
             );
@@ -3028,8 +2752,8 @@ bool species::move( cyl_modes::tiled_cyl3<float> & current, const int2 shift )
         case 2: {
             auto & J1 = current.mode(1);
             size_t shm_size = ( 3 * J0.tile_vol + 6 * J1.tile_vol ) * wsize;
-            gpu::block::set_shmem_size( kernel::move_deposit_1<A,S,T>, shm_size );
-            kernel::move_deposit_1<A,S,T> <<< grid, block, shm_size >>> ( 
+            gpu::block::set_shmem_size( kernel::move_deposit_1<A,T>, shm_size );
+            kernel::move_deposit_1<A,T> <<< grid, block, shm_size >>> ( 
                 particles->view(), J0.view(), J1.view(), 
                 dt_dx, q_max, deposit_max_np, shift, d_nmove, exit
             );
@@ -3042,8 +2766,8 @@ bool species::move( cyl_modes::tiled_cyl3<float> & current, const int2 shift )
             for( int m = 1; m < nmodes; m++ ) {
                 auto & Jm = current.mode(m);
                 size_t shm_size = 6 * Jm.tile_vol * wsize;
-                gpu::block::set_shmem_size( kernel::deposit_m<A,S>, shm_size );
-                kernel::deposit_m<A,S> <<< grid, block, shm_size >>> ( 
+                gpu::block::set_shmem_size( kernel::deposit_m<A>, shm_size );
+                kernel::deposit_m<A> <<< grid, block, shm_size >>> ( 
                     m, particles -> view(), Jm.view(), dt_dx, q_max, deposit_max_np
                 );
                 gpu::device::check_launch_if_enabled();
@@ -3051,8 +2775,8 @@ bool species::move( cyl_modes::tiled_cyl3<float> & current, const int2 shift )
 
             // Deposit J0 current and move particles
             size_t shm_size = 3 * J0.tile_vol * wsize;
-            gpu::block::set_shmem_size( kernel::move_deposit_0<A,S,T>, shm_size );
-            kernel::move_deposit_0<A,S,T> <<< grid, block, shm_size >>> ( 
+            gpu::block::set_shmem_size( kernel::move_deposit_0<A,T>, shm_size );
+            kernel::move_deposit_0<A,T> <<< grid, block, shm_size >>> ( 
                 particles -> view(), J0.view(), dt_dx, q_max, deposit_max_np, shift, d_nmove, exit
             );
             gpu::device::check_launch_if_enabled();
@@ -3061,9 +2785,7 @@ bool species::move( cyl_modes::tiled_cyl3<float> & current, const int2 shift )
     };
 
     acc::dispatch< deposit_fixed64_bits >( deposit_type, [&] ( auto ac ) {
-        dispatch_splitter( split_type, [&] ( auto sc ) {
-            dispatch_exit_track( track ? tile_exit_mode : exit_track::off, [&] ( auto tc ) { launch( ac, sc, tc ); } );
-        });
+        dispatch_exit_track( track ? tile_exit_mode : exit_track::off, [&] ( auto tc ) { launch( ac, tc ); } );
     });
 
     return track;
@@ -3299,7 +3021,6 @@ bool species::push_move( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3
     // If number of tiles is small use multiple blocks per tile
     int tile_blocks = kernel::opt_fused_min_blocks / nlt;
     if ( tile_blocks < 1 ) tile_blocks = 1;
-    if ( move_blocks > 0 ) tile_blocks = move_blocks;
     dim3 grid( nlt, tile_blocks );
 
     auto & E0 = E.mode0(); auto & B0 = B.mode0(); auto & J0 = J.mode0();
@@ -3314,16 +3035,15 @@ bool species::push_move( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3
     bool const track = track_exit();
     part2d::tile_exit_view const exit = track ? particles -> tile_exit( *sort ) : part2d::tile_exit_view{};
 
-    auto launch_track = [&] ( auto pc, auto ac, auto sc, auto bc, auto mc, auto tc ) {
+    auto launch_track = [&] ( auto pc, auto ac, auto bc, auto mc, auto tc ) {
         constexpr auto type  = decltype(pc)::value;
         using A              = typename decltype(ac)::type;
-        constexpr auto S     = decltype(sc)::value;
         constexpr int Block  = decltype(bc)::value;
         constexpr int NM     = decltype(mc)::value;
         constexpr int T      = decltype(tc)::value;
         size_t const shm_size = fused_shm_size( NM, E0.tile_vol, J0.tile_vol, A::planes * sizeof( typename A::word ) );
-        gpu::block::set_shmem_size( kernel::push_move_deposit<type, A, S, Block, NM, T>, shm_size );
-        kernel::push_move_deposit<type, A, S, Block, NM, T> <<< grid, Block, shm_size >>> (
+        gpu::block::set_shmem_size( kernel::push_move_deposit<type, A, Block, NM, T>, shm_size );
+        kernel::push_move_deposit<type, A, Block, NM, T> <<< grid, Block, shm_size >>> (
             particles -> view(), E0.view(), B0.view(), E1v, B1v, alpha,
             J0.view(), J1v, dt_dx, q_max, deposit_max_np, shift, d_energy, d_nmove, exit
         );
@@ -3331,10 +3051,8 @@ bool species::push_move( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3
     };
 
     auto launch_modes = [&] ( auto pc, auto ac, auto bc, auto mc ) {
-        dispatch_splitter( split_type, [&] ( auto sc ) {
-            dispatch_exit_track( track ? tile_exit_mode : exit_track::off,
-                [&] ( auto tc ) { launch_track( pc, ac, sc, bc, mc, tc ); } );
-        });
+        dispatch_exit_track( track ? tile_exit_mode : exit_track::off,
+            [&] ( auto tc ) { launch_track( pc, ac, bc, mc, tc ); } );
     };
 
     // Launch the fused kernel for the pusher, accumulator, block size and
