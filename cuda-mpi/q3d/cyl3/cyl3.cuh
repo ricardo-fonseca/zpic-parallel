@@ -281,3 +281,32 @@ static_assert( detail_cyl3::layout_ok< util::complex128 > );
 static_assert( sizeof( cyl_float3 )  == sizeof( float3 )  && alignof( cyl_float3 )  == alignof( float3 ) );
 static_assert( sizeof( cyl_double3 ) == sizeof( double3 ) && alignof( cyl_double3 ) == alignof( double3 ) );
 
+// -------------------------------------------------------------------------
+// Scalar components
+//
+// Used by the tiled grid guard cell kernels (copy_to_gc(), add_from_gc() and
+// the MPI message packing), which access the data one scalar component at a
+// time so that consecutive threads access consecutive addresses (coalesced
+// access). The layout checks above guarantee that a cyl3<T> is 3 contiguous
+// T values, and util::complex<S> is 2 contiguous S values.
+// -------------------------------------------------------------------------
+
+/// @brief cyl3<float> / cyl3<double>: 3 real components
+template < class T >
+struct scalar_comp< cyl3<T> > {
+    using type = T;
+    static constexpr unsigned int n = 3;
+};
+
+/// @brief cyl3<complex64> / cyl3<complex128>: 6 real components (re, im)
+template < class S >
+struct scalar_comp< cyl3< util::complex<S> > > {
+    using type = S;
+    static constexpr unsigned int n = 6;
+};
+
+static_assert( sizeof( cyl_float3 )   == scalar_comp< cyl_float3   >::n * sizeof( scalar_comp< cyl_float3   >::type ) );
+static_assert( sizeof( cyl_double3 )  == scalar_comp< cyl_double3  >::n * sizeof( scalar_comp< cyl_double3  >::type ) );
+static_assert( sizeof( cyl_cfloat3 )  == scalar_comp< cyl_cfloat3  >::n * sizeof( scalar_comp< cyl_cfloat3  >::type ) );
+static_assert( sizeof( cyl_cdouble3 ) == scalar_comp< cyl_cdouble3 >::n * sizeof( scalar_comp< cyl_cdouble3 >::type ) );
+
