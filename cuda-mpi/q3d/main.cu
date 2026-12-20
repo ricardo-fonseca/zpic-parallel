@@ -50,8 +50,6 @@ struct run_options {
 
     /// @brief Fused push / move / deposit kernel block size (0 - default)
     int push_block = 0;
-    /// @brief Use the fused push / move / deposit kernel (if possible)
-    bool fused = true;
     /// @brief Tracking of the particles leaving their tiles in the move kernels
     q3d::species::exit_track track = q3d::species::default_exit_track;
     /// @brief Implementation of the current filter along z
@@ -63,7 +61,6 @@ struct run_options {
     void set_deposit( q3d::species & sp ) const {
         sp.deposit_type = deposit;
         sp.push_block   = push_block;
-        sp.fused_push   = fused;
         sp.tile_exit_mode = track;
     }
 
@@ -208,8 +205,7 @@ void print_info( char const * name, q3d::simulation & sim, int const nmodes, uin
     std::cout << "dt               : " << dt << '\n';
     std::cout << "Deposit          : " << deposit_name( opt.deposit ) << '\n';
     std::cout << "Push / move      : ";
-    if ( ! opt.fused ) std::cout << "push + move kernels\n";
-    else if ( nmodes > 2 ) std::cout << "push + move kernels (nmodes > 2)\n";
+    if ( nmodes > 2 ) std::cout << "push + move kernels (nmodes > 2)\n";
     else std::cout << "fused kernel, block " << ( ( opt.push_block > 0 ) ? opt.push_block :
         q3d::species::opt_push_block( opt.deposit ) ) << " (if it fits in shared memory)\n";
     std::cout << "Tile exit        : ";
@@ -426,8 +422,7 @@ void cli_help( char * argv0 ) {
     std::cerr << "                  or 'float' (float atomics), see species::deposit\n";
     std::cerr << "  -k <block>      Fused push / move / deposit kernel (1 or 2 modes) block size:\n";
     std::cerr << "                  128, 256, 384 or 512 (default " << q3d::species::opt_push_block( q3d::species::deposit::fixed64 )
-              << " for fixed64, " << q3d::species::opt_push_block( q3d::species::deposit::fp32 ) << " for float), or 'split'\n";
-    std::cerr << "                  to use separate push and move kernels\n";
+              << " for fixed64, " << q3d::species::opt_push_block( q3d::species::deposit::fp32 ) << " for float)\n";
     std::cerr << "  -x <mode>       Tracking of the particles leaving their tiles in the move\n";
     std::cerr << "                  kernels: 'off' (default, the sort uses bnd_check()), 'loop' (inside the\n";
     std::cerr << "                  particle loop) or 'after' (after the particle loop)\n";
@@ -509,12 +504,9 @@ int main( int argc, char *argv[] ) {
             else ok = false;
             break;
         case 'k':
-            if ( std::string( optarg ) == "split" ) opt.fused = false;
-            else {
-                opt.push_block = std::atoi( optarg );
-                if ( opt.push_block != 128 && opt.push_block != 256 &&
-                     opt.push_block != 384 && opt.push_block != 512 ) ok = false;
-            }
+            opt.push_block = std::atoi( optarg );
+            if ( opt.push_block != 128 && opt.push_block != 256 &&
+                 opt.push_block != 384 && opt.push_block != 512 ) ok = false;
             break;
         case 'm':
             if ( std::string( optarg ) == "float" ) opt.deposit = q3d::species::deposit::fp32;

@@ -289,8 +289,11 @@ public:
 
     /**
      * @brief Use the fused push / move / deposit kernel in push_move()
-     *        (default), if possible (see use_fused()); otherwise use the
-     *        separate push() and move() kernels
+     *        (default), if possible (see use_fused()): 1 or 2 modes, and
+     *        enough shared memory. Otherwise, or if false, push_move() uses
+     *        the general kernels for any number of modes, push() (push_n)
+     *        and move() (deposit_m for the modes m > 0, move_deposit_0);
+     *        false is used by the tests to check them with 1 or 2 modes.
      */
     bool fused_push;
 
@@ -311,7 +314,8 @@ public:
      * @note Tracking gives no gain in the LWFA benchmark (2 modes, 2048 x 256
      *       cells, 16 x 16 tiles, A100), GPart/s, off / loop / after:
      *       - fixed64, fused:        4.44 / 4.33 / 4.34
-     *       - fixed64, push + move:  4.45 / 4.31 / 4.44
+     *       - fixed64, push + move:  4.45 / 4.31 / 4.44 (1 / 2 mode push +
+     *                                move kernels, since removed)
      *       - fp32, fused:           3.57 / 3.63 / 3.58
      *       - fp32, push + move:     3.42 / 3.43 / 3.39
      */
@@ -335,8 +339,9 @@ public:
      *        per accumulator type
      *
      * @note LWFA benchmark on an A100 (2 modes, 2048 x 256 cells, 16 x 16
-     *       tiles, Euler pusher), block size 128 / 256 / 384 / 512, and
-     *       separate push + move kernels:
+     *       tiles, Euler pusher), block size 128 / 256 / 384 / 512, and the
+     *       separate 1 / 2 mode push + move kernels (since removed, the
+     *       fused kernel is faster):
      *       - fixed64, 256 / 384 / 512: 4.88 / 5.39 / 5.43 GPart/s, push +
      *         move 5.01 (32 / 92 bytes of spills at 384 / 512)
      *       - earlier, with a case by case trajectory split (see

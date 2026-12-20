@@ -1349,8 +1349,8 @@ int test_push() {
  *          host move using the new momenta (see check_move()). Covers 1 and
  *          2 modes (fused kernel), both pushers and accumulators, all block
  *          sizes, small fixed64 sets, the cell index shift (moving window),
- *          and the fallback to push() + move() (fused_push = false and 3
- *          modes). Also checks use_fused(): 2
+ *          and the fallback to push() + move() (general kernels,
+ *          fused_push = false and 3 modes). Also checks use_fused(): 2
  *          modes with 32 x 32 tiles do not fit in shared memory with fixed64
  *          (177 kB) but do with fp32 (133 kB).
  */
@@ -1591,8 +1591,9 @@ void permute_tiles( cyl_part::particles & part, std::mt19937 & gen ) {
  *          After a few iterations (species::advance( emf, current ), the
  *          fields are not advanced) the particles
  *          of each tile must be the same (in any order) and inside their
- *          tile. 1 mode (fused kernel), 2 modes (fused, and push + move with
- *          move_deposit_1) and 3 modes (deposit_m + move_deposit_0), fixed64
+ *          tile. 1 mode (fused kernel), 2 modes (fused, and push + move
+ *          with the general kernels) and 3 modes (deposit_m +
+ *          move_deposit_0), fixed64
  *          and fp32. Also checks that track_exit() is false with a
  *          reflecting boundary.
  */

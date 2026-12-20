@@ -18,14 +18,9 @@ int constexpr opt_move_block = 1024;
 /// @brief Optimal minimum number of blocks for move kernels
 int constexpr opt_move_min_blocks = 1024;
 
-/// @brief Optimal block size for push kernel (mode 0)
-int constexpr opt_push_0_block = 512;
-
-/// @brief Optimal block size for push kernel (mode 0)
-int constexpr opt_push_0_min_blocks = 1024;
-
 /**
- * Streamed push (push_n, used for nmodes > 2).
+ * Streamed push (push_n, used when the fused push / move / deposit kernel
+ * is not used, see species::use_fused()).
  */
 
 /// @brief Block size for the streamed push kernel
@@ -1362,145 +1357,6 @@ void move_deposit_0(
 }
 
 /**
- * @brief Kernel for moving particles and depositing current (modes 0 and 1)
- * 
- * @note Launch with grid( local tiles, blocks_per_tile ), see
- *       move_deposit_0(). Requires ( 3 * current_m0.tile_vol + 6 *
- *       current_m1.tile_vol ) * A::planes * sizeof( A::word ) bytes of
- *       dynamic shared memory.
- * 
- * @tparam A                Shared memory accumulator type (see acc::)
- * @tparam Track            Track particles leaving their tiles (0, 1 or 2,
- *                          see move_deposit_0())
- * @param part              Particle data
- * @param current_m0        Electric current, mode 0
- * @param current_m1        Electric current, mode 1
- * @param dt_dx             Ratio between time step and cell size (z/r)
- * @param q_max             Maximum particle charge (|q| <= q_max)
- * @param max_np            Maximum number of particles per set (A::sets only)
- * @param shift             Cell shift
- * @param d_nmove           (out) Number of particles pushed (for performance metrics)
- * @param exit              (in/out) Tracking data for the particles leaving
- *                          their tiles, ignored if `Track` is 0
- */
-template< class A, int Track >
-__global__ __launch_bounds__(opt_move_block) 
-void move_deposit_1(
-    cyl_part::particles_view const part,
-    grid::tiled_cyl3_view<float> current_m0, 
-    grid::tiled_cyl3_view< complex_t > current_m1, 
-    float2 const dt_dx, float const q_max, int const max_np, const int2 shift,
-    unsigned long long * const __restrict__ d_nmove,
-    part2d::tile_exit_view const exit
-) {
-    const int tile_id   = blockIdx.x;
-    const int tile_np   = part.tile_np[ tile_id ];
-
-    // Select subset of particles to move (if gridDim.y > 1)
-    // We are using multiple blocks per tile (blockIdx.y)
-    const int set_size = roundup<gpu::warp_size>(( tile_np + gridDim.y - 1 ) / gridDim.y);
-    const int begin = blockIdx.y * set_size;
-
-    // If the block does not have any particles to process return
-    if ( begin >= tile_np ) return;
-    const int end   = ( begin + set_size < tile_np ) ? begin + set_size : tile_np;
-
-    using word = typename A::word;
-
-    /// @brief [shared] Local copy of current density, mode 0 (3 values per
-    /// node, A::planes planes of `plane0` words) followed by mode 1 (6 values
-    /// per node, A::planes planes of `plane1` words)
-    int const plane0 = 3 * current_m0.tile_vol;
-    int const plane1 = 6 * current_m1.tile_vol;
-    word * __restrict__ const buf0 = gpu::block::shared_mem< word >();
-    word * __restrict__ const buf1 = & buf0[ plane0 * A::planes ];
-
-    word * __restrict__ const J0 = & buf0[ 3 * current_m0.inner_offset ];
-    word * __restrict__ const J1 = & buf1[ 6 * current_m1.inner_offset ];
-    const int jstride = current_m0.tile_ystride();
-
-    // Accumulator units: values are stored in units of `unit`, and particles
-    // add ( q / q_max ) qs * (displacement, weights)
-    float unit, qs;
-    A::units( q_max, unit, qs );
-    float const qscale = qs / q_max;
-    const int set_np = A::sets ? max_np : end - begin;
-
-    const int part_offset  = part.tile_offset[ tile_id ];
-    auto * __restrict__ ix = &part.ix[ part_offset ];
-    auto * __restrict__ x  = &part.x[ part_offset ];
-    auto * __restrict__ u  = &part.u[ part_offset ];
-    auto * __restrict__ th = &part.th[ part_offset ];
-    auto * __restrict__ q  = &part.q[ part_offset ];
-
-    const int ir0 = ( part.local_tile_start.y + tile_id / part.local_ntiles.x ) * part.tile_dims.y;
-
-    float * __restrict__ const dev_J0 = reinterpret_cast< float * > ( current_m0.tile_buffer( tile_id ) );
-    float * __restrict__ const dev_J1 = reinterpret_cast< float * > ( current_m1.tile_buffer( tile_id ) );
-
-    // Particles leaving the tile (if tracked inside the particle loop)
-    std::conditional_t< Track == 1, part2d::tile_exit, no_tile_exit > tracker( exit, tile_id );
-
-    // Process particles in sets of at most set_np particles
-    for( int set_begin = begin; set_begin < end; set_begin += set_np ) {
-        const int set_end = ( set_begin + set_np < end ) ? set_begin + set_np : end;
-
-        // Zero local buffers (contiguous)
-        gpu::block::zero( buf0, ( plane0 + plane1 ) * A::planes );
-        gpu::block::sync();
-
-        // Move particles and deposit current
-        for( int i = set_begin + gpu::block::thread_rank(); i < set_end; i += gpu::block::num_threads() ) {
-            int2   const ix0 = ix[i];
-            float2 const x0  = x[i];
-
-            float const pq = q[i] * qscale;
-
-            cyl_path p;
-            get_path( ir0, dt_dx, u[i], ix0, x0, th[i], p );
-
-            // Modes 0 and 1 of each segment
-            for_each_segment( ix0, x0, p,
-                [&]( int2 const sc, float2 const sx0, float2 const sx1, float2 const st0, float2 const st1 ) {
-                    dep_current_seg_0<A>( sc, sx0, sx1, st0, st1, pq, J0, plane0, jstride );
-                    dep_current_seg<A>( 1, sc, sx0, sx1, st0, st1, pq, J1, plane1, jstride );
-                } );
-
-            tracker.check( i, store_pos( p, ix0, x0, shift, ix[i], x[i], th[i] ) );
-        }
-
-        gpu::block::sync();
-
-        // Add current to global buffers using coalesced access
-        acc::store<A>( buf0, plane0, plane0, dev_J0, unit );
-        acc::store<A>( buf1, plane1, plane1, dev_J1, unit );
-
-        // Make sure all threads are done with the shared memory buffers
-        // before they are zeroed for the next set
-        gpu::block::sync();
-    }
-
-    // Add the number of particles leaving the tile to the sort data
-    tracker.finish( end - begin );
-
-    // Track the particles leaving the tile after the particle loop (the new
-    // cell indices were written by this block, and are visible after the
-    // block synchronization at the end of the set loop)
-    if constexpr ( Track == 2 ) {
-        part2d::tile_exit after( exit, tile_id );
-        for( int i = begin + gpu::block::thread_rank(); i < end; i += gpu::block::num_threads() )
-            after.check( i, ix[i] );
-        after.finish( end - begin );
-    }
-
-    if ( gpu::block::thread_rank() == 0 && blockIdx.y == 0 ) {
-        // Update total particle pushes counter (for performance metrics)
-        unsigned long long np64 = tile_np;
-        gpu::device::atomic_fetch_add( d_nmove, np64 );
-    }
-}
-
-/**
  * @brief Deposit the current of a single mode m > 0 (particles are not moved)
  * 
  * @note Called once per mode, before move_deposit_0() moves the particles
@@ -1594,230 +1450,6 @@ void deposit_m(
         // Make sure all threads are done with the shared memory buffer
         // before it is zeroed for the next set
         gpu::block::sync();
-    }
-}
-
-/**
- * @brief Kernel for accelerating particles
- * 
- * @tparam type         Template variable to choose pusher type. Must be
- *                      species::boris or species::euler
- * @param part          Particle data
- * @param E_buffer      E-field buffer
- * @param B_buffer      B-field buffer
- * @param ext_nx        External E/B tile size (includes guard cells)
- * @param field_offset  Offset to cell 0,0 in E/B field buffers
- * @param alpha         Pusher alpha parameter ( 0.5 * dt / m_q )
- * @param d_energy      (out) Total time-centered particle energy
- */
-template < species::pusher type >
-__global__ __launch_bounds__(opt_push_0_block)
-void push_0 ( 
-    cyl_part::particles_view part,
-    grid::tiled_cyl3_view<float> E_grid, grid::tiled_cyl3_view<float> B_grid, 
-    float const alpha, double * __restrict__ d_energy )
-{
-    const uint2 tile_idx = { blockIdx.x, blockIdx.y };
-    const int tile_id   = tile_idx.y * part.local_ntiles.x + tile_idx.x;
-    const int tile_np   = part.tile_np[ tile_id ];
-
-   // Select subset of particles to move (if gridDim.z > 1)
-    // We are using multiple blocks per tile (blockIdx.z)
-    const int set_size = roundup<gpu::warp_size>(( tile_np + gridDim.z - 1 ) / gridDim.z);
-    const int begin = blockIdx.z * set_size;
-
-    // If the block does not have any particles to process return
-    if ( begin >= tile_np ) return;
-    const int end   = ( begin + set_size < tile_np ) ? begin + set_size : tile_np;
-
-    // Copy E and B into shared memory (mode 0)
-    gpu::block::shared_buffer shm;
-    auto * __restrict__ E_local_m0 = shm.get<cyl3<float>>( E_grid.tile_vol );
-    auto * __restrict__ B_local_m0 = shm.get<cyl3<float>>( B_grid.tile_vol );
-
-    gpu::block::memcpy( E_local_m0, E_grid.tile_buffer( tile_id ), E_grid.tile_vol );
-    gpu::block::memcpy( B_local_m0, B_grid.tile_buffer( tile_id ), B_grid.tile_vol );
-    
-    auto const * const __restrict__ E_m0 = & E_local_m0[ E_grid.inner_offset ];
-    auto const * const __restrict__ B_m0 = & B_local_m0[ B_grid.inner_offset ];
-
-    // Push particles
-    const int part_offset  = part.tile_offset[ tile_id ];
-    auto * __restrict__ ix = &part.ix[ part_offset ];
-    auto * __restrict__ x  = &part.x[ part_offset ];
-    auto * __restrict__ u  = &part.u[ part_offset ];
-    auto * __restrict__ th = &part.th[ part_offset ];
-    auto * __restrict__ q  = &part.q[ part_offset ];
-
-    double energy = 0;
-    const int jstride = E_grid.tile_ystride();
-
-    gpu::block::sync();
-
-    // Push particles
-    for( auto i = begin + gpu::block::thread_rank(); i < end; i+= gpu::block::num_threads() ) {
-
-        // Interpolate field
-        cyl3<float> e, b;
-        interpolate_fld( E_m0, B_m0, jstride, ix[i], x[i], e, b );
-
-        // Convert to cartesian components
-        auto cos_th = th[i].x;
-        auto sin_th = th[i].y;
-        
-        float3 cart_e = make_float3(
-            fma( e.r, cos_th, - e.th * sin_th ),
-            fma( e.r, sin_th, + e.th * cos_th ),
-            e.z
-        );
-
-        float3 cart_b = make_float3(
-            fma( b.r, cos_th, - b.th * sin_th ),
-            fma( b.r, sin_th, + b.th * cos_th ),
-            b.z
-        );
-        
-        // Advance momentum
-        float3 pu = u[i];
-
-        /// @brief Particle kinetic energy (γ - 1), time centered
-        double ekin = 0;
-        if constexpr ( type == species::pusher::boris ) u[i] = dudt_boris( alpha, cart_e, cart_b, pu, ekin );
-        if constexpr ( type == species::pusher::euler ) u[i] = dudt_boris_euler( alpha, cart_e, cart_b, pu, ekin );
-
-        // Particles have different weights (charge q ∝ r)
-        energy += q[i] * ekin;
-    }
-
-    // Add up energy from all threads
-    energy = gpu::warp::reduce_add( energy );
-    if ( gpu::warp::thread_rank() == 0 ) { 
-        gpu::device::atomic_fetch_add( d_energy, energy );
-    }
-}
-
-
-/**
- * @brief Advance particle velocities (modes 0 and 1)
- * 
- * @tparam type 
- * @param tile_idx      Tile index
- * @param part          Particle data
- * @param d_E           E-field grid (global)
- * @param d_B           B-field grid (global)
- * @param field_offset  Offset to position [0,0] of field grids
- * @param ext_nx        Field grid size (external)
- * @param alpha         Normalization parameter
- * @param d_energy      Total particle energy (if using OpenMP this must be a reduction variable)
- */
-template < species::pusher type >
-__global__ __launch_bounds__(opt_push_0_block)
-void  push_1 ( 
-    cyl_part::particles_view part,
-    grid::tiled_cyl3_view<float> E_grid_m0, grid::tiled_cyl3_view<float> B_grid_m0,
-    grid::tiled_cyl3_view<complex_t> E_grid_m1, grid::tiled_cyl3_view<complex_t> B_grid_m1, 
-    float const alpha, double * const __restrict__ d_energy )
-{
-    const uint2 tile_idx = { blockIdx.x, blockIdx.y };
-    const int tile_id   = tile_idx.y * part.local_ntiles.x + tile_idx.x;
-    const int tile_np   = part.tile_np[ tile_id ];
-
-   // Select subset of particles to move (if gridDim.z > 1)
-    // We are using multiple blocks per tile (blockIdx.z)
-    const int set_size = roundup<gpu::warp_size>(( tile_np + gridDim.z - 1 ) / gridDim.z);
-    const int begin = blockIdx.z * set_size;
-
-    // If the block does not have any particles to process return
-    if ( begin >= tile_np ) return;
-    const int end   = ( begin + set_size < tile_np ) ? begin + set_size : tile_np;
-
-    /// @brief Shared memory block
-    gpu::block::shared_buffer shm;
-
-    // Copy E and B into shared memory (mode 0)
-    auto * __restrict__ E_local_m0 = shm.get< cyl3<float> >( E_grid_m0.tile_vol );
-    auto * __restrict__ B_local_m0 = shm.get< cyl3<float> >( B_grid_m0.tile_vol );
-
-    gpu::block::memcpy( E_local_m0, E_grid_m0.tile_buffer(tile_id), E_grid_m0.tile_vol );
-    gpu::block::memcpy( B_local_m0, B_grid_m0.tile_buffer(tile_id), B_grid_m0.tile_vol );
-
-    auto const * const __restrict__ E_m0 = & E_local_m0[ E_grid_m0.inner_offset ];
-    auto const * const __restrict__ B_m0 = & B_local_m0[ B_grid_m0.inner_offset ];
-
-    // Copy E and B into shared memory (mode 1)
-    auto * __restrict__ E_local_m1 = shm.get< cyl3<complex_t> >( E_grid_m1.tile_vol );
-    auto * __restrict__ B_local_m1 = shm.get< cyl3<complex_t> >( B_grid_m1.tile_vol );
-
-    gpu::block::memcpy( E_local_m1, E_grid_m1.tile_buffer(tile_id), E_grid_m1.tile_vol );
-    gpu::block::memcpy( B_local_m1, B_grid_m1.tile_buffer(tile_id), B_grid_m1.tile_vol );
-
-    auto const * const __restrict__ E_m1 = & E_local_m1[ E_grid_m1.inner_offset ];
-    auto const * const __restrict__ B_m1 = & B_local_m1[ B_grid_m1.inner_offset ];
-
-    // Push particles
-    const int part_offset  = part.tile_offset[ tile_id ];
-    auto * __restrict__ ix = &part.ix[ part_offset ];
-    auto * __restrict__ x  = &part.x[ part_offset ];
-    auto * __restrict__ u  = &part.u[ part_offset ];
-    auto * __restrict__ th = &part.th[ part_offset ];
-    auto * __restrict__ q  = &part.q[ part_offset ];
-
-    double energy = 0;
-    const int jstride = E_grid_m0.tile_ystride();
-
-    gpu::block::sync();
-
-    for( auto i = begin + gpu::block::thread_rank(); i < end; i+= gpu::block::num_threads() ) {
-
-        // Interpolate field
-        cyl3<float> e, b;
-        interpolate_fld( E_m0, B_m0, jstride, ix[i], x[i], e, b );
-
-        // Interpolate field - mode 1
-        cyl3<complex_t> e1, b1;
-        interpolate_fld( E_m1, B_m1, jstride, ix[i], x[i], e1, b1 );
-
-        // Get full field
-        const auto cos_th = th[i].x;
-        const auto sin_th = th[i].y;
-
-        e.z += fma( cos_th, e1.z.real( ), -sin_th * e1.z.imag( ) );
-        e.r += fma( cos_th, e1.r.real( ), -sin_th * e1.r.imag( ) );
-        e.th += fma( cos_th, e1.th.real( ), -sin_th * e1.th.imag( ) );
-
-        b.z += fma( cos_th, b1.z.real( ), -sin_th * b1.z.imag( ) );
-        b.r += fma( cos_th, b1.r.real( ), -sin_th * b1.r.imag( ) );
-        b.th += fma( cos_th, b1.th.real( ), -sin_th * b1.th.imag( ) );
-
-        // Convert to cartesian components       
-        float3 cart_e = make_float3(
-            fma( e.r, cos_th, - e.th * sin_th ),
-            fma( e.r, sin_th, + e.th * cos_th ),
-            e.z
-        );
-
-        float3 cart_b = make_float3(
-            fma( b.r, cos_th, - b.th * sin_th ),
-            fma( b.r, sin_th, + b.th * cos_th ),
-            b.z
-        );
-        
-        // Advance momentum
-        float3 pu = u[i];
-
-        /// @brief Particle kinetic energy (γ - 1), time centered
-        double ekin = 0;
-        if constexpr ( type == species::pusher::boris ) u[i] = dudt_boris( alpha, cart_e, cart_b, pu, ekin );
-        if constexpr ( type == species::pusher::euler ) u[i] = dudt_boris_euler( alpha, cart_e, cart_b, pu, ekin );
-
-        // Particles have different weights (charge q ∝ r)
-        energy += q[i] * ekin;
-    }
-
-    // Add up energy from all threads
-    energy = gpu::warp::reduce_add( energy );
-    if ( gpu::warp::thread_rank() == 0 ) { 
-        gpu::device::atomic_fetch_add( d_energy, energy );
     }
 }
 
@@ -1976,7 +1608,7 @@ void push_n (
                         if ( f == 0 ) interpolate_e( &fld_c[ inner ], jstride, pix[p], px[p], v );
                         else          interpolate_b( &fld_c[ inner ], jstride, pix[p], px[p], v );
 
-                        // Re( F_m exp( i m θ ) ), same form as push_1 for m = 1
+                        // Re( F_m exp( i m θ ) ), same form as get_cart_fld() for m = 1
                         const float c = em[p].real();
                         const float s = em[p].imag();
                         auto & acc = ( f == 0 ) ? e[p] : b[p];
@@ -2737,30 +2369,7 @@ bool species::move( cyl_modes::tiled_cyl3<float> & current, const int2 shift )
         constexpr int T = decltype(tc)::value;
         constexpr size_t wsize = A::planes * sizeof( typename A::word );
 
-        switch (nmodes) {
-        case 1: {
-            size_t shm_size = 3 * J0.tile_vol * wsize;
-            gpu::block::set_shmem_size( kernel::move_deposit_0<A,T>, shm_size );
-            kernel::move_deposit_0<A,T> <<< grid, block, shm_size >>> ( 
-                particles -> view(), J0.view(),
-                dt_dx, q_max, deposit_max_np, shift, d_nmove, exit
-            );
-            gpu::device::check_launch_if_enabled();
-        } break;
-
-        // Optimized verion for nmodes = 2
-        case 2: {
-            auto & J1 = current.mode(1);
-            size_t shm_size = ( 3 * J0.tile_vol + 6 * J1.tile_vol ) * wsize;
-            gpu::block::set_shmem_size( kernel::move_deposit_1<A,T>, shm_size );
-            kernel::move_deposit_1<A,T> <<< grid, block, shm_size >>> ( 
-                particles->view(), J0.view(), J1.view(), 
-                dt_dx, q_max, deposit_max_np, shift, d_nmove, exit
-            );
-            gpu::device::check_launch_if_enabled();
-        } break;
-
-        default: {
+        {
             // Deposit the current of modes m > 0, one mode per kernel launch
             // (the shared memory buffer holds a single mode)
             for( int m = 1; m < nmodes; m++ ) {
@@ -2780,7 +2389,6 @@ bool species::move( cyl_modes::tiled_cyl3<float> & current, const int2 shift )
                 particles -> view(), J0.view(), dt_dx, q_max, deposit_max_np, shift, d_nmove, exit
             );
             gpu::device::check_launch_if_enabled();
-        } break;
         }
     };
 
@@ -2832,47 +2440,12 @@ void species::push( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3<floa
 
     auto & E0 = E.mode0();
     auto & B0 = B.mode0();
-    size_t shm_size = 2 * ( E0.tile_vol * sizeof(cyl3<float>) );
 
-    // Launch the push kernels for the selected pusher type
+    // Launch the push kernel for the selected pusher type
     auto launch = [&]( auto type_c ) {
         constexpr species::pusher type = decltype( type_c )::value;
 
-        switch (nmodes) {
-        case 1: {
-            int tile_blocks = opt_push_0_min_blocks / ( ntiles.x * ntiles.y );
-            if ( tile_blocks < 1 ) tile_blocks = 1;
-            dim3 grid( ntiles.x, ntiles.y, tile_blocks );
-            dim3 block( opt_push_0_block );
-
-            gpu::block::set_shmem_size( kernel::push_0 <type>, shm_size );
-            kernel::push_0 <type> <<< grid, block, shm_size >>> ( 
-                particles -> view(), E0.view(), B0.view(), alpha,
-                d_energy
-            );
-        } break;
-
-        case 2: {
-            int tile_blocks = opt_push_0_min_blocks / ( ntiles.x * ntiles.y );
-            if ( tile_blocks < 1 ) tile_blocks = 1;
-            dim3 grid( ntiles.x, ntiles.y, tile_blocks );
-            dim3 block( opt_push_0_block );
-
-            auto & E1 = E.mode(1);
-            auto & B1 = B.mode(1);
-
-            // Add shared memory size for mode 1 fields
-            shm_size += 2 * ( E1.tile_vol * sizeof(cyl3<complex_t>) );
-
-            gpu::block::set_shmem_size( kernel::push_1 <type>, shm_size );
-            kernel::push_1 <type> <<< grid, block, shm_size >>> ( 
-                particles -> view(), E0.view(), B0.view(),
-                E1.view(), B1.view(),alpha, d_energy
-            );
-        } break;
-
-
-        default: {
+        {
             // Streamed push: fields go through a single shared memory buffer
             // holding one (complex) field of one mode
             kernel::mode_fields fm{};
@@ -2896,7 +2469,6 @@ void species::push( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3<floa
                 particles -> view(), E0.view(), B0.view(),
                 fm, nmodes, alpha, d_energy
             );
-        } break;
         }
     };
 
@@ -2978,8 +2550,9 @@ bool species::use_fused( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3
  * @brief Advance particle momenta, move particles, deposit current and
  *        (optionally) shift particle cell indices
  *
- * @note Uses a single (fused) kernel if use_fused() is true, otherwise
- *       calls push() and move()
+ * @note Uses a single (fused) kernel if use_fused() is true (1 or 2 modes),
+ *       otherwise calls push() and move() (general kernels, any number of
+ *       modes)
  * @note Current is accumulated on existing data, and deposited using the
  *       unshifted cell indices. The particle energy (time centered) is
  *       computed in the push.
