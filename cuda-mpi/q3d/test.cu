@@ -174,37 +174,79 @@ inline double sq( float const v ) { return (double) v * v; }
 inline double sq( util::complex<float> const v ) { return (double) v.real() * v.real() + (double) v.imag() * v.imag(); }
 
 /**
- * @brief Host field energy of one mode (local values) from the gathered
- *        fields, using the same staggering / volume weights as
- *        emf::get_energy()
+ * @brief Conducting walls of the global box (for host_mode_energy())
+ */
+struct host_walls {
+    bool z_lower, z_upper, r_upper;
+};
+
+/**
+ * @brief Host field energy of one mode (local values), computed from the
+ *        tile buffers (including guard cells) and the control volume of each
+ *        field node clipped to the box
  *
- * @note E_z, E_θ and B_r are at r = ( j - 1/2 ) Δr, E_r, B_θ and B_z at
- *       r = j Δr (j global row); row j = 0 is not included
+ * @details Node positions (cell units, global indices i, J):
+ *          - z: E_r, E_θ, B_z at z = i, E_z, B_r, B_θ at z = i + 1/2
+ *          - r: E_r, B_θ, B_z at r = J, E_z, E_θ, B_r at r = J - 1/2
+ *          The control volume of each node extends 1/2 cell to each side.
+ *          With conducting walls the box is 0 < z < N_z (wall nodes i = 0 and
+ *          i = N_z) and r < R = N_r - 1/2 (wall node J = N_r), and the
+ *          control volumes are clipped to the box. Without walls only the
+ *          nodes i < N_z / J < N_r are used, unclipped. Row J = 0 (axis) is
+ *          not included.
  */
 template< class T, class V >
-double host_mode_energy( V const & Eg, V const & Bg, int const m, float2 const dx ) {
-    uint2 const L  = Eg.get_local_dims();
-    uint2 const l0 = Eg.get_local_tile_start() * Eg.tile_dims;
-    size_t const n = (size_t) L.x * L.y;
-    T * dE = gpu::device::malloc<T>( n );
-    T * dB = gpu::device::malloc<T>( n );
-    Eg.gather( dE );
-    Bg.gather( dB );
+double host_mode_energy( V const & Eg, V const & Bg, int const m, float2 const dx,
+    uint2 const gdims, host_walls const walls ) {
+
+    uint2 const lnt   = Eg.get_local_ntiles();
+    uint2 const tdims = Eg.tile_dims;
+    uint2 const t0    = Eg.get_local_tile_start();
+    size_t const n    = Eg.tile_vol * lnt.x * lnt.y;
+
     std::vector<T> E( n ), B( n );
-    gpu::device::memcpy_tohost( E.data(), dE, n );
-    gpu::device::memcpy_tohost( B.data(), dB, n );
-    gpu::device::free( dE ); gpu::device::free( dB );
+    gpu::device::memcpy_tohost( E.data(), Eg.buffer(), n );
+    gpu::device::memcpy_tohost( B.data(), Bg.buffer(), n );
+
+    // Clipped interval lengths (z) and annulus volumes / ( 2π Δr ) (r)
+    double const zmin = 0, zmax = gdims.x;
+    double const R = gdims.y - 0.5;
+    auto wz = [&]( double z ) {
+        double const z1 = walls.z_lower ? std::max( z - 0.5, zmin ) : z - 0.5;
+        double const z2 = walls.z_upper ? std::min( z + 0.5, zmax ) : z + 0.5;
+        return std::max( z2 - z1, 0.0 );
+    };
+    auto wr = [&]( double r ) {
+        double const r1 = std::max( r - 0.5, 0.0 );
+        double const r2 = walls.r_upper ? std::min( r + 0.5, R ) : r + 0.5;
+        return ( r2 > r1 ) ? 0.5 * ( r2 * r2 - r1 * r1 ) * dx.y : 0.0;
+    };
+
+    // Global node ranges
+    int const imax = walls.z_upper ? gdims.x : gdims.x - 1;
+    int const jmax = walls.r_upper ? gdims.y : gdims.y - 1;
 
     double ene = 0;
-    for( unsigned j = 0; j < L.y; j++ ) {
-        int const J = l0.y + j;
-        if ( J == 0 ) continue;
-        double const rc = J * (double) dx.y, rm = ( J - 0.5 ) * dx.y;
-        for( unsigned i = 0; i < L.x; i++ ) {
-            auto const & e = E[ j * L.x + i ];
-            auto const & b = B[ j * L.x + i ];
-            ene += rc * sq( e.r ) + rm * sq( e.th ) + rm * sq( e.z ) +
-                   rm * sq( b.r ) + rc * sq( b.th ) + rc * sq( b.z );
+    for( unsigned ty = 0; ty < lnt.y; ty++ ) {
+        for( unsigned tx = 0; tx < lnt.x; tx++ ) {
+            size_t const off = ( ty * lnt.x + tx ) * Eg.tile_vol + Eg.inner_offset;
+            // Tile cells plus the first upper guard cell
+            for( int j = 0; j <= (int) tdims.y; j++ ) {
+                int const J = ( t0.y + ty ) * tdims.y + j;
+                // Each global node is used once (from the tile that holds it)
+                if ( J == 0 || J > jmax || ( j == (int) tdims.y && J < (int) gdims.y ) ) continue;
+                for( int i = 0; i <= (int) tdims.x; i++ ) {
+                    int const I = ( t0.x + tx ) * tdims.x + i;
+                    if ( I > imax || ( i == (int) tdims.x && I < (int) gdims.x ) ) continue;
+                    auto const & e = E[ off + j * Eg.tile_ext_dims.x + i ];
+                    auto const & b = B[ off + j * Eg.tile_ext_dims.x + i ];
+                    // z = I (E_r, E_θ, B_z) / I + 1/2; r = J (E_r, B_θ, B_z) / J - 1/2
+                    double const zn = wz( I ), zc = wz( I + 0.5 );
+                    double const rc = wr( J ), rm = wr( J - 0.5 );
+                    ene += zn * rc * sq( e.r ) + zn * rm * sq( e.th ) + zc * rm * sq( e.z ) +
+                           zc * rm * sq( b.r ) + zc * rc * sq( b.th ) + zn * rc * sq( b.z );
+                }
+            }
         }
     }
     return ene * dx.x * dx.y * M_PI * ( ( m == 0 ) ? 1.0 : 0.5 );
@@ -657,29 +699,28 @@ int test_q_max() {
  * @brief Tests the energy diagnostic (simulation::advance( true ),
  *        simulation::get_energy())
  *
- * @details Cold electron plasma oscillation along z (periodic z, pec wall /
- *          reflecting particles at the upper r boundary), 2 cylindrical
- *          modes, with an initial velocity perturbation
+ * @details Cold electron plasma oscillation along z (reflecting particles at
+ *          the upper r boundary), 2 cylindrical modes, with an initial
+ *          velocity perturbation
  *
  *              u_z = A sin( 2 π z / L_z ) ( 1 + 0.5 ( r / R ) cos θ )
  *
  *          so that both modes 0 and 1 have field energy. The energy
- *          diagnostic is computed on every iteration. Checks:
+ *          diagnostic is computed on every iteration. Runs with a pec / pmc
+ *          upper r wall and periodic z or pec / pmc z walls (reflecting
+ *          particles). Checks:
  *          - the field energy reported by simulation::get_energy() (per mode)
  *            is the global field energy before the advance, as returned by
  *            emf::get_energy(), and the latter matches the energy computed
- *            on the host from the gathered fields
+ *            on the host from the tile buffers (wall nodes included)
  *          - the total energy is conserved, and much better than with the
  *            field energy taken after the field advance (1 time step after
  *            the particle energy)
  *          - the energy data is only available after advance( true )
  *
- * @note The upper r wall is pec: emf::get_energy() only includes the
- *       interior rows, and the E_z, E_θ and B_r values on the upper r wall
- *       row (r = R, the half cell R - Δr/2 < r < R) are not included. These
- *       are zero on a pec wall (E) or small, but with a pmc wall (or open
- *       boundaries) the missing E_z energy for this setup is ~3% of the
- *       total (energy variation 3.2e-2, independent of Δt).
+ * @note With a pmc r wall the E_z, E_θ, B_r values on the wall row are not
+ *       zero; leaving out the wall row gives an energy variation of ~3e-2
+ *       for this setup.
  */
 int test_energy() {
     test_header( __func__ );
@@ -693,107 +734,141 @@ int test_energy() {
     float2 const box      = make_float2( dx.x * gdims.x, dx.y * gdims.y );
     float const dt        = 0.05;
 
-    auto nconfig = for_all_partitions( ntiles, [&]( uint2 const partition ) {
+    // Wall configurations: r wall, z walls (none: periodic z)
+    struct wall_cfg { q3d::emf::bc::type r, z; };
+    wall_cfg const cfgs[] = {
+        { q3d::emf::bc::pec, q3d::emf::bc::none },
+        { q3d::emf::bc::pmc, q3d::emf::bc::none },
+        { q3d::emf::bc::pec, q3d::emf::bc::pec },
+        { q3d::emf::bc::pmc, q3d::emf::bc::pmc },
+    };
+    auto bc_name = []( q3d::emf::bc::type t ) {
+        return ( t == q3d::emf::bc::pec ) ? "pec" : ( ( t == q3d::emf::bc::pmc ) ? "pmc" : "periodic" );
+    };
 
-        q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition, axis_type::periodic );
+    int nconfig = 0;
+    for( auto const cfg : cfgs ) {
+        bool const zwall = ( cfg.z != q3d::emf::bc::none );
+        if ( mpi::root() ) printf( "  r wall %s, z %s\n", bc_name( cfg.r ), bc_name( cfg.z ) );
 
-        auto ebc = sim.emf.get_bc(); ebc.y.upper = q3d::emf::bc::pec; sim.emf.set_bc( ebc );
-        auto cbc = sim.current.get_bc(); cbc.y.upper = q3d::current::bc::pec; sim.current.set_bc( cbc );
+        nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
 
-        // No neutralizing background is required: the charge conserving
-        // deposit / Yee solver do not use the charge density
-        q3d::species elec( "electrons", -1.0f, make_uint3( 1, 2, 4 ) );
-        auto sbc = elec.get_bc(); sbc.y.upper = q3d::species::bc::reflecting; elec.set_bc( sbc );
-        sim.add_species( elec );
+            q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition,
+                zwall ? axis_type::bounded : axis_type::periodic );
 
-        float const A = 1e-2;
-        set_u( elec.get_particles(), [&]( host_part const & h ) {
-            double const uz = A * std::sin( 2 * M_PI * h.Z() / gdims.x ) * ( 1 + 0.5 * h.R() / gdims.y * h.th.x );
-            return make_float3( 0, 0, uz );
-        } );
+            // Same wall type for E/B and J
+            auto const cur_bc = []( q3d::emf::bc::type t ) {
+                return ( t == q3d::emf::bc::pec ) ? q3d::current::bc::pec : q3d::current::bc::pmc;
+            };
 
-        CHECK( ! sim.has_energy(), "energy data available before the first iteration" );
-
-        // Global field energy of each mode from emf::get_energy()
-        auto emf_energy = [&]( std::vector<double> & e ) {
-            e.resize( nmodes );
-            for( int m = 0; m < nmodes; m++ ) {
-                cyl_double3 eE, eB;
-                sim.emf.get_energy( eE, eB, m );
-                e[m] = eE.z + eE.r + eE.th + eB.z + eB.r + eB.th;
+            auto ebc = sim.emf.get_bc(); ebc.y.upper = cfg.r;
+            auto cbc = sim.current.get_bc(); cbc.y.upper = cur_bc( cfg.r );
+            if ( zwall ) {
+                ebc.x.lower = ebc.x.upper = cfg.z;
+                cbc.x.lower = cbc.x.upper = cur_bc( cfg.z );
             }
-            sim.parallel.allreduce( e.data(), nmodes, mpi::sum );
-        };
+            sim.emf.set_bc( ebc );
+            sim.current.set_bc( cbc );
 
-        // About 1 plasma period
-        int const niter = 130;
-        std::vector<double> tot( niter ), lag( niter );
-        bool iter_ok = true;
-        double max_fld_diff = 0, max_host_diff = 0, max_m1 = 0, max_fld = 0;
-        for( int it = 0; it < niter; it++ ) {
-            std::vector<double> before;
-            emf_energy( before );
+            // No neutralizing background is required: the charge conserving
+            // deposit / Yee solver do not use the charge density
+            q3d::species elec( "electrons", -1.0f, make_uint3( 1, 2, 4 ) );
+            auto sbc = elec.get_bc(); sbc.y.upper = q3d::species::bc::reflecting;
+            if ( zwall ) sbc.x.lower = sbc.x.upper = q3d::species::bc::reflecting;
+            elec.set_bc( sbc );
+            sim.add_species( elec );
 
-            if ( it % 20 == 10 ) {
-                double h[2] = {
-                    host_mode_energy<cyl_float3>( sim.emf.E -> mode0(), sim.emf.B -> mode0(), 0, dx ),
-                    host_mode_energy<cyl_cfloat3>( sim.emf.E -> mode(1), sim.emf.B -> mode(1), 1, dx )
-                };
-                sim.parallel.allreduce( h, 2, mpi::sum );
-                for( int m = 0; m < nmodes; m++ )
-                    max_host_diff = std::max( max_host_diff, std::abs( before[m] - h[m] ) / h[m] );
+            host_walls const walls = { zwall, zwall, true };
+
+            float const A = 1e-2;
+            set_u( elec.get_particles(), [&]( host_part const & h ) {
+                double const uz = A * std::sin( 2 * M_PI * h.Z() / gdims.x ) * ( 1 + 0.5 * h.R() / gdims.y * h.th.x );
+                return make_float3( 0, 0, uz );
+            } );
+
+            CHECK( ! sim.has_energy(), "energy data available before the first iteration" );
+
+            // Global field energy of each mode from emf::get_energy()
+            auto emf_energy = [&]( std::vector<double> & e ) {
+                e.resize( nmodes );
+                for( int m = 0; m < nmodes; m++ ) {
+                    cyl_double3 eE, eB;
+                    sim.emf.get_energy( eE, eB, m );
+                    e[m] = eE.z + eE.r + eE.th + eB.z + eB.r + eB.th;
+                }
+                sim.parallel.allreduce( e.data(), nmodes, mpi::sum );
+            };
+
+            // About 1 plasma period
+            int const niter = 130;
+            std::vector<double> tot( niter ), lag( niter );
+            bool iter_ok = true;
+            double max_fld_diff = 0, max_host_diff = 0, max_m1 = 0, max_fld = 0;
+            for( int it = 0; it < niter; it++ ) {
+                std::vector<double> before;
+                emf_energy( before );
+
+                if ( it % 20 == 10 ) {
+                    double h[2] = {
+                        host_mode_energy<cyl_float3>( sim.emf.E -> mode0(), sim.emf.B -> mode0(), 0, dx, gdims, walls ),
+                        host_mode_energy<cyl_cfloat3>( sim.emf.E -> mode(1), sim.emf.B -> mode(1), 1, dx, gdims, walls )
+                    };
+                    sim.parallel.allreduce( h, 2, mpi::sum );
+                    for( int m = 0; m < nmodes; m++ )
+                        max_host_diff = std::max( max_host_diff, std::abs( before[m] - h[m] ) / h[m] );
+                }
+
+                sim.advance( true );
+                iter_ok = iter_ok && ( sim.get_energy_iter() == it );
+
+                std::vector<double> pe;
+                std::vector< cyl_double3 > eE, eB;
+                sim.get_energy( pe, eE, eB );
+
+                double fld = 0;
+                for( int m = 0; m < nmodes; m++ ) {
+                    double const e = eE[m].z + eE[m].r + eE[m].th + eB[m].z + eB[m].r + eB[m].th;
+                    if ( before[m] > 0 ) max_fld_diff = std::max( max_fld_diff, std::abs( e - before[m] ) / before[m] );
+                    fld += e;
+                }
+                max_m1  = std::max( max_m1, before[1] );
+                max_fld = std::max( max_fld, before[0] + before[1] );
+                tot[it] = pe[0] + fld;
+
+                // Field energy after the field advance (1 time step later)
+                std::vector<double> after;
+                emf_energy( after );
+                lag[it] = pe[0] + after[0] + after[1];
+            }
+            CHECK( iter_ok, "wrong energy data iteration" );
+            CHECK( max_fld_diff < 1e-12, "stored field energy differs from emf::get_energy() before the advance by %g", max_fld_diff );
+            CHECK( max_host_diff < 1e-6, "emf::get_energy() differs from the host field energy by %g", max_host_diff );
+            CHECK( max_m1 > 0.01 * max_fld, "mode 1 field energy too small (%g, total %g)", max_m1, max_fld );
+
+            // Energy data is not available after advance( false )
+            sim.advance();
+            CHECK( ! sim.has_energy() && sim.get_energy_iter() == -1, "energy data available after advance( false )" );
+
+            auto variation = []( std::vector<double> const & v ) {
+                double const vmin = *std::min_element( v.begin(), v.end() );
+                double const vmax = *std::max_element( v.begin(), v.end() );
+                double mean = 0; for( double x : v ) mean += x;
+                mean /= v.size();
+                return ( vmax - vmin ) / mean;
+            };
+            double const var = variation( tot ), var_lag = variation( lag );
+            if ( mpi::root() ) {
+                printf( "  partition %u,%u: total energy variation %.2e (field energy 1 step later: %.2e), mode 1 / total field energy %.2f\n",
+                        partition.x, partition.y, var, var_lag, max_m1 / max_fld );
+                printf( "  field energy vs. emf::get_energy() %.1e, vs. host %.1e\n", max_fld_diff, max_host_diff );
             }
 
-            sim.advance( true );
-            iter_ok = iter_ok && ( sim.get_energy_iter() == it );
-
-            std::vector<double> pe;
-            std::vector< cyl_double3 > eE, eB;
-            sim.get_energy( pe, eE, eB );
-
-            double fld = 0;
-            for( int m = 0; m < nmodes; m++ ) {
-                double const e = eE[m].z + eE[m].r + eE[m].th + eB[m].z + eB[m].r + eB[m].th;
-                if ( before[m] > 0 ) max_fld_diff = std::max( max_fld_diff, std::abs( e - before[m] ) / before[m] );
-                fld += e;
-            }
-            max_m1  = std::max( max_m1, before[1] );
-            max_fld = std::max( max_fld, before[0] + before[1] );
-            tot[it] = pe[0] + fld;
-
-            // Field energy after the field advance (1 time step later)
-            std::vector<double> after;
-            emf_energy( after );
-            lag[it] = pe[0] + after[0] + after[1];
-        }
-        CHECK( iter_ok, "wrong energy data iteration" );
-        CHECK( max_fld_diff < 1e-12, "stored field energy differs from emf::get_energy() before the advance by %g", max_fld_diff );
-        CHECK( max_host_diff < 1e-6, "emf::get_energy() differs from the host field energy by %g", max_host_diff );
-        CHECK( max_m1 > 0.01 * max_fld, "mode 1 field energy too small (%g, total %g)", max_m1, max_fld );
-
-        // Energy data is not available after advance( false )
-        sim.advance();
-        CHECK( ! sim.has_energy() && sim.get_energy_iter() == -1, "energy data available after advance( false )" );
-
-        auto variation = []( std::vector<double> const & v ) {
-            double const vmin = *std::min_element( v.begin(), v.end() );
-            double const vmax = *std::max_element( v.begin(), v.end() );
-            double mean = 0; for( double x : v ) mean += x;
-            mean /= v.size();
-            return ( vmax - vmin ) / mean;
-        };
-        double const var = variation( tot ), var_lag = variation( lag );
-        if ( mpi::root() ) {
-            printf( "  partition %u,%u: total energy variation %.2e (field energy 1 step later: %.2e), mode 1 / total field energy %.2f\n",
-                    partition.x, partition.y, var, var_lag, max_m1 / max_fld );
-            printf( "  field energy vs. emf::get_energy() %.1e, vs. host %.1e\n", max_fld_diff, max_host_diff );
-        }
-
-        // Measured 1.3e-3 (second order in ω_p Δt plus finite grid error);
-        // with the lagged field energy the error is first order, ~ ω_p Δt
-        CHECK( var < 3e-3, "total energy variation %g (partition %u,%u)", var, partition.x, partition.y );
-        CHECK( var_lag > 10 * var, "energy variation %g not much smaller than with the lagged field energy %g", var, var_lag );
-    });
+            // Measured 0.8e-3 - 1.3e-3 (second order in ω_p Δt plus finite grid error);
+            // with the lagged field energy the error is first order, ~ ω_p Δt
+            CHECK( var < 3e-3, "total energy variation %g (partition %u,%u)", var, partition.x, partition.y );
+            CHECK( var_lag > 10 * var, "energy variation %g not much smaller than with the lagged field energy %g", var, var_lag );
+        });
+    }
 
     return test_result( __func__, nconfig );
 }

@@ -396,6 +396,9 @@ class emf {
      * @note The energy will be recalculated each time this routine is called.
      *       For modes m > 0 the energy includes the factor 1/2 from the θ
      *       average of |Re(F_m exp(i m θ))|^2.
+     * @note Field values on conducting (pec / pmc) wall nodes (z walls: E_r,
+     *       E_θ, B_z; upper r wall: E_z, E_θ, B_r) are included with half
+     *       the cell volume. The axial row is not included.
      * 
      * @param ene_E     Electric field energy
      * @param ene_b     Magnetic field energy

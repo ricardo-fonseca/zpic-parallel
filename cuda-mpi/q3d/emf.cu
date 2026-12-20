@@ -1400,104 +1400,117 @@ void block_add_energy( double ( & ene )[6], double * const __restrict__ d_energy
     }
 }
 
-__global__
-void get_energy( 
-    grid::tiled_cyl3_view<float> E_grid,
-    grid::tiled_cyl3_view<float> B_grid,
-    double dz, double dr,
-    double * const __restrict__ d_energy ) {
-
-    const uint2  tile_idx = { blockIdx.x, blockIdx.y };
-
-    cyl_float3 * const __restrict__ tile_E = E_grid.tile_data(tile_idx);
-    cyl_float3 * const __restrict__ tile_B = B_grid.tile_data(tile_idx);
-
-    auto tile_dims = E_grid.tile_dims;
-    const int jstride = E_grid.tile_ystride();
-    const int ir0 = ( E_grid.local_tile_start.y + tile_idx.y ) * tile_dims.y;
-
-    cyl_double3 tile_ene_E{0,0,0};
-    cyl_double3 tile_ene_B{0,0,0};
-
-    // Axial cells are not included
-    int const j0 = ( ir0 > 0 ) ? 0 : 1;
-    int const range_z = tile_dims.x;
-    int const range_r = tile_dims.y - j0;
-
-    for( int idx = gpu::block::thread_rank(); idx < range_z * range_r; idx += gpu::block::num_threads() ) {
-        int const i = idx % tile_dims.x;
-        int const j = idx / tile_dims.x + j0;
-
-        double rc = ( j + ir0       ) * dr;
-        double rm = ( j + ir0 - 0.5 ) * dr;
-
-        auto efld = tile_E[ j * jstride + i ];
-        auto bfld = tile_B[ j * jstride + i ];
-
-        tile_ene_E.r += rc * efld.r * efld.r;
-        tile_ene_E.th += rm * efld.th * efld.th;
-        tile_ene_E.z += rm * efld.z * efld.z;
-
-        tile_ene_B.r += rm * bfld.r * bfld.r;
-        tile_ene_B.th += rc * bfld.th * bfld.th;
-        tile_ene_B.z += rc * bfld.z * bfld.z;
-    }
-
-    // d_energy layout follows cyl3: (z, r, θ) for E, then (z, r, θ) for B
-    double ene[6] = { tile_ene_E.z, tile_ene_E.r, tile_ene_E.th,
-                      tile_ene_B.z, tile_ene_B.r, tile_ene_B.th };
-    block_add_energy( ene, d_energy );
+/**
+ * @brief |v|^2 in double precision (real values)
+ */
+__device__ inline
+double norm2( float const v ) {
+    return static_cast<double>( v ) * v;
 }
 
 /**
- * @brief |z|^2 in double precision
+ * @brief |z|^2 in double precision (complex values)
  */
 __device__ inline
 double norm2( complex_t const z ) {
     return static_cast<double>( z.real() ) * z.real() + static_cast<double>( z.imag() ) * z.imag();
 }
 
+/**
+ * @brief Conducting walls (pec / pmc) on the local rank edges, for the
+ *        energy diagnostic
+ */
+struct energy_walls {
+    bool z_lower;   ///< Lower z wall (on the E_r, E_θ, B_z node ix = 0)
+    bool z_upper;   ///< Upper z wall (on the E_r, E_θ, B_z node ix = nx)
+    bool r_upper;   ///< Upper r wall (on the E_z, E_θ, B_r node iy = ny)
+};
+
+/**
+ * @brief Adds |F|^2 times the cell volume (over 2π Δr Δz) of every field
+ *        component of the local cells
+ * 
+ * @details Volume weights (in units of 2π Δz Δr), for global row J:
+ *          - r:    E_r, B_θ, B_z at r = J Δr: J Δr
+ *                  E_z, E_θ, B_r at r = ( J - 1/2 ) Δr: ( J - 1/2 ) Δr
+ *          - z:    1 for all components
+ *          Field components that sit on a conducting wall node only have
+ *          half a cell inside the box:
+ *          - z walls (E_r, E_θ, B_z on ix = 0 / ix = nx): z weight 1/2
+ *          - upper r wall (E_z, E_θ, B_r on J = N_r, r = R): half annulus
+ *            R - Δr/2 < r < R, weight ( R - Δr/4 ) / 2
+ *          so the sum is the integral over the box for pec and pmc walls.
+ *          For pec walls the tangential E and normal B wall values are 0,
+ *          for pmc walls they are not.
+ * 
+ * @note The axial row (J = 0) is not included
+ * 
+ * @note Launch with grid( local_ntiles.x, local_ntiles.y ), the block size
+ *       must be a multiple of the warp size (at most 1024 threads)
+ * 
+ * @tparam T            float (mode 0) or complex (modes m > 0)
+ * 
+ * @param E_grid        Electric field
+ * @param B_grid        Magnetic field
+ * @param dr            Radial cell size
+ * @param walls         Conducting walls on the local rank edges
+ * @param d_energy      (out) Sums for (z, r, θ) of E then (z, r, θ) of B
+ */
+template< typename T >
 __global__
 void get_energy( 
-    grid::tiled_cyl3_view<complex_t> E_grid,
-    grid::tiled_cyl3_view<complex_t> B_grid,
-    double dz, double dr,
+    grid::tiled_cyl3_view<T> E_grid,
+    grid::tiled_cyl3_view<T> B_grid,
+    double dr, energy_walls walls,
     double * const __restrict__ d_energy ) {
 
     const uint2  tile_idx = { blockIdx.x, blockIdx.y };
 
-    cyl_cfloat3 * const __restrict__ tile_E = E_grid.tile_data(tile_idx);
-    cyl_cfloat3 * const __restrict__ tile_B = B_grid.tile_data(tile_idx);
+    cyl3<T> const * const __restrict__ tile_E = E_grid.tile_data(tile_idx);
+    cyl3<T> const * const __restrict__ tile_B = B_grid.tile_data(tile_idx);
 
-    auto tile_dims = E_grid.tile_dims;
+    const int nx = E_grid.tile_dims.x;
+    const int ny = E_grid.tile_dims.y;
     const int jstride = E_grid.tile_ystride();
-    const int ir0 = ( E_grid.local_tile_start.y + tile_idx.y ) * tile_dims.y;
+    const int ir0 = ( E_grid.local_tile_start.y + tile_idx.y ) * ny;
+
+    // Wall nodes in this tile
+    const bool z_lower = walls.z_lower && ( tile_idx.x == 0 );
+    const bool z_upper = walls.z_upper && ( tile_idx.x == E_grid.local_ntiles.x - 1 );
+    const bool r_upper = walls.r_upper && ( tile_idx.y == E_grid.local_ntiles.y - 1 );
 
     cyl_double3 tile_ene_E{0,0,0};
     cyl_double3 tile_ene_B{0,0,0};
 
     // Axial cells are not included
     int const j0 = ( ir0 > 0 ) ? 0 : 1;
-    int const range_z = tile_dims.x;
-    int const range_r = tile_dims.y - j0;
+    // Upper wall nodes are on the first upper guard cell
+    int const range_z = nx + ( z_upper ? 1 : 0 );
+    int const range_r = ny - j0 + ( r_upper ? 1 : 0 );
 
     for( int idx = gpu::block::thread_rank(); idx < range_z * range_r; idx += gpu::block::num_threads() ) {
-        int const i = idx % tile_dims.x;
-        int const j = idx / tile_dims.x + j0;
+        int const i = idx % range_z;
+        int const j = idx / range_z + j0;
 
-        double rc = ( j + ir0       ) * dr;
-        double rm = ( j + ir0 - 0.5 ) * dr;
+        // z weights: E_r, E_θ, B_z (wz_n, on the z nodes), E_z, B_r, B_θ (wz_c)
+        double const wz_n = ( ( i == 0 && z_lower ) || i == nx ) ? 0.5 : 1.0;
+        double const wz_c = ( i < nx ) ? 1.0 : 0.0;
 
-        auto efld = tile_E[ j * jstride + i ];
-        auto bfld = tile_B[ j * jstride + i ];
+        // r weights: E_r, B_θ, B_z (wr_c), E_z, E_θ, B_r (wr_m)
+        int const J = j + ir0;
+        double const wr_c = ( j < ny ) ? J * dr : 0.0;
+        double const wr_m = ( j < ny ) ? ( J - 0.5 ) * dr : 0.5 * ( J - 0.75 ) * dr;
 
-        tile_ene_E.r  += rc * norm2( efld.r );
-        tile_ene_E.th += rm * norm2( efld.th );
-        tile_ene_E.z  += rm * norm2( efld.z );
+        auto const efld = tile_E[ j * jstride + i ];
+        auto const bfld = tile_B[ j * jstride + i ];
 
-        tile_ene_B.r  += rm * norm2( bfld.r );
-        tile_ene_B.th += rc * norm2( bfld.th );
-        tile_ene_B.z  += rc * norm2( bfld.z );
+        tile_ene_E.r  += wz_n * wr_c * norm2( efld.r );
+        tile_ene_E.th += wz_n * wr_m * norm2( efld.th );
+        tile_ene_E.z  += wz_c * wr_m * norm2( efld.z );
+
+        tile_ene_B.r  += wz_c * wr_m * norm2( bfld.r );
+        tile_ene_B.th += wz_c * wr_c * norm2( bfld.th );
+        tile_ene_B.z  += wz_n * wr_c * norm2( bfld.z );
     }
 
     // d_energy layout follows cyl3: (z, r, θ) for E, then (z, r, θ) for B
@@ -1513,7 +1526,9 @@ void get_energy(
  * @brief Get EM field energy
  * 
  * @note The energy will be recalculated each time this routine is called;
- * @note Axial cell values are currently being ignored
+ * @note Axial cell values (row 0) are currently being ignored
+ * @note Field values on conducting (pec / pmc) wall nodes are included with
+ *       half the cell volume (see kernel::get_energy())
  * @note Fields are expanded as F(θ) = F_0 + Re Σ F_m exp(i m θ), so the θ
  *       average of |Re(F_m exp(i m θ))|^2 is |F_m|^2 / 2 for m > 0
  * 
@@ -1539,9 +1554,15 @@ void emf::get_energy( cyl_double3 & ene_E, cyl_double3 & ene_B, const int m ) co
         util::fatal( "Invalid mode (" + std::to_string(m) + ") requested" );
     }
 
+    kernel::energy_walls const walls = {
+        .z_lower = is_conducting( local_bc.x.lower ),
+        .z_upper = is_conducting( local_bc.x.upper ),
+        .r_upper = is_conducting( local_bc.y.upper )
+    };
+
     if ( m == 0 ) {
         kernel::get_energy <<< grid, block >>> ( 
-            E0.view(), B0.view(), dx.x, dx.y, d_energy
+            E0.view(), B0.view(), dx.y, walls, d_energy
         );
     } else {
 
@@ -1549,8 +1570,7 @@ void emf::get_energy( cyl_double3 & ene_E, cyl_double3 & ene_B, const int m ) co
         auto & Bm = B -> mode(m);
 
         kernel::get_energy <<< grid, block >>> ( 
-            Em.view(), Bm.view(),
-            dx.x, dx.y, d_energy
+            Em.view(), Bm.view(), dx.y, walls, d_energy
         );
 
     }
