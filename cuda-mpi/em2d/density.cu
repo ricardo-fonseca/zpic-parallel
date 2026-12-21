@@ -2,7 +2,6 @@
 #include "density.hpp"
 #include "util/math.hpp"
 #include <cmath>
-#include <iostream>
 
 namespace em2d {
 
@@ -116,67 +115,7 @@ inline int2 tile_shift( part2d::particles_view const & part, int2 const tile_idx
 }
 
 /**
- * @brief kernel for injecting a uniform plasma density (mk1)
- *
- * @note particles in the same cell are injected contiguously
- * 
- * @param range     Cell range (local) to inject particles in
- * @param ppc       Number of particles per cell 
- * @param part      Particle data 
- */
-__global__
-void inject_uniform_mk1( 
-    bounds_2d<unsigned int> range,
-    uint2 const ppc,
-    part2d::particles_view const part )
-{
-    int2 const tile_idx  = make_int2( blockIdx.x, blockIdx.y );
-    int2 const tile_dims = make_int2( part.tile_dims.x, part.tile_dims.y );
-    int const tile_id = tile_idx.y * static_cast<int>( part.local_ntiles.x ) + tile_idx.x;
-
-    // Find injection range overlap with tile; if no overlap return
-    tile_range r;
-    if ( ! clip_range( range, tile_idx, tile_dims, r ) ) return;
-
-    // Number of particles before injection
-    int const np = part.tile_np[ tile_id ];
-
-    int const offset = part.tile_offset[ tile_id ];
-    int2   * __restrict__ const ix = &part.ix[ offset ];
-    float2 * __restrict__ const x  = &part.x[ offset ];
-    float3 * __restrict__ const u  = &part.u[ offset ];
-
-    int const np_cell = ppc.x * ppc.y;
-
-    double const dpcx = 1.0 / ppc.x;
-    double const dpcy = 1.0 / ppc.y;
-
-    // Each thread takes 1 cell
-    for( int idx = gpu::block::thread_rank(); idx < r.vol; idx += gpu::block::num_threads() ) {
-        int2 const cell = range_cell( r, idx );
-
-        int part_idx = np + idx * np_cell;
-
-        for( unsigned i1 = 0; i1 < ppc.y; i1++ ) {
-            for( unsigned i0 = 0; i0 < ppc.x; i0++ ) {
-                ix[ part_idx ] = cell;
-                x[ part_idx ]  = cell_pos( i0, i1, dpcx, dpcy );
-                u[ part_idx ]  = make_float3( 0, 0, 0 );
-                part_idx++;
-            }
-        }
-    }
-
-    // All threads have read tile_np[ tile_id ] before it is updated
-    gpu::block::sync();
-
-    if ( gpu::block::thread_rank() == 0 ) {
-        part.tile_np[ tile_id ] = np + r.vol * np_cell;
-    }
-}
-
-/**
- * @brief kernel for injecting a uniform plasma density (mk2)
+ * @brief kernel for injecting a uniform plasma density
  *
  * @note Places contiguous particles in different cells. This minimizes memory
  *       collisions when depositing current, especially for very low 
@@ -289,16 +228,9 @@ void density::uniform::inject( part2d::particles & part,
     dim3 grid( ntiles.x, ntiles.y );
     dim3 block= inject_block( part );
 
-#if 0
-    std::cout << "(*info*) Injecting uniform density using algorithm mk I\n";
-    kernel::inject_uniform_mk1 <<< grid, block >>> (
-        range, ppc, part.view()
-    );
-#else
     kernel::inject_uniform <<< grid, block >>> (
         range, ppc, part.view()
     );
-#endif
 
 }
 
