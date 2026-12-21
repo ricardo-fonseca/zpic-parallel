@@ -3,6 +3,7 @@
 #include <memory>
 
 #include "part3d/particles.hpp"
+#include "part3d/particles_q.hpp"
 
 namespace em3ds {
 
@@ -12,6 +13,7 @@ namespace udist {
         public:
         virtual std::unique_ptr<type> clone() const = 0;
         virtual void set( part3d::particles & part, unsigned int seed ) const = 0;
+        virtual void set( part3d_q::particles & part, unsigned int seed ) const = 0;
         virtual ~type() = default;
     };
     
@@ -25,6 +27,7 @@ namespace udist {
             return std::make_unique<none>();
         };
         void set( part3d::particles & part, unsigned int seed ) const override ;
+        void set( part3d_q::particles & part, unsigned int seed ) const override ;
     };
 
     /**
@@ -39,6 +42,7 @@ namespace udist {
             return std::make_unique<cold>(ufl);
         };
         void set( part3d::particles & part, unsigned int seed ) const override ;
+        void set( part3d_q::particles & part, unsigned int seed ) const override ;
     };
 
     class thermal : public type {
@@ -52,6 +56,7 @@ namespace udist {
             return std::make_unique<thermal>(uth, ufl);
         };
         void set( part3d::particles & part, unsigned int seed ) const override ;
+        void set( part3d_q::particles & part, unsigned int seed ) const override ;
     };
 
     class thermal_corr : public type {
@@ -70,6 +75,7 @@ namespace udist {
             return std::make_unique<thermal_corr>(uth, ufl,npmin);
         };
         void set( part3d::particles & part, unsigned int seed ) const override ;
+        void set( part3d_q::particles & part, unsigned int seed ) const override ;
     };
 }
 

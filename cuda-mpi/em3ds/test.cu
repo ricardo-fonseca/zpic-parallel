@@ -1388,6 +1388,7 @@ struct host_part {
     int cell[3];        // Global cell
     float3 x;           // Position inside cell
     float3 u;           // Generalized velocity
+    float q = 0;        // Individual particle charge (species_q only)
     /// @brief Global position (cell units, node i at i)
     double X( int a ) const {
         float const xa = ( a == 0 ) ? x.x : ( ( a == 1 ) ? x.y : x.z );
@@ -1400,9 +1401,11 @@ struct host_part {
  *        (possibly modified) positions inside the cell and velocities back
  *        to the device
  *
- * @note f() must not move the particle to a different cell
+ * @note f() must not move the particle to a different cell. For particles
+ *       with an individual charge (part3d_q) h.q holds the charge (read only)
  */
-void visit_particles( part3d::particles & p, std::function< void( host_part & ) > f ) {
+template< class P >
+void visit_particles( P & p, std::function< void( host_part & ) > f ) {
     auto v = p.view();
     uint3 const nt = p.get_local_ntiles();
     int const nlt  = nt.x * nt.y * nt.z;
@@ -1416,6 +1419,11 @@ void visit_particles( part3d::particles & p, std::function< void( host_part & ) 
     gpu::device::memcpy_tohost( ix.data(), v.ix, size );
     gpu::device::memcpy_tohost( x.data(), v.x, size );
     gpu::device::memcpy_tohost( u.data(), v.u, size );
+    std::vector<float> q;
+    if constexpr ( em3ds::has_charge< decltype( v ) > ) {
+        q.resize( size );
+        gpu::device::memcpy_tohost( q.data(), v.q, size );
+    }
     uint3 const ts = p.get_local_tile_start();
     uint3 const td = p.get_tile_dims();
     for( int t = 0; t < nlt; t++ ) {
@@ -1427,6 +1435,7 @@ void visit_particles( part3d::particles & p, std::function< void( host_part & ) 
             h.cell[1] = ( ts.y + c.y ) * td.y + ix[n].y;
             h.cell[2] = ( ts.z + c.z ) * td.z + ix[n].z;
             h.x = x[n]; h.u = u[n];
+            if ( ! q.empty() ) h.q = q[n];
             f( h );
             x[n] = h.x;
             u[n] = h.u;
@@ -2130,27 +2139,73 @@ int test_species_drift() {
 }
 
 /**
+ * @brief Host copy of all local particles (see visit_particles())
+ */
+template< class P >
+std::vector<host_part> host_particles( P & p ) {
+    std::vector<host_part> hp;
+    visit_particles( p, [&]( host_part & h ) { hp.push_back( h ); } );
+    return hp;
+}
+
+/**
+ * @brief Test density profile, f = ( 0.4 + 0.6 min( x / Lx, 1 ) ) ( 0.7 + 0.3 y / Ly ),
+ *        in [0.28, 1] for y in [0, Ly]
+ */
+struct test_lin_profile {
+    float Lx, Ly;
+    __host__ __device__ float operator()( float3 const x ) const {
+        float const s = ( x.x < Lx ) ? x.x / Lx : 1.0f;
+        return ( 0.4f + 0.6f * s ) * ( 0.7f + 0.3f * ( x.y / Ly ) );
+    }
+};
+
+/**
+ * @brief Test density profile: f = s ( 0.5 + 0.5 y / Ly ), with s = 0 for
+ *        x < x0, s = ( x - x0 ) / ( x1 - x0 ) for x in [x0, x1), 1 for
+ *        x >= x1; f is in [0,1] for y in [0, Ly].
+ */
+struct test_ramp_profile {
+    float x0, x1, Ly;
+    __host__ __device__ float operator()( float3 const x ) const {
+        float s = ( x.x - x0 ) / ( x1 - x0 );
+        s = ( s < 0 ) ? 0 : (( s > 1 ) ? 1 : s );
+        return s * ( 0.5f + 0.5f * ( x.y / Ly ) );
+    }
+};
+
+/**
  * @brief Tests Gauss's law in k-space for a thermal plasma (em3ds::simulation)
  *
  * @details Electrons and positrons with a thermal distribution are advanced
  *          N iterations. The longitudinal field must come only from the
  *          charge density, i.e. i k.fE = frho for every mode (fEt must stay
- *          transverse).
+ *          transverse). Repeated with species_q electrons with a non uniform
+ *          density (test_lin_profile), so that the current and charge
+ *          deposited with the individual particle charges must also agree.
  */
 int test_gauss_kspace() {
     test_header( __func__ );
     int nconfig = 0;
     unsigned const P = mpi::size();
 
-    for( auto const & cfg : fft_configs ) {
+    for( auto const & cfg : fft_configs ) for( int wq = 0; wq < 2; wq++ ) {
         if ( ! cfg.valid( P ) ) continue;
         emf_setup const s( cfg );
 
         em3ds::simulation sim( cfg.ntiles, cfg.tile_dims, s.box, s.dt );
 
+        // Electrons: species, or species_q with a non uniform density
         em3ds::species elec( "electrons", -1.0f, make_uint3( 1, 1, 2 ) );
-        elec.set_udist( em3ds::udist::thermal( make_float3( 0.1, 0.1, 0.1 ) ) );
-        sim.add_species( elec );
+        em3ds::species_q elec_q( "electrons", -1.0f, make_uint3( 1, 1, 2 ) );
+        if ( wq ) {
+            elec_q.set_density( em3ds::density::custom( 1.0f, test_lin_profile{ s.box.x, s.box.y } ) );
+            elec_q.set_udist( em3ds::udist::thermal( make_float3( 0.1, 0.1, 0.1 ) ) );
+            sim.add_species( elec_q );
+        } else {
+            elec.set_udist( em3ds::udist::thermal( make_float3( 0.1, 0.1, 0.1 ) ) );
+            sim.add_species( elec );
+        }
         em3ds::species pos( "positrons", 1.0f, make_uint3( 1, 2, 1 ) );
         pos.set_udist( em3ds::udist::thermal( make_float3( 0.1, 0.1, 0.1 ), make_float3( 0.2, 0, 0 ) ) );
         sim.add_species( pos );
@@ -2182,11 +2237,363 @@ int test_gauss_kspace() {
         MPI_Allreduce( &err, &gerr, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
         MPI_Allreduce( &ref, &gref, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
         CHECK( gref > 0, "gauss k-space: zero charge density" );
-        CHECK( gerr < 1e-5 * gref, "gauss k-space: max |i k.fE - frho| = %g (max |frho| = %g), dims %u,%u,%u",
-            gerr, gref, s.g.x, s.g.y, s.g.z );
+        CHECK( gerr < 1e-5 * gref, "gauss k-space%s: max |i k.fE - frho| = %g (max |frho| = %g), dims %u,%u,%u",
+            wq ? " (species_q)" : "", gerr, gref, s.g.x, s.g.y, s.g.z );
 
         nconfig++;
     }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Bitwise comparison of host particles (cell, position, velocity, q)
+ */
+bool same_bits( host_part const & a, host_part const & b ) {
+    return std::memcmp( a.cell, b.cell, sizeof( a.cell ) ) == 0 &&
+           std::memcmp( &a.x, &b.x, sizeof( a.x ) ) == 0 &&
+           std::memcmp( &a.u, &b.u, sizeof( a.u ) ) == 0;
+}
+
+/**
+ * @brief Host particles sorted by (cell, position, velocity) bit patterns, so
+ *        that runs with a different particle order inside the tiles can be
+ *        compared
+ */
+template< class P >
+std::vector<host_part> sorted_particles( P & p ) {
+    auto hp = host_particles( p );
+    auto key = []( host_part const & h ) {
+        std::array<uint32_t, 9> k;
+        std::memcpy( &k[0], h.cell, 12 ); std::memcpy( &k[3], &h.x, 12 ); std::memcpy( &k[6], &h.u, 12 );
+        return k;
+    };
+    std::sort( hp.begin(), hp.end(), [&]( host_part const & a, host_part const & b ) { return key( a ) < key( b ); } );
+    return hp;
+}
+
+/**
+ * @brief Result of an equivalence run (local data)
+ */
+struct equiv_result {
+    std::vector<float3> E, B, J;
+    std::vector<float> rho;
+    std::vector<host_part> elec, pos;
+    double energy = 0;
+    unsigned long long nmove = 0;
+    float q_ref = 0;
+    bool all_q_ref = true;
+};
+
+/**
+ * @brief Runs a thermal electron / positron plasma with species of type S
+ *        (em3ds::simulation) and returns the local fields, current, charge
+ *        and particle data
+ */
+template< class S >
+equiv_result run_equiv( fft_config const & cfg, em3ds::species_base::pusher const push, int const niter ) {
+    emf_setup const s( cfg );
+    em3ds::simulation sim( cfg.ntiles, cfg.tile_dims, s.box, s.dt );
+
+    S elec( "electrons", -1.0f, make_uint3( 1, 1, 2 ) );
+    elec.set_udist( em3ds::udist::thermal( make_float3( 0.1, 0.1, 0.1 ), make_float3( -0.1, 0.05, 0.05 ) ) );
+    elec.push_type = push;
+    sim.add_species( elec );
+    S pos( "positrons", 1.0f, make_uint3( 1, 2, 1 ) );
+    pos.set_udist( em3ds::udist::thermal( make_float3( 0.1, 0.1, 0.1 ), make_float3( 0.2, 0, 0 ) ) );
+    pos.push_type = push;
+    sim.add_species( pos );
+
+    for( int n = 0; n < niter; n++ ) sim.advance();
+
+    equiv_result r;
+    visit_inner( *sim.emf.E, [&]( float3 v, int, int, int ) { r.E.push_back( v ); } );
+    visit_inner( *sim.emf.B, [&]( float3 v, int, int, int ) { r.B.push_back( v ); } );
+    visit_inner( *sim.current.J, [&]( float3 v, int, int, int ) { r.J.push_back( v ); } );
+    visit_inner( *sim.charge.rho, [&]( float v, int, int, int ) { r.rho.push_back( v ); } );
+    r.elec = sorted_particles( elec.get_particles() );
+    r.pos  = sorted_particles( pos.get_particles() );
+    r.energy = elec.get_energy() + pos.get_energy();
+    MPI_Allreduce( MPI_IN_PLACE, &r.energy, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
+    r.nmove = elec.get_nmove() + pos.get_nmove();
+    r.q_ref = elec.get_q();
+    if constexpr ( std::is_same_v< S, em3ds::species_q > ) {
+        for( auto const & h : r.elec ) r.all_q_ref = r.all_q_ref && ( h.q == elec.get_q() );
+        for( auto const & h : r.pos  ) r.all_q_ref = r.all_q_ref && ( h.q == pos.get_q() );
+    }
+    return r;
+}
+
+/**
+ * @brief Bitwise comparison of float3 vectors
+ */
+bool same_bits( std::vector<float3> const & a, std::vector<float3> const & b ) {
+    return a.size() == b.size() && ( a.empty() || std::memcmp( a.data(), b.data(), a.size() * sizeof( float3 ) ) == 0 );
+}
+
+bool same_bits( std::vector<float> const & a, std::vector<float> const & b ) {
+    return a.size() == b.size() && ( a.empty() || std::memcmp( a.data(), b.data(), a.size() * sizeof( float ) ) == 0 );
+}
+
+bool same_bits( std::vector<host_part> const & a, std::vector<host_part> const & b ) {
+    if ( a.size() != b.size() ) return false;
+    for( size_t i = 0; i < a.size(); i++ ) if ( ! same_bits( a[i], b[i] ) ) return false;
+    return true;
+}
+
+/**
+ * @brief Tests that species_q with a uniform density gives the same results
+ *        as species
+ *
+ * @details Runs the same electron / positron plasma (em3ds::simulation) with
+ *          species and with species_q (same injection, same velocity
+ *          distribution seeds), with the fixed64 current / charge
+ *          accumulation, for both pushers. The fields, current, charge and
+ *          particle data (sorted inside each rank) must be bitwise
+ *          identical, all individual charges must be equal to the reference
+ *          charge, and the energy must agree to round off (the double
+ *          precision energy sums are order dependent).
+ *
+ * @note The run is only bitwise reproducible if the push / move / deposit
+ *       kernel uses a single block per tile: with several blocks per tile
+ *       (less than opt_fused_min_blocks = 2048 local tiles, see species.cu)
+ *       the block currents are added to the global grid with float atomics,
+ *       in a non deterministic order. The grid therefore uses 8192 tiles,
+ *       i.e. at least 2048 local tiles for up to 4 ranks, and the test
+ *       checks first that 2 species runs are bitwise identical.
+ */
+int test_species_q_equiv() {
+    test_header( __func__ );
+    int nconfig = 0;
+    unsigned const P = mpi::size();
+
+    // 8192 tiles (64 x 64 x 96 cells), see note above
+    fft_config const cfg{ make_uint3( 16, 16, 32 ), make_uint3( 4, 4, 3 ) };
+    if ( ! cfg.valid( P ) ) return test_result( __func__, nconfig );
+
+    double max_ediff = 0;
+    for( auto const push : { em3ds::species_base::pusher::boris, em3ds::species_base::pusher::euler } ) {
+        int const niter = 10;
+        auto const r0 = run_equiv< em3ds::species   >( cfg, push, niter );
+        auto const rb = run_equiv< em3ds::species   >( cfg, push, niter );
+        auto const r1 = run_equiv< em3ds::species_q >( cfg, push, niter );
+
+        int ok[8] = {
+            same_bits( r0.E, rb.E ) && same_bits( r0.B, rb.B ) && same_bits( r0.J, rb.J ) && same_bits( r0.rho, rb.rho ) &&
+                same_bits( r0.elec, rb.elec ) && same_bits( r0.pos, rb.pos ),
+            same_bits( r0.E, r1.E ), same_bits( r0.B, r1.B ), same_bits( r0.J, r1.J ), same_bits( r0.rho, r1.rho ),
+            same_bits( r0.elec, r1.elec ), same_bits( r0.pos, r1.pos ),
+            r1.all_q_ref && r0.nmove == r1.nmove
+        };
+        MPI_Allreduce( MPI_IN_PLACE, ok, 8, MPI_INT, MPI_MIN, MPI_COMM_WORLD );
+        int const p = static_cast<int>( push );
+
+        // Test design check: the run must be reproducible
+        CHECK( ok[0], "pusher %d: species runs are not reproducible, equivalence test is invalid", p );
+        CHECK( ok[1], "pusher %d: E differs", p );
+        CHECK( ok[2], "pusher %d: B differs", p );
+        CHECK( ok[3], "pusher %d: J differs", p );
+        CHECK( ok[4], "pusher %d: charge density differs", p );
+        CHECK( ok[5], "pusher %d: electron data differs", p );
+        CHECK( ok[6], "pusher %d: positron data differs", p );
+        CHECK( ok[7], "pusher %d: individual charges or nmove differ", p );
+
+        double const ediff = std::abs( r1.energy - r0.energy ) / std::abs( r0.energy );
+        CHECK( r0.energy > 0, "pusher %d: zero energy", p );
+        CHECK( ediff < 1e-12, "pusher %d: energy relative difference %g", p, ediff );
+        max_ediff = std::max( max_ediff, ediff );
+
+        // Test design check: fields must be non zero
+        double emax = 0;
+        for( auto const & v : r0.E ) emax = std::max( emax, (double) std::abs( v.x ) + std::abs( v.y ) + std::abs( v.z ) );
+        MPI_Allreduce( MPI_IN_PLACE, &emax, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+        CHECK( emax > 0, "pusher %d: zero E field", p );
+        nconfig++;
+    }
+    if ( mpi::rank() == 0 ) printf( "  max. energy relative difference %.1e\n", max_ediff );
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Tests the injection of a species_q with a custom density profile
+ *
+ * @details Uses test_ramp_profile (linear in x and y in the ramp region,
+ *          zero below x0) and a threshold large enough that some candidate
+ *          particles in the ramp have 0 < f < threshold. Checks, against a
+ *          host model of the injection (same particle positions and
+ *          profile function):
+ *          - the global number of particles (only f >= threshold injected),
+ *            and that no particle has q / q_ref < threshold;
+ *          - the individual charge of each particle, q = q_ref f( x );
+ *          - the charge deposit (deposit_charge()), which must be n0 f( x )
+ *            on nodes inside the region where f is linear (linear
+ *            interpolation of a linear function on a symmetric particle
+ *            lattice is exact), and the charge deposited by the push / move
+ *            / deposit kernel (advance( emf, current, charge ), particles at
+ *            rest, zero fields) and by the move / deposit kernel
+ *            ( advance( current, charge ) ), which must be the same;
+ *          - the time centered energy of a push with E = B = 0, which must
+ *            be the sum of the particle energies weighted by q / q_ref.
+ */
+int test_species_q_inject() {
+    test_header( __func__ );
+    int nconfig = 0;
+    unsigned const P = mpi::size();
+
+    uint3 const tile_dims = make_uint3( 4, 4, 3 );
+    uint3 const ntiles    = make_uint3( 6, 3, 4 );
+    uint3 const gdims     = ntiles * tile_dims;
+    if ( ntiles.z % P != 0 ) return test_result( __func__, nconfig );
+
+    double const dxv[3]   = { 0.5, 0.4, 0.45 };
+    float3 const box      = make_float3( dxv[0] * gdims.x, dxv[1] * gdims.y, dxv[2] * gdims.z );
+    // Cell size as used by the species / profile (float)
+    float const dxf[3]    = { box.x / gdims.x, box.y / gdims.y, box.z / gdims.z };
+    double const dt       = 0.1;
+    uint3 const ppc       = make_uint3( 2, 2, 1 );
+    float const n0        = 1.3f;
+
+    // Ramp from x0 to x1 (inside the 12 unit box), threshold 0.05
+    test_ramp_profile const prof{ 2.1f, 8.6f, box.y };
+    float const thr = 0.05f;
+
+    mpi::cart3d part( make_uint3( 1, 1, P ) );
+    double max_qerr = 0, max_rerr = 0, max_eerr = 0;
+
+    for( int run = 0; run < 3; run++ ) {
+        // Charge deposit: run 0 deposit_charge(), run 1 push / move /
+        // deposit kernel, run 2 move / deposit kernel
+        em3ds::species_q s( "electrons", -1.0, ppc );
+        s.set_density( em3ds::density::custom( n0, prof, thr ) );
+        s.initialize( box, ntiles, tile_dims, dt, 0, part );
+        float const q_ref = s.get_q();
+        CHECK( q_ref == -n0 / ( ppc.x * ppc.y * ppc.z ), "invalid reference charge %g", q_ref );
+
+        em3ds::emf emf( ntiles, tile_dims, box, dt, part );
+        em3ds::current cur( ntiles, tile_dims, box, dt, part );
+        em3ds::charge chg( ntiles, tile_dims, box, dt, part );
+
+        // Host model of the profile at a particle position (same
+        // expressions and types as density::detail::custom_mask)
+        auto host_f = [&]( int const cell[3], float const pos[3] ) {
+            float const x[3] = {
+                (float) std::fma( cell[0] + ( pos[0] + 0.5 ), (double) dxf[0], 0.0 ),
+                (float) std::fma( cell[1] + ( pos[1] + 0.5 ), (double) dxf[1], 0.0 ),
+                (float) std::fma( cell[2] + ( pos[2] + 0.5 ), (double) dxf[2], 0.0 ) };
+            return prof( make_float3( x[0], x[1], x[2] ) );
+        };
+
+        // Host model: number of candidate particles with f >= threshold
+        double const dpc[3] = { 1.0 / ppc.x, 1.0 / ppc.y, 1.0 / ppc.z };
+        unsigned const npc[3] = { ppc.x, ppc.y, ppc.z };
+        uint64_t host_np = 0;
+        double margin = 1;
+        for( int k = 0; k < (int) gdims.z; k++ ) for( int j = 0; j < (int) gdims.y; j++ ) for( int i = 0; i < (int) gdims.x; i++ ) {
+            int const cell[3] = { i, j, k };
+            for( unsigned i2 = 0; i2 < npc[2]; i2++ ) for( unsigned i1 = 0; i1 < npc[1]; i1++ ) for( unsigned i0 = 0; i0 < npc[0]; i0++ ) {
+                float const pos[3] = { (float) std::fma( dpc[0], i0 + 0.5, -0.5 ), (float) std::fma( dpc[1], i1 + 0.5, -0.5 ),
+                                       (float) std::fma( dpc[2], i2 + 0.5, -0.5 ) };
+                float const f = host_f( cell, pos );
+                if ( f > 0 ) margin = std::min( margin, (double) std::abs( f - thr ) );
+                host_np += ( f >= thr );
+            }
+        }
+        // Test design check: no candidate too close to the threshold
+        CHECK( margin > 1e-4, "candidate particle too close to the threshold (%g)", margin );
+
+        auto hp = host_particles( s.get_particles() );
+        uint64_t np = hp.size();
+        MPI_Allreduce( MPI_IN_PLACE, &np, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD );
+        CHECK( np == host_np, "number of particles %llu, expected %llu",
+            (unsigned long long) np, (unsigned long long) host_np );
+        CHECK( host_np > 0 && host_np < (uint64_t) gdims.x * gdims.y * gdims.z * ppc.x * ppc.y * ppc.z,
+            "test profile must inject some, but not all, candidate particles" );
+
+        // Individual charges
+        double qerr = 0;
+        size_t below = 0;
+        for( auto const & h : hp ) {
+            float const pos[3] = { h.x.x, h.x.y, h.x.z };
+            double const f = host_f( h.cell, pos );
+            qerr = std::max( qerr, std::abs( h.q / q_ref - f ) );
+            below += ( h.q / q_ref < thr );
+        }
+        MPI_Allreduce( MPI_IN_PLACE, &qerr, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+        CHECK( qerr < 1e-6, "individual charge error %g", qerr );
+        CHECK( below == 0, "%zu particles below the threshold", below );
+        max_qerr = std::max( max_qerr, qerr );
+
+        // Charge deposit vs. n0 f on nodes where f is linear: the 2 x 2 x 2
+        // cells around the node must be inside the ramp along x, with all
+        // particles above the threshold, and inside the box along y
+        {
+            grid::tiled3d<float> rho( ntiles, tile_dims, chg.rho -> gc, part );
+            rho.zero();
+            if ( run == 0 ) {
+                s.deposit_charge( rho );
+                rho.add_from_gc();
+            } else {
+                // Particles at rest (zero fields): the move kernels deposit
+                // the charge at the (unchanged) particle positions
+                cur.zero(); chg.zero();
+                if ( run == 1 ) s.advance( emf, cur, chg );
+                else            s.advance( cur, chg );
+                cur.advance(); chg.advance();
+            }
+            grid::tiled3d<float> & r = ( run == 0 ) ? rho : *chg.rho;
+
+            double rerr = 0;
+            int nchecked = 0;
+            visit_inner( r, [&]( float v, int i, int j, int ) {
+                if ( i < 1 || i > (int) gdims.x - 1 ) return;
+                if ( j < 1 || j > (int) gdims.y - 1 ) return;
+                double const X = i * dxv[0], Y = j * dxv[1];
+                double const slo = ( X - dxv[0] - prof.x0 ) / ( prof.x1 - prof.x0 );
+                double const shi = ( X + dxv[0] - prof.x0 ) / ( prof.x1 - prof.x0 );
+                if ( 0.5 * slo < thr + 0.01 || shi >= 1 ) return;
+                double const f = ( ( X - prof.x0 ) / ( prof.x1 - prof.x0 ) ) * ( 0.5 + 0.5 * Y / prof.Ly );
+                rerr = std::max( rerr, std::abs( v - ( - n0 * f ) ) / n0 );
+                nchecked++;
+            });
+            MPI_Allreduce( MPI_IN_PLACE, &nchecked, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD );
+            MPI_Allreduce( MPI_IN_PLACE, &rerr, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+            CHECK( nchecked > 0, "no nodes checked for the charge deposit" );
+            char const * const what[] = { "deposit_charge", "push / move / deposit", "move / deposit" };
+            CHECK( rerr < 1e-5, "charge deposit error %g (%s)", rerr, what[ run ] );
+            max_rerr = std::max( max_rerr, rerr );
+        }
+
+        // Energy of a push with E = B = 0, weighted by q / q_ref
+        if ( run == 0 ) {
+            visit_particles( s.get_particles(), []( host_part & h ) {
+                h.u = make_float3( 0.3f + 0.05f * ( h.cell[0] % 4 ), -0.2f * ( h.cell[1] % 3 ), 0.4f );
+            } );
+            auto const hp0 = host_particles( s.get_particles() );
+            cur.zero(); chg.zero();
+            s.push_move( * emf.E, * emf.B, * cur.J, * chg.rho );
+
+            double energy = 0;
+            for( auto const & h : hp0 ) {
+                // Same expressions as dudt_boris() with zero fields
+                float const utsq = fmaf( h.u.z, h.u.z, fmaf( h.u.y, h.u.y, h.u.x * h.u.x ) );
+                float const gamma = std::sqrt( 1.0f + utsq );
+                energy += ( h.q / q_ref ) * (double)( utsq / ( gamma + 1.0f ) );
+            }
+            double ene[2] = { s.get_energy(), energy };
+            MPI_Allreduce( MPI_IN_PLACE, ene, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
+            double const norm = (double) q_ref * s.m_q * dxf[0] * dxf[1] * dxf[2];
+            double const eerr = std::abs( ene[0] / ( norm * ene[1] ) - 1 );
+            CHECK( ene[1] > 0, "zero test energy" );
+            CHECK( eerr < 1e-5, "energy relative error %g", eerr );
+            max_eerr = std::max( max_eerr, eerr );
+        }
+
+        nconfig++;
+    }
+
+    if ( mpi::rank() == 0 ) printf( "  max. charge error %.1e, max. charge deposit error %.1e, max. energy error %.1e\n",
+        max_qerr, max_rerr, max_eerr );
 
     return test_result( __func__, nconfig );
 }
@@ -2528,6 +2935,8 @@ int main( int argc, char *argv[] ) {
     errors += test_push_move();
     errors += test_tile_exit();
     errors += test_gauss_kspace();
+    errors += test_species_q_equiv();
+    errors += test_species_q_inject();
     errors += test_plasma_osc();
     errors += test_weibel();
     errors += test_kspace_rotate();

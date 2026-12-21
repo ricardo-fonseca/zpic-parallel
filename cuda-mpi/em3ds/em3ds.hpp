@@ -13,6 +13,7 @@
 #include "charge.hpp"
 #include "current.hpp"
 #include "species.hpp"
+#include "density/custom.cuh"
 
 namespace em3ds {
 

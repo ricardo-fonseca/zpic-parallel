@@ -83,6 +83,7 @@ SOURCE += udist.cu
 SOURCE += species.cu
 
 SOURCE += part3d/particles.cu
+SOURCE += part3d/particles_q.cu
 
 # Simulation driver (tests / benchmarks such as the Weibel instability)
 MAIN = main.cu

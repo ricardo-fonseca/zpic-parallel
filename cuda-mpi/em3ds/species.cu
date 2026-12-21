@@ -594,6 +594,26 @@ void move(
 }
 
 /**
+ * @brief Charge of particle i in accumulator units
+ *
+ * @note For particles with an individual charge (species_q) the reference
+ *       value qs (charge q, see acc::units()) is weighted by q_i / q, which
+ *       is in [0,1], so the accumulator units (and overflow bounds) are those
+ *       of the reference charge. The weight is exactly 1 for q_i = q.
+ *
+ * @tparam V        Particle data view type
+ * @param qs        Reference particle charge, in accumulator units
+ * @param pq        Individual particle charges (tile), unused without them
+ * @param q         Reference particle charge
+ * @param i         Particle index (tile)
+ */
+template< class V >
+__device__ inline float part_qs( float const qs, float const * __restrict__ pq, float const q, int const i ) {
+    if constexpr ( has_charge< V > ) return qs * ( pq[i] / q );
+    else return qs;
+}
+
+/**
  * @brief Moves a single particle, depositing current (time centered) and
  *        charge (new position) into the shared memory accumulators
  *
@@ -764,6 +784,10 @@ void move_deposit(
     float * dev_J   = reinterpret_cast< float * > ( current.tile_buffer(tile_id));
     float * dev_rho = charge.tile_buffer(tile_id);
 
+    // Individual particle charges (species_q)
+    [[maybe_unused]] float const * __restrict__ pq = nullptr;
+    if constexpr ( has_charge< V > ) pq = &part.q[ part_offset ];
+
     // Process particles in sets of at most set_np particles
     for( int set_begin = begin; set_begin < end; set_begin += set_np ) {
         const int set_end = ( set_begin + set_np < end ) ? set_begin + set_np : end;
@@ -778,7 +802,7 @@ void move_deposit(
             int3   pix = ix[i];
             float3 px  = x[i];
 
-            move_dep_part<A>( J, rho, plane, ystride, zstride, dt_dx, qs, u[i], pix, px );
+            move_dep_part<A>( J, rho, plane, ystride, zstride, dt_dx, part_qs<V>( qs, pq, q, i ), u[i], pix, px );
 
             // Store result
             x[i]  = px;
@@ -895,6 +919,10 @@ void push_move_deposit(
     float * dev_J   = reinterpret_cast< float * > ( current.tile_buffer(tile_id));
     float * dev_rho = charge.tile_buffer(tile_id);
 
+    // Individual particle charges (species_q)
+    [[maybe_unused]] float const * __restrict__ pq = nullptr;
+    if constexpr ( has_charge< V > ) pq = &part.q[ part_offset ];
+
     double energy = 0;
 
     // Process particles in sets of at most set_np particles
@@ -917,11 +945,19 @@ void push_move_deposit(
 
             // Advance momentum
             float3 pu = u[i];
-            if constexpr ( type == species_base::pusher::boris ) pu = dudt_boris( alpha, e, b, pu, energy );
-            if constexpr ( type == species_base::pusher::euler ) pu = dudt_boris_euler( alpha, e, b, pu, energy );
+            if constexpr ( has_charge< V > ) {
+                // Particle energy weighted by q_i / q
+                double part_energy = 0;
+                if constexpr ( type == species_base::pusher::boris ) pu = dudt_boris( alpha, e, b, pu, part_energy );
+                if constexpr ( type == species_base::pusher::euler ) pu = dudt_boris_euler( alpha, e, b, pu, part_energy );
+                energy += ( pq[i] / q ) * part_energy;
+            } else {
+                if constexpr ( type == species_base::pusher::boris ) pu = dudt_boris( alpha, e, b, pu, energy );
+                if constexpr ( type == species_base::pusher::euler ) pu = dudt_boris_euler( alpha, e, b, pu, energy );
+            }
 
             // Move particle, deposit current and charge
-            move_dep_part<A>( J, rho, plane, ystride, zstride, dt_dx, qs, pu, pix, px );
+            move_dep_part<A>( J, rho, plane, ystride, zstride, dt_dx, part_qs<V>( qs, pq, q, i ), pu, pix, px );
             tracker.check( i, pix );
 
             // Store result
@@ -961,13 +997,14 @@ void push_move_deposit(
  * @note Launch with grid( local tiles )
  *
  * @param part      Particle data
- * @param q         Species charge per particle
+ * @param q_ref     Species (reference) charge per particle; particles with an
+ *                  individual charge (species_q) use their own charge
  * @param charge    Charge density grid
  */
 template< class V >
 __global__
 void dep_charge_all(
-    V const part, const float q,
+    V const part, const float q_ref,
     grid::tiled3d_view<float> charge )
 {
     const int tid      = blockIdx.x;
@@ -993,6 +1030,8 @@ void dep_charge_all(
     const int zstride = charge.tile_zstride();
 
     for( int i = gpu::block::thread_rank(); i < np; i += gpu::block::num_threads() ) {
+        float q = q_ref;
+        if constexpr ( has_charge< V > ) q = part.q[ part_off + i ];
         dep_nodes<acc::fp32>( rho, 0, ystride, zstride, ix[i], x[i], q );
     }
 
@@ -1957,7 +1996,8 @@ void species_t<P>::save_phasespace(
     gpu::device::free( d_data );
 }
 
-/// @brief Explicit instantiation (species)
+/// @brief Explicit instantiations (species, species_q)
 template class species_t< part3d::particles >;
+template class species_t< part3d_q::particles >;
 
 } // namespace em3ds
