@@ -284,8 +284,9 @@ void test_lwfa( run_options const & opt ) {
     int const imax  = opt.get_imax( 3 * box.x / dt );
     int const ndump = opt.get_ndump( 100 );
 
-    // Open boundaries along x (moving window), periodic along y
-    em2d::simulation sim( ntiles, tile_dims, box, dt, opt.partition, make_int2( 0, 1 ) );
+    // Moving window along x, periodic along y
+    em2d::simulation sim( ntiles, tile_dims, box, dt, opt.partition,
+        { .x = axis_type::moving_window, .y = axis_type::periodic } );
 
     // Background plasma
     uint2 const ppc = make_uint2( 4, 4 );
@@ -307,8 +308,6 @@ void test_lwfa( run_options const & opt ) {
     laser.cos_pol = 0;
     laser.add( sim.emf );
 
-    // Moving window
-    sim.set_moving_window();
     sim.validate_bc();
 
     if ( sim.parallel.root() ) {
@@ -354,7 +353,7 @@ void test_lwfa( run_options const & opt ) {
         unsigned int const n = sim.get_iter();
         if ( ndump > 0 && n % ndump == 0 ) diag();
         bool const energy = ( n == 0 || n + 1 == static_cast<unsigned int>( imax ) );
-        sim.advance_mov_window( energy );
+        sim.advance( energy );
         if ( n == 0 ) sim.energy_info();
     }
 

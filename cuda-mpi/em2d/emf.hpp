@@ -179,9 +179,12 @@ class emf {
      * @param box               Global simulation box size
      * @param dt                Time step
      * @param parallel          Parallel partition 
+     * @param moving_window     (optional) Use a moving window along x,
+     *                          defaults to false. Requires non periodic x
+     *                          boundaries (emf::bc::none, the default)
      */
     emf( uint2 const global_ntiles, uint2 const tile_dims, float2 const box,
-        double const dt, mpi::cart2d & parallel ) : 
+        double const dt, mpi::cart2d & parallel, bool const moving_window = false ) : 
         dx( make_float2( box.x / ( tile_dims.x * global_ntiles.x ), box.y / ( tile_dims.y * global_ntiles.y ) ) ),
         dt( dt ), box(box)
     {
@@ -221,6 +224,12 @@ class emf {
         // Zero fields
         E -> zero();
         B -> zero();
+
+        // Moving window along x
+        if ( moving_window ) {
+            if ( parallel.periodic.x ) util::fatal( "emf: the moving window requires non periodic x boundaries" );
+            mov_window.init( dx.x );
+        }
 
         // Default boundary conditions follow the partition periodicity:
         // periodic where the partition is periodic, none otherwise
@@ -298,31 +307,6 @@ class emf {
      * @return moving_window const&
      */
     moving_window const & get_moving_window() const noexcept { return mov_window; }
-
-    /**
-     * @brief Turns on the moving window algorithm
-     * 
-     * Sets both x boundaries to emf::bc::none. Can only be called before the
-     * simulation has started (iter = 0); calls util::fatal() otherwise or if
-     * the x boundaries are periodic.
-     */
-    void set_moving_window() { 
-        if ( iter != 0 ) {
-            util::fatal( "set_moving_window() called with iter != 0" );
-        }
-
-        // Use the global values, local values may have been reset on internal ranks
-        if ( global_bc.x.lower == emf::bc::periodic ) {
-            util::fatal( "Unable to set_moving_window() with periodic x boundaries" );
-        }
-
-        mov_window.init( dx.x );
-
-        // Correct boundary conditions
-        auto new_bc = global_bc;
-        new_bc.x.lower = new_bc.x.upper = emf::bc::none;
-        set_bc( new_bc );
-    }
 
     /**
      * @brief Updates all guard cells after the field values have been

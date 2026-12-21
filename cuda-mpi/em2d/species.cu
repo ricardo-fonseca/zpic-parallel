@@ -52,9 +52,10 @@ int constexpr opt_move_min_blocks = 2048;
  * @param dt_               Time step
  * @param id_               Species unique identifier
  * @param parallel          Parallel configuration
+ * @param moving_window     Use a moving window along x
  */
 void species::initialize( float2 const box_, uint2 const global_ntiles, uint2 const tile_dims,
-    double const dt_, int const id_, mpi::cart2d & parallel ) {
+    double const dt_, int const id_, mpi::cart2d & parallel, bool const moving_window ) {
     
     // Store simulation box size
     box = box_;
@@ -93,6 +94,12 @@ void species::initialize( float2 const box_, uint2 const global_ntiles, uint2 co
     if ( parallel.periodic.y ) {
         if ( global_bc.y.lower == bc::open ) global_bc.y.lower = bc::periodic;
         if ( global_bc.y.upper == bc::open ) global_bc.y.upper = bc::periodic;
+    }
+
+    // Moving window along x (before validating the boundary conditions)
+    if ( moving_window ) {
+        if ( parallel.periodic.x ) util::fatal( "species: the moving window requires non periodic x boundaries" );
+        mov_window.init( dx.x );
     }
 
     // Validate boundary conditions against the parallel partition

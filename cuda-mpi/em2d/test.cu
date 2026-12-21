@@ -4070,7 +4070,7 @@ int test_push() {
             em2d::species s( "electrons", -1.0, make_uint2( 2, 2 ) );
             s.set_udist( em2d::udist::thermal( make_float3( 0.4, 0.4, 0.4 ) ) );
             s.push_type = euler ? em2d::species::pusher::euler : em2d::species::pusher::boris;
-            s.initialize( box, ntiles, tile_dims, dt, 0, parallel );
+            s.initialize( box, ntiles, tile_dims, dt, 0, parallel, false );
 
             // Randomize positions
             for( int i = 0; i < 3; i++ ) s.advance();
@@ -4238,9 +4238,9 @@ void test_species_config( uint2 const pdims, uint2 const tile_dims, uint2 const 
     float2 const box = make_float2( dxv[0] * n[0], dxv[1] * n[1] );
     double const dt = 0.9 / std::sqrt( 1/(dxv[0]*dxv[0]) + 1/(dxv[1]*dxv[1]) );
 
-    em2d::emf emf( ntiles, tile_dims, box, dt, parallel );
+    em2d::emf emf( ntiles, tile_dims, box, dt, parallel, c.mov_window );
     emf.set_bc( eb );
-    em2d::current cur( ntiles, tile_dims, box, dt, parallel );
+    em2d::current cur( ntiles, tile_dims, box, dt, parallel, c.mov_window );
     cur.set_bc( cb );
 
     em2d::species elec( "electrons", -1.0, make_uint2( 1, 2 ) );
@@ -4252,21 +4252,14 @@ void test_species_config( uint2 const pdims, uint2 const tile_dims, uint2 const 
     elec.set_bc( sb );
     elec.deposit_type = c.deposit;
     if ( c.deposit_max_np > 0 ) elec.deposit_max_np = c.deposit_max_np;
-    elec.initialize( box, ntiles, tile_dims, dt, 0, parallel );
+    elec.initialize( box, ntiles, tile_dims, dt, 0, parallel, c.mov_window );
 
     em2d::species ions( "ions", 4.0, make_uint2( 1, 2 ) );
     ions.set_udist( em2d::udist::thermal( make_float3( 0.1, 0.1, 0.1 ) ) );
     ions.set_bc( sb );
     ions.deposit_type = c.deposit;
     if ( c.deposit_max_np > 0 ) ions.deposit_max_np = c.deposit_max_np;
-    ions.initialize( box, ntiles, tile_dims, dt, 1, parallel );
-
-    if ( c.mov_window ) {
-        emf.set_moving_window();
-        cur.set_moving_window();
-        elec.set_moving_window();
-        ions.set_moving_window();
-    }
+    ions.initialize( box, ntiles, tile_dims, dt, 1, parallel, c.mov_window );
 
     // Charge grid
     bounds_2d<unsigned int> gc;
@@ -4294,13 +4287,8 @@ void test_species_config( uint2 const pdims, uint2 const tile_dims, uint2 const 
     int const niter = c.mov_window ? 24 : 8;
     for( int it = 0; it < niter; it++ ) {
         cur.zero();
-        if ( c.mov_window ) {
-            elec.advance_mov_window( emf, cur );
-            ions.advance_mov_window( emf, cur );
-        } else {
-            elec.advance( emf, cur );
-            ions.advance( emf, cur );
-        }
+        elec.advance( emf, cur );
+        ions.advance( emf, cur );
         cur.advance();
         emf.advance( cur );
 
@@ -4492,7 +4480,7 @@ int test_reflect() {
 
             em2d::species s( "electrons", -1.0, make_uint2( 1, 1 ) );
             s.set_bc( em2d::species::bc_type( em2d::species::bc::reflecting ) );
-            s.initialize( box, ntiles, tile_dims, dt, 0, parallel );
+            s.initialize( box, ntiles, tile_dims, dt, 0, parallel, false );
 
             // Unique |u| components, random signs
             set_u( s.get_particles(), [&]( host_part const & h ) {
@@ -4627,9 +4615,8 @@ int test_mov_window_emf() {
         // Moving window
         uint2  const wtiles = make_uint2( gdims.x / tile_dims.x, gdims.y / tile_dims.y );
         float2 const wbox   = make_float2( dx.x * gdims.x, dx.y * gdims.y );
-        em2d::emf win( wtiles, tile_dims, wbox, dt, parallel );
+        em2d::emf win( wtiles, tile_dims, wbox, dt, parallel, true );
         win.set_bc( eb );
-        win.set_moving_window();
         laser.add( win );
 
         // Static box
@@ -4726,20 +4713,19 @@ int test_mov_window_inj() {
             if ( ntiles.x < dims.x || ntiles.y < dims.y ) return;
 
             mpi::cart2d parallel( dims, make_int2( 0, 1 ) );
-            em2d::emf emf( ntiles, tile_dims, box, dt, parallel );
-            em2d::current cur( ntiles, tile_dims, box, dt, parallel );
+            em2d::emf emf( ntiles, tile_dims, box, dt, parallel, true );
+            em2d::current cur( ntiles, tile_dims, box, dt, parallel, true );
 
             em2d::species s( "electrons", -1.0, ppc );
             s.set_density( * prof.p );
-            s.initialize( box, ntiles, tile_dims, dt, 0, parallel );
-            s.set_moving_window();
+            s.initialize( box, ntiles, tile_dims, dt, 0, parallel, true );
 
             uint2 const gn = s.get_particles().get_global_ntiles();
             size_t bad_pos = 0, bad_prof = 0, bad_tile = 0, dup = 0, bad_np = 0;
             for( int it = 0; it <= niter; it++ ) {
                 if ( it > 0 ) {
                     cur.zero();
-                    s.advance_mov_window( emf, cur );
+                    s.advance( emf, cur );
                 }
                 int const nm = s.get_moving_window().n_move();
 
@@ -4871,8 +4857,8 @@ int test_cathode_inj() {
         upper.start = -3.0;
         upper.end   = 7.3;
 
-        lower.initialize( box, ntiles, tile_dims, dt, 0, parallel );
-        upper.initialize( box, ntiles, tile_dims, dt, 1, parallel );
+        lower.initialize( box, ntiles, tile_dims, dt, 0, parallel, false );
+        upper.initialize( box, ntiles, tile_dims, dt, 1, parallel, false );
 
         em2d::current cur( ntiles, tile_dims, box, dt, parallel );
 
@@ -4979,8 +4965,8 @@ int test_cathode_push() {
 
         em2d::cathode lower( "cathode-lower", -1.0f, make_uint2( 2, 2 ), edge::lower, 1.5f );
         em2d::cathode upper( "cathode-upper",  2.0f, make_uint2( 2, 3 ), edge::upper, 0.8f );
-        lower.initialize( box, ntiles, tile_dims, dt, 0, parallel );
-        upper.initialize( box, ntiles, tile_dims, dt, 1, parallel );
+        lower.initialize( box, ntiles, tile_dims, dt, 0, parallel, false );
+        upper.initialize( box, ntiles, tile_dims, dt, 1, parallel, false );
 
         em2d::emf emf( ntiles, tile_dims, box, dt, parallel );
         fill_all( * emf.E, [&]( int c, int, int, bool ) { return ( c == 1 ) ? Ey : 0.0f; } );
@@ -5063,7 +5049,8 @@ double test_cathode_emf_config( uint2 const pdims, edge::pos const wall,
     float2 const box       = make_float2( dx.x * gdims.x, dx.y * gdims.y );
     double const dt        = 0.99 * em2d::emf::courant( dx );
 
-    em2d::simulation sim( ntiles, tile_dims, box, dt, pdims, make_int2( 0, 1 ) );
+    em2d::simulation sim( ntiles, tile_dims, box, dt, pdims,
+        { .x = axis_type::bounded, .y = axis_type::periodic } );
 
     // Boundary conditions at the injection wall
     {
@@ -5179,7 +5166,8 @@ double test_cathode_gauss_config( uint2 const pdims, bool const inj_current ) {
     double const dt        = 0.9 * em2d::emf::courant( dx );
     int const n[2] = { (int) gdims.x, (int) gdims.y };
 
-    em2d::simulation sim( ntiles, tile_dims, box, dt, pdims, make_int2( 0, 1 ) );
+    em2d::simulation sim( ntiles, tile_dims, box, dt, pdims,
+        { .x = axis_type::bounded, .y = axis_type::periodic } );
     {
         auto ebc = sim.emf.get_bc();
         auto jbc = sim.current.get_bc();
@@ -5292,16 +5280,15 @@ struct diag_setup {
 
     diag_setup( uint2 const pdims, int const niter ) :
         parallel( pdims, make_int2( 0, 1 ) ),
-        emf( ntiles, tile_dims, box, dt, parallel ),
-        cur( ntiles, tile_dims, box, dt, parallel ),
+        emf( ntiles, tile_dims, box, dt, parallel, true ),
+        cur( ntiles, tile_dims, box, dt, parallel, true ),
         s( "electrons", -1.0f, make_uint2( 2, 2 ) )
     {
         s.set_udist( em2d::udist::thermal( make_float3( 0.1, 0.2, 0.15 ), make_float3( -0.05, 0.1, 0.02 ) ) );
-        s.initialize( box, ntiles, tile_dims, dt, 0, parallel );
-        s.set_moving_window();
+        s.initialize( box, ntiles, tile_dims, dt, 0, parallel, true );
         for( int i = 0; i < niter; i++ ) {
             cur.zero();
-            s.advance_mov_window( emf, cur );
+            s.advance( emf, cur );
         }
     }
 
@@ -5610,9 +5597,9 @@ int test_plasma_osc() {
             em2d::current cur( ntiles, tile_dims, box, dt, parallel );
 
             em2d::species elec( "electrons", -1.0, make_uint2( 2, 2 ) );
-            elec.initialize( box, ntiles, tile_dims, dt, 0, parallel );
+            elec.initialize( box, ntiles, tile_dims, dt, 0, parallel, false );
             em2d::species ions( "ions", 1000.0, make_uint2( 2, 2 ) );
-            ions.initialize( box, ntiles, tile_dims, dt, 1, parallel );
+            ions.initialize( box, ntiles, tile_dims, dt, 1, parallel, false );
 
             float const A = 1e-3;
             set_u( elec.get_particles(), [&]( host_part const & h ) {
@@ -5717,7 +5704,7 @@ int test_count_seg() {
             s.push_block      = push_block;
             s.deposit_type    = ( dep == 2 ) ? em2d::species::deposit::fp32 : em2d::species::deposit::fixed64;
             if ( dep == 1 ) s.deposit_max_np = 7;
-            s.initialize( box, ntiles, tile_dims, dt, 0, parallel );
+            s.initialize( box, ntiles, tile_dims, dt, 0, parallel, false );
 
             set_u( s.get_particles(), [&]( host_part const & h ) {
                 return make_float3(
@@ -5914,8 +5901,8 @@ int test_tile_exit() {
             em2d::species sa( "a", -1.0f, make_uint2( 2, 3 ) ), sb( "b", -1.0f, make_uint2( 2, 3 ) );
             sa.set_udist( em2d::udist::thermal( make_float3( 0.1, 0.2, 0.3 ) ) );
             sb.set_udist( em2d::udist::thermal( make_float3( 0.1, 0.2, 0.3 ) ) );
-            sa.initialize( box, ntiles, tile_dims, dt, 1, parallel );
-            sb.initialize( box, ntiles, tile_dims, dt, 1, parallel );
+            sa.initialize( box, ntiles, tile_dims, dt, 1, parallel, false );
+            sb.initialize( box, ntiles, tile_dims, dt, 1, parallel, false );
             part2d::particles & pa = sa.get_particles();
             part2d::particles & pb = sb.get_particles();
             shift_cells( pa );

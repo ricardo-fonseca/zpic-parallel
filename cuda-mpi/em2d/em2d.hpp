@@ -7,6 +7,7 @@
 #include "parallel/mpi.hpp"
 #include "parallel/partition.hpp"
 #include "core/gpu.cuh"
+#include "core/axes.hpp"
 
 #include "emf.hpp"
 #include "current.hpp"
@@ -98,6 +99,21 @@ class simulation {
         energy_iter = iter;
     }
 
+    /**
+     * @brief Checks the axis types (the moving window is only allowed along x)
+     *
+     * @note Calls util::fatal() on invalid values
+     *
+     * @param axes  Axis types
+     * @return      The same axis types
+     */
+    static axes2 check_axes( axes2 const axes ) {
+        if ( axes.y == axis_type::moving_window ) {
+            util::fatal( "simulation: the moving window is only supported along x" );
+        }
+        return axes;
+    }
+
     public:
 
     /// @brief Global number of tiles
@@ -108,6 +124,8 @@ class simulation {
     const float2 box;
     /// @brief Time step
     const float dt;
+    /// @brief Axis types (periodic, bounded or moving window)
+    const axes2 axes;
 
     /// @brief MPI parallel partition
     mpi::cart2d parallel;
@@ -123,40 +141,33 @@ class simulation {
     /**
      * @brief Construct a new simulation object
      * 
-     * @note Global periodic boundaries are set to true
+     * The axis types are set at construction, since they determine the
+     * parallel partition (periodic or not) and the moving window (x axis
+     * only). The default is periodic along both axes:
+     *
+     *      em2d::simulation sim( ntiles, tile_dims, box, dt, partition,
+     *          { .x = axis_type::moving_window } );
+     *
+     * Bounded axes use emf::bc::none / current::bc::none /
+     * species::bc::open boundaries by default; use the set_bc() methods
+     * for other boundary types.
      * 
      * @param global_ntiles     Global number of tiles
-     * @param nx                Individual tile grid size
+     * @param tile_dims         Individual tile grid size
      * @param box               Global simulation box size
      * @param dt                Time step
      * @param partition         Parallel partition (number of parallel nodes in each direction)
+     * @param axes              (optional) Axis types, defaults to periodic
+     *                          along x and y
      */
     simulation( const uint2 global_ntiles, const uint2 tile_dims, const float2 box, const float dt, 
-        const uint2 partition ):
+        const uint2 partition, axes2 const axes = {} ):
         iter(0), 
         global_ntiles( global_ntiles ), tile_dims( tile_dims ), box( box ), dt( dt ), 
-        parallel( partition ),
-        emf( global_ntiles, tile_dims, box, dt, parallel ),
-        current( global_ntiles, tile_dims, box, dt, parallel ) {
-    }
-
-    /**
-     * @brief Construct a new simulation object
-     * 
-     * @param global_ntiles     Global number of tiles
-     * @param nx                Individual tile grid size
-     * @param box               Global simulation box size
-     * @param dt                Time step
-     * @param partition         Parallel partition (number of parallel nodes in each direction)
-     * @param periodic          Global periodic boundaries
-     */
-    simulation( const uint2 global_ntiles, const uint2 tile_dims, const float2 box, const float dt, 
-        const uint2 partition, const int2 periodic ):
-        iter(0), 
-        global_ntiles( global_ntiles ), tile_dims( tile_dims ), box( box ), dt( dt ), 
-        parallel( partition, periodic ),
-        emf( global_ntiles, tile_dims, box, dt, parallel ),
-        current( global_ntiles, tile_dims, box, dt, parallel ) {
+        axes( check_axes( axes ) ),
+        parallel( partition, make_int2( axes.x == axis_type::periodic, axes.y == axis_type::periodic ) ),
+        emf( global_ntiles, tile_dims, box, dt, parallel, axes.x == axis_type::moving_window ),
+        current( global_ntiles, tile_dims, box, dt, parallel, axes.x == axis_type::moving_window ) {
     }
 
     /**
@@ -179,24 +190,14 @@ class simulation {
     };
 
     /**
-     * @brief Turns on the moving window algorithm
-     * 
-     */
-    void set_moving_window() {
-        emf.set_moving_window();
-        current.set_moving_window();
-        for ( auto & sp : species )
-            sp->set_moving_window();
-    }
-
-    /**
      * @brief Adds particle species to the simulation
      *
      * @param s     Particle species 
      */
     void add_species( class species & s ) {
         species.push_back( &s );
-        s.initialize( box, global_ntiles, tile_dims, dt, species.size(), parallel );
+        s.initialize( box, global_ntiles, tile_dims, dt, species.size(), parallel,
+            axes.x == axis_type::moving_window );
     }
 
     /**
@@ -302,7 +303,8 @@ class simulation {
     }
 
     /**
-     * @brief Advance simulation 1 iteration
+     * @brief Advance simulation 1 iteration (including the moving window,
+     *        if used)
      *
      * @param energy    (optional) Compute the energy diagnostic for this
      *                  iteration: the field energy is computed before the
@@ -334,34 +336,6 @@ class simulation {
     }
 
     /**
-     * @brief Advance simulation 1 iteration using a moving window
-     *
-     * @param energy    (optional) Compute the energy diagnostic for this
-     *                  iteration, see advance( energy ). Defaults to false.
-     */
-    void advance_mov_window( bool const energy = false ) {
-
-        // Field energy (time n) for the energy diagnostic
-        if ( energy ) store_fld_energy();
-
-        // Zero global current
-        current.zero( );
-
-        // Advance all species
-        for ( auto & sp : species ) {
-            sp -> advance_mov_window( emf, current );
-        }
-
-        // Update current edge values and guard cells
-        current.advance();
-        
-        // Advance EM fields
-        emf.advance( current );
-
-        iter++;
-    }
-
-    /**
      * @brief Get current iteration value
      * 
      * @return unsigned int     Iteration
@@ -377,8 +351,7 @@ class simulation {
 
     /**
      * @brief Checks if energy diagnostic data is available, i.e. if the last
-     *        iteration was advanced with advance( true ) /
-     *        advance_mov_window( true )
+     *        iteration was advanced with advance( true )
      *
      * @return  `true` if the data is available
      */
@@ -399,8 +372,8 @@ class simulation {
      *        species and field energy per component), time centered at
      *        iteration get_energy_iter()
      *
-     * @note Requires the last iteration to be advanced with advance( true )
-     *       (or advance_mov_window( true )), calls util::fatal() otherwise
+     * @note Requires the last iteration to be advanced with advance( true ),
+     *       calls util::fatal() otherwise
      * @note Collective operation, must be called by all MPI nodes
      *
      * @param part_ene      (out) Particle energy of each species
@@ -428,8 +401,7 @@ class simulation {
      *
      * @note The energies are time centered at the time level of the fields
      *       before the last particle advance (n = iter - 1): the last
-     *       iteration must be advanced with advance( true ) (or
-     *       advance_mov_window( true ))
+     *       iteration must be advanced with advance( true )
      * @note must be called by all MPI nodes
      */
     void energy_info() {
