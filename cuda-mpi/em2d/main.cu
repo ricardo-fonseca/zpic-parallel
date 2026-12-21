@@ -98,6 +98,8 @@ struct run_options {
     int push_block = 0;
     /// @brief Moving window shift in the Yee kernels (true) or with x_shift_left() (false)
     bool yee_shift = true;
+    /// @brief Implementation of the current filter along x
+    em2d::current::filter_impl filter = em2d::current::filter_impl::x_fused;
 
     /// @brief Sets the current deposit options of a species
     void set_deposit( em2d::species & sp ) const {
@@ -316,6 +318,7 @@ void test_lwfa( run_options const & opt ) {
 
     // Current filtering (same as the q3d LWFA test)
     sim.current.set_filter( em2d::filter::compensated( em2d::filter::axis::x, 4 ) );
+    sim.current.filter_mode = opt.filter;
 
     // Background plasma
     uint2 const ppc = make_uint2( 4, 4 );
@@ -356,7 +359,10 @@ void test_lwfa( run_options const & opt ) {
         std::cout << "Diagnostics      : ";
         if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
         else std::cout << "none\n";
-        std::cout << "Current filter   : x, compensated binomial (4 passes + compensator)\n";
+        std::cout << "Current filter   : x, compensated binomial (4 passes + compensator), ";
+        if ( sim.current.filter_fused() ) std::cout << "fused kernel\n";
+        else std::cout << "one kernel per pass"
+            << ( ( opt.filter == em2d::current::filter_impl::pass ) ? "\n" : " (x guard cells only)\n" );
         std::cout << "Window shift     : " << ( opt.yee_shift ? "in the Yee kernels\n" : "x_shift_left()\n" );
         std::cout << "Laser            : " << laser << '\n';
     }
@@ -492,7 +498,7 @@ void test_gc( run_options const & opt ) {
 void cli_help( char * argv0 ) {
     std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-p px,py] [-g nx,ny] [-T tx,ty]\n";
     std::cerr << "       [-n iter] [-d ndump] [-x splitter] [-m mode] [-c] [-b blocks]\n";
-    std::cerr << "       [-k threads] [-w mode]\n";
+    std::cerr << "       [-k threads] [-w mode] [-f mode]\n";
     std::cerr << '\n';
     std::cerr << "Options:\n";
     std::cerr << "  -h              Display this message and exit\n";
@@ -528,6 +534,11 @@ void cli_help( char * argv0 ) {
     std::cerr << "  -w <mode>       Moving window shift of E and B (lwfa): 'yee' (default, in\n";
     std::cerr << "                  the Yee kernels) or 'shift' (x_shift_left() and guard\n";
     std::cerr << "                  cell update), see emf::yee_shift\n";
+    std::cerr << "  -f <mode>       Current filter along x (lwfa): 'fused' (default, all passes\n";
+    std::cerr << "                  in one kernel, if possible), 'xgc' (one kernel per pass,\n";
+    std::cerr << "                  only the x guard cells updated between passes) or 'pass'\n";
+    std::cerr << "                  (one kernel per pass, all guard cells updated), see\n";
+    std::cerr << "                  current::filter_mode\n";
     std::cerr << '\n';
     std::cerr << "Available tests: weibel, lwfa, gc\n";
 }
@@ -559,7 +570,7 @@ int main( int argc, char *argv[] ) {
     std::string test = "weibel";
     int silent = 0;
     int c;
-    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:x:m:cb:k:w:" ) ) != -1 ) {
+    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:x:m:cb:k:w:f:" ) ) != -1 ) {
         bool ok = true;
         switch ( c ) {
         case 't':
@@ -606,6 +617,12 @@ int main( int argc, char *argv[] ) {
         case 'w':
             if ( std::string( optarg ) == "yee" ) opt.yee_shift = true;
             else if ( std::string( optarg ) == "shift" ) opt.yee_shift = false;
+            else ok = false;
+            break;
+        case 'f':
+            if ( std::string( optarg ) == "fused" ) opt.filter = em2d::current::filter_impl::x_fused;
+            else if ( std::string( optarg ) == "xgc" ) opt.filter = em2d::current::filter_impl::x_gc;
+            else if ( std::string( optarg ) == "pass" ) opt.filter = em2d::current::filter_impl::pass;
             else ok = false;
             break;
         case 's':

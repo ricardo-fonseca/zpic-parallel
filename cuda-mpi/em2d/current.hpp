@@ -234,6 +234,7 @@ class current {
 
         // Disable filtering by default
         filter = std::make_unique<filter::none>( );
+        filter_passes.clear();
     };
     
     current( const current& ) = delete;
@@ -294,6 +295,7 @@ class current {
      */
     void set_filter( const filter::digital & new_filter ) {
         filter = new_filter.clone();
+        filter_passes = filter -> get_passes();
     }
 
     /**
@@ -302,6 +304,49 @@ class current {
      * @return const filter::digital& 
      */
     const filter::digital & get_filter() const noexcept { return *filter; }
+
+    /**
+     * @brief Implementation of a filter along x, see apply_filter()
+     *
+     * All give the same result (bit for bit), the other filter directions
+     * always use `pass`:
+     * - pass:      one kernel per pass, all guard cells and wall images are
+     *              updated after every pass (filter::digital::apply(),
+     *              reference, kept for testing)
+     * - x_gc:      one kernel per pass, only the x guard cells (and the x
+     *              wall images) are updated between passes
+     * - x_fused:   all passes in a single kernel, if possible (see
+     *              filter_fused()), otherwise x_gc
+     */
+    enum class filter_impl { pass, x_gc, x_fused };
+
+    /// @brief Implementation of a filter along x (default x_fused)
+    filter_impl filter_mode = filter_impl::x_fused;
+
+    /// @brief Maximum number of passes of the fused x filter
+    static constexpr int filter_x_max_passes = 16;
+
+    /**
+     * @brief Returns true if apply_filter() uses the fused x filter kernel
+     *
+     * @note Requires filter_mode = x_fused, a filter along x with at most
+     *       filter_x_max_passes passes, and fewer passes than the tile size
+     *       along x, a single rank along x (the neighbouring tiles must all
+     *       be local), and enough shared memory.
+     */
+    bool filter_fused() const;
+
+    /**
+     * @brief Apply the digital filter
+     * 
+     * @note Every pass also processes the first upper guard column / row
+     *       (upper wall nodes), and the wall images are refreshed after
+     *       every pass. Guard cells and images must be valid on entry (see
+     *       advance()).
+     *
+     * @note For a filter along x only, see filter_mode and current.cu.
+     */
+    void apply_filter();
 
     /**
      * @brief Advances electric current density 1 time step
@@ -331,6 +376,44 @@ class current {
      * @param jc    Current component to save
      */
     void save( fcomp::cart const jc ) const;
+
+    private:
+
+    /// @brief Kernel passes of the filter (filter -> get_passes())
+    std::vector< filter::digital::kernel3 > filter_passes;
+
+    /**
+     * @brief Device scratch buffer (edge columns of all tiles) for the fused
+     *        x filter, grown as needed
+     */
+    struct scratch_buffer {
+        char * ptr = nullptr;
+        std::size_t size = 0;
+
+        scratch_buffer() = default;
+        scratch_buffer( const scratch_buffer & ) = delete;
+        scratch_buffer & operator=( const scratch_buffer & ) = delete;
+        ~scratch_buffer() { gpu::device::free( ptr ); }
+
+        /// @brief Get a buffer of at least n bytes
+        char * get( std::size_t const n ) {
+            if ( n > size ) {
+                gpu::device::free( ptr );
+                ptr  = gpu::device::malloc<char>( n );
+                size = n;
+            }
+            return ptr;
+        }
+    } filter_scratch;
+
+    /// @brief Shared memory available per block (bytes, 0 - not queried yet)
+    mutable std::size_t filter_shm_limit = 0;
+
+    /// @brief Shared memory needed by the fused x filter kernel (bytes)
+    std::size_t filter_x_shm() const;
+
+    /// @brief All passes of the x filter in a single kernel
+    void apply_filter_x_fused();
 };
 
 } // namespace em2d

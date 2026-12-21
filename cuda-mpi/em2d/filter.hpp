@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <vector>
 #include <functional>
 
 // Also provides coord::cart2d and util::fatal()
@@ -67,7 +68,33 @@ class digital {
      */
     using hook = std::function<void()>;
 
+    /// @brief 3-point kernel [a,b,c]
+    struct kernel3 {
+        float a, b, c;
+    };
+
     virtual std::unique_ptr<digital> clone() const = 0;
+
+    /**
+     * @brief Get the filter direction(s)
+     *
+     * @note filter::none returns axis::xy (no passes)
+     */
+    virtual axis get_dirs() const = 0;
+
+    /**
+     * @brief Get the kernel passes, in the order they are applied by
+     *        apply()
+     *
+     * @note Used by implementations that apply the passes themselves (see
+     *       current::apply_filter()); must match do_apply() exactly
+     */
+    virtual std::vector< kernel3 > get_passes() const = 0;
+
+    /**
+     * @brief Returns true if the filter does nothing
+     */
+    bool empty() const { return get_passes().empty(); }
 
     /**
      * @brief Apply the filter
@@ -112,6 +139,9 @@ class none final : public digital {
         return std::make_unique<none>( *this );
     }
 
+    axis get_dirs() const override { return axis::xy; }
+    std::vector< kernel3 > get_passes() const override { return {}; }
+
     protected:
     void do_apply( grid::tiled2d_vec3<float> &, const bool, const hook & ) const override { /* do nothing */ }
 };
@@ -131,7 +161,7 @@ class binomial : public digital {
     unsigned int order;
 
     /// @brief Apply a 3-point kernel along all selected directions
-    void kernel3( grid::tiled2d_vec3<float> & fld, float a, float b, float c, const bool ext ) const {
+    void apply_kernel3( grid::tiled2d_vec3<float> & fld, float a, float b, float c, const bool ext ) const {
         switch( dirs ) {
         case( axis::x ):  fld.kernel3_x ( a, b, c, ext ); break;
         case( axis::y ):  fld.kernel3_y ( a, b, c, ext ); break;
@@ -141,7 +171,7 @@ class binomial : public digital {
 
     void do_apply( grid::tiled2d_vec3<float> & fld, const bool ext, const hook & post_pass ) const override {
         for( unsigned int i = 0; i < order; i++ ) {
-            kernel3( fld, 0.25f, 0.5f, 0.25f, ext );
+            apply_kernel3( fld, 0.25f, 0.5f, 0.25f, ext );
             if ( post_pass ) post_pass();
         }
     }
@@ -164,6 +194,12 @@ class binomial : public digital {
 
     std::unique_ptr<digital> clone() const override {
         return std::make_unique<binomial>( *this );
+    }
+
+    axis get_dirs() const override { return dirs; }
+
+    std::vector< kernel3 > get_passes() const override {
+        return std::vector< kernel3 >( order, kernel3{ 0.25f, 0.5f, 0.25f } );
     }
 };
 
@@ -188,17 +224,29 @@ class compensated final : public binomial {
         return std::make_unique<compensated>( *this );
     }
 
+    std::vector< kernel3 > get_passes() const override {
+        auto p = binomial::get_passes();
+        p.push_back( compensator() );
+        return p;
+    }
+
     protected:
 
     void do_apply( grid::tiled2d_vec3<float> & fld, const bool ext, const hook & post_pass ) const override {
         // Binomial passes
         binomial::do_apply( fld, ext, post_pass );
 
-        // Compensator, normalized kernel (a, b, a) with 2a + b = 1
+        // Compensator
+        const auto k = compensator();
+        apply_kernel3( fld, k.a, k.b, k.c, ext );
+        if ( post_pass ) post_pass();
+    }
+
+    /// @brief Compensator, normalized kernel (a, b, a) with 2a + b = 1
+    digital::kernel3 compensator() const {
         const float a = -0.25f * order;
         const float b =  1.0f  + 0.5f * order;
-        kernel3( fld, a, b, a, ext );
-        if ( post_pass ) post_pass();
+        return { a, b, a };
     }
 };
 

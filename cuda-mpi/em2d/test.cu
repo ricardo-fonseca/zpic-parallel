@@ -6038,6 +6038,142 @@ int test_energy() {
 }
 
 /**
+ * @brief Tests the implementations of the filter along x
+ *        (current::filter_mode)
+ *
+ * @details Three identical currents (random raw deposit in all tile values,
+ *          including guard cells) advanced with current::advance() (guard
+ *          cell sums, fold, guard cells / images, filter), with filter_mode
+ *          pass (reference), x_gc and x_fused, must give identical results
+ *          (all tile values, including guard cells). Periodic x, open x, and
+ *          pec / pmc x walls, periodic / pec / pmc y boundaries, and the
+ *          geometries / filters:
+ *          - 4 x 4 tiles of 16 x 8: compensated order 4 (5 passes),
+ *            binomial order 1 (1 pass)
+ *          - 3 x 4 tiles of 8 x 8: compensated order 6 (7 passes, the
+ *            largest fused filter for 8 cell tiles), binomial order 2
+ *          - 1 x 4 tiles of 16 x 8 (a single tile along x): compensated
+ *            order 4
+ *          The fused kernel must be used if and only if there is a single
+ *          rank along x.
+ */
+int test_filter_x() {
+    test_header( __func__ );
+
+    using bc = em2d::current::bc;
+    struct fx_config { bc::type x, y; char const * name; };
+    fx_config const configs[] = {
+        { bc::periodic, bc::periodic, "periodic x, periodic y" },
+        { bc::periodic, bc::pec     , "periodic x, pec y" },
+        { bc::none    , bc::pmc     , "open x, pmc y" },
+        { bc::none    , bc::periodic, "open x, periodic y" },
+        { bc::pec     , bc::pmc     , "pec x, pmc y" },
+        { bc::pmc     , bc::pec     , "pmc x, pec y" },
+    };
+
+    using ax = em2d::filter::axis;
+    struct flt_config { std::shared_ptr< em2d::filter::digital > f; char const * name; };
+    struct geometry { uint2 tile_dims, ntiles; std::vector< flt_config > filters; };
+    std::vector< geometry > const geometries = {
+        { make_uint2( 16, 8 ), make_uint2( 4, 4 ), {
+            { std::make_shared< em2d::filter::compensated >( ax::x, 4 ), "compensated x, order 4" },
+            { std::make_shared< em2d::filter::binomial >( ax::x, 1 ), "binomial x, order 1" } } },
+        { make_uint2( 8, 8 ), make_uint2( 3, 4 ), {
+            { std::make_shared< em2d::filter::compensated >( ax::x, 6 ), "compensated x, order 6" },
+            { std::make_shared< em2d::filter::binomial >( ax::x, 2 ), "binomial x, order 2" } } },
+        { make_uint2( 16, 8 ), make_uint2( 1, 4 ), {
+            { std::make_shared< em2d::filter::compensated >( ax::x, 4 ), "compensated x, order 4" } } },
+    };
+
+    // All tile values of a grid (host copy, raw bytes)
+    auto values = []( grid::tiled2d_vec3<float> const & g ) {
+        uint2 const nt = g.get_local_ntiles();
+        size_t const n = g.tile_vol * nt.x * nt.y;
+        std::vector<float3> h( n );
+        gpu::device::memcpy_tohost( h.data(), g.buffer(), n );
+        std::vector< uint8_t > b( n * sizeof( float3 ) );
+        std::memcpy( b.data(), h.data(), b.size() );
+        return b;
+    };
+    // Random values on all local tile values (including guard cells)
+    auto fill_random = []( grid::tiled2d_vec3<float> & g, std::mt19937 & gen ) {
+        std::uniform_real_distribution<float> dist( -1.0f, 1.0f );
+        uint2 const nt = g.get_local_ntiles();
+        size_t const n = g.tile_vol * nt.x * nt.y;
+        std::vector<float3> h( n );
+        for( auto & v : h ) v = make_float3( dist( gen ), dist( gen ), dist( gen ) );
+        gpu::device::memcpy_todevice( g.buffer(), h.data(), n );
+    };
+
+    using impl = em2d::current::filter_impl;
+
+    int nconfig = 0;
+    for( auto const & geo : geometries ) {
+        uint2 const tile_dims = geo.tile_dims;
+        uint2 const ntiles    = geo.ntiles;
+        uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+        float2 const dx       = make_float2( 0.25f, 0.2f );
+        float2 const box      = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+        float const dt        = 0.95f * em2d::emf::courant( dx );
+
+        for( auto const & c : configs ) {
+            for( auto const & fc : geo.filters ) {
+                for_all_partitions( [&]( uint2 const partition ) {
+                    if ( ntiles.x < partition.x || ntiles.y < partition.y ) return;
+
+                    mpi::cart2d parallel( partition,
+                        make_int2( c.x == bc::periodic, c.y == bc::periodic ) );
+                    em2d::current jr( ntiles, tile_dims, box, dt, parallel );
+                    em2d::current jg( ntiles, tile_dims, box, dt, parallel );
+                    em2d::current jf( ntiles, tile_dims, box, dt, parallel );
+                    jr.filter_mode = impl::pass;
+                    jg.filter_mode = impl::x_gc;
+                    jf.filter_mode = impl::x_fused;
+
+                    for( auto * j : { &jr, &jg, &jf } ) {
+                        auto b = j -> get_bc();
+                        b.x.lower = b.x.upper = c.x;
+                        b.y.lower = b.y.upper = c.y;
+                        j -> set_bc( b );
+                        j -> set_filter( * fc.f );
+
+                        // Identical random raw deposit
+                        std::mt19937 gen( 2024 + mpi::rank() );
+                        fill_random( * j -> J, gen );
+                    }
+                    auto const raw = values( * jr.J );
+
+                    bool const fused = jf.filter_fused();
+                    CHECK( fused == ( partition.x == 1 ), "filter_fused() %d with partition %u,%u",
+                        fused, partition.x, partition.y );
+                    CHECK( ! jr.filter_fused() && ! jg.filter_fused(), "filter_fused() true without x_fused" );
+
+                    for( auto * j : { &jr, &jg, &jf } ) j -> advance();
+
+                    auto const ref = values( * jr.J );
+                    int ok[2] = { values( * jg.J ) == ref, values( * jf.J ) == ref };
+                    MPI_Allreduce( MPI_IN_PLACE, ok, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD );
+
+                    if ( mpi::root() && partition.x == 1 && partition.y == 1 )
+                        printf( "  %u x %u tiles of %u x %u, %s, %s: x_gc %s, x_fused%s %s\n",
+                            ntiles.x, ntiles.y, tile_dims.x, tile_dims.y, c.name, fc.name,
+                            ok[0] ? "identical" : "different", fused ? "" : " (not fused)",
+                            ok[1] ? "identical" : "different" );
+                    CHECK( ok[0], "%u x %u tiles, %s, %s, partition %u,%u: x_gc results differ",
+                        ntiles.x, ntiles.y, c.name, fc.name, partition.x, partition.y );
+                    CHECK( ok[1], "%u x %u tiles, %s, %s, partition %u,%u: x_fused results differ",
+                        ntiles.x, ntiles.y, c.name, fc.name, partition.x, partition.y );
+                    CHECK( ref != raw, "current not modified" );
+                    nconfig++;
+                });
+            }
+        }
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
  * @brief Tests the moving window shift of E and B in the Yee kernels
  *        (emf::yee_shift)
  *
@@ -6248,6 +6384,7 @@ int main( int argc, char *argv[] ) {
     errors += test_yee();
     errors += test_yee_bc();
     errors += test_filter();
+    errors += test_filter_x();
     errors += test_laser();
     errors += test_gaussian();
     errors += test_dep_current();
