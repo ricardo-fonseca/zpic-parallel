@@ -1340,13 +1340,16 @@ namespace kernel {
  * @param src       Particle data
  * @param scale     Scale factor
  * @param d_data    Output data
+ * @param q_ref     Species reference charge (value of the q quantity for
+ *                  particles without individual charges)
  */
 template < part3d::quantity quant, class V >
 __global__
 void gather( 
     V src,
     const float2 scale,
-    float * const __restrict__ d_data
+    float * const __restrict__ d_data,
+    float const q_ref
 ) {
     const int  tile_id  = blockIdx.x;
     const int3 tile_idx = part3d::tile_coords( tile_id, make_int3( src.local_ntiles.x, src.local_ntiles.y, src.local_ntiles.z ) );
@@ -1365,13 +1368,14 @@ void gather(
     auto const * __restrict__ const u  = & src.u [ offset ];
 
     for( int idx = gpu::block::thread_rank(); idx < np; idx += gpu::block::num_threads() ) {
-        float val;
+        float val = q_ref;
         if constexpr( quant == part3d::quantity::x  ) val = (offx + ix[idx].x) + (0.5f + x[idx].x);
         if constexpr( quant == part3d::quantity::y  ) val = (offy + ix[idx].y) + (0.5f + x[idx].y);
         if constexpr( quant == part3d::quantity::z  ) val = (offz + ix[idx].z) + (0.5f + x[idx].z);
         if constexpr( quant == part3d::quantity::ux ) val = u[idx].x;
         if constexpr( quant == part3d::quantity::uy ) val = u[idx].y;
         if constexpr( quant == part3d::quantity::uz ) val = u[idx].z;
+        if constexpr( quant == part3d::quantity::q && has_charge< V > ) val = src.q[ offset + idx ];
         d_data[ offset + idx ] = fma( scale.x, val, scale.y );
     }
 }
@@ -1401,22 +1405,25 @@ void species_t<P>::gather( part3d::quantity quant, float * const __restrict__ d_
     // Gather data on device
     switch (quant) {
     case part3d::quantity::x : 
-        kernel::gather<part3d::quantity::x>  <<<grid,block>>> ( view, scale, d_data );
+        kernel::gather<part3d::quantity::x>  <<<grid,block>>> ( view, scale, d_data, q );
         break; 
     case part3d::quantity::y: 
-        kernel::gather<part3d::quantity::y> <<<grid,block>>> ( view, scale, d_data );
+        kernel::gather<part3d::quantity::y> <<<grid,block>>> ( view, scale, d_data, q );
         break; 
     case part3d::quantity::z: 
-        kernel::gather<part3d::quantity::z> <<<grid,block>>> ( view, scale, d_data );
+        kernel::gather<part3d::quantity::z> <<<grid,block>>> ( view, scale, d_data, q );
         break; 
     case part3d::quantity::ux: 
-        kernel::gather<part3d::quantity::ux> <<<grid,block>>> ( view, scale, d_data );
+        kernel::gather<part3d::quantity::ux> <<<grid,block>>> ( view, scale, d_data, q );
         break; 
     case part3d::quantity::uy: 
-        kernel::gather<part3d::quantity::uy> <<<grid,block>>> ( view, scale, d_data );
+        kernel::gather<part3d::quantity::uy> <<<grid,block>>> ( view, scale, d_data, q );
         break; 
     case part3d::quantity::uz: 
-        kernel::gather<part3d::quantity::uz> <<<grid,block>>> ( view, scale, d_data );
+        kernel::gather<part3d::quantity::uz> <<<grid,block>>> ( view, scale, d_data, q );
+        break;
+    case part3d::quantity::q: 
+        kernel::gather<part3d::quantity::q> <<<grid,block>>> ( view, scale, d_data, q );
         break;
     }
 }
@@ -1430,24 +1437,30 @@ void species_t<P>::save() const {
 
     const std::string path = "PARTICLES";
 
+    // The individual particle charge (last quantity) is only saved for
+    // species_q
     const part3d::quantity quants[] = {
         part3d::quantity::x, part3d::quantity::y, part3d::quantity::z,
-        part3d::quantity::ux, part3d::quantity::uy, part3d::quantity::uz
+        part3d::quantity::ux, part3d::quantity::uy, part3d::quantity::uz,
+        part3d::quantity::q
     };
 
     const char * qnames[] = {
         "x","y","z",
-        "ux","uy","uz"
+        "ux","uy","uz",
+        "q"
     };
 
     const char * qlabels[] = {
         "x","y","z",
-        "u_x","u_y","u_z"
+        "u_x","u_y","u_z",
+        "q"
     };
 
     const char * qunits[] = {
         "c/\\omega_n", "c/\\omega_n", "c/\\omega_n",
-        "c","c","c"
+        "c","c","c",
+        "e"
     };
 
     zdf::iteration iter_info = {
@@ -1461,7 +1474,7 @@ void species_t<P>::save() const {
     zdf::part_info info = {
         .name = name.c_str(),
         .label = (char *) name.c_str(),
-        .nquants = 6,
+        .nquants = has_charge< view_type > ? 7u : 6u,
         .quants = (char **) qnames,
         .qlabels = (char **) qlabels,
         .qunits = (char **) qunits,
@@ -1612,6 +1625,17 @@ inline float2 cell_range( float2 range, float3 const dx ) {
     return range;
 }
 
+/**
+ * @brief Phasespace normalization of particle i: `norm` (computed for the
+ *        reference charge q_ref), weighted by q_i / q_ref for particles
+ *        with individual charges (species_q)
+ */
+template < class V >
+__device__ inline float part_norm( float const norm, V const & part, int const idx, float const q_ref ) {
+    if constexpr ( has_charge< V > ) return norm * ( part.q[ idx ] / q_ref );
+    else return norm;
+}
+
 namespace kernel {
 
 /**
@@ -1623,7 +1647,7 @@ template < phasespace::quantity quant, class V >
 __global__
 void dep_pha1(
     float * const __restrict__ d_data, float2 const range, int const size,
-    float const norm, 
+    float const norm, float const q_ref,
     V const part )
 {
     const int  tid      = blockIdx.x;
@@ -1646,14 +1670,15 @@ void dep_pha1(
 
     for( int i = gpu::block::thread_rank(); i < np; i += gpu::block::num_threads() ) {
         float d = phasespace::value<quant>( i, shift, ix, x, u );
+        float const pnorm = part_norm( norm, part, part_offset + i, q_ref );
 
         float n =  (d - range.x ) * pha_rdx - 0.5f;
         int   k = floorf( n );
         float w = n - k;
 
         // Atomic across threads and tiles
-        if ((k   >= 0) && (k   < size)) gpu::device::atomic_fetch_add( &d_data[k  ], (1-w) * norm );
-        if ((k+1 >= 0) && (k+1 < size)) gpu::device::atomic_fetch_add( &d_data[k+1],    w  * norm );
+        if ((k   >= 0) && (k   < size)) gpu::device::atomic_fetch_add( &d_data[k  ], (1-w) * pnorm );
+        if ((k+1 >= 0) && (k+1 < size)) gpu::device::atomic_fetch_add( &d_data[k+1],    w  * pnorm );
     }
 }
 
@@ -1668,7 +1693,7 @@ void dep_pha2(
     float * const __restrict__ d_data, 
     float2 const range0, int const size0,
     float2 const range1, int const size1,
-    float const norm, 
+    float const norm, float const q_ref,
     V const part )
 {
     static_assert( quant1 > quant0, "quant1 must be > quant0" );
@@ -1694,6 +1719,7 @@ void dep_pha2(
 
     for( int i = gpu::block::thread_rank(); i < np; i += gpu::block::num_threads() ) {
         float d0 = phasespace::value<quant0>( i, shift, ix, x, u );
+        float const pnorm = part_norm( norm, part, part_offset + i, q_ref );
 
         float n0 =  (d0 - range0.x ) * pha_rdx0 - 0.5f;
         int   k0 = floorf( n0 );
@@ -1707,23 +1733,23 @@ void dep_pha2(
 
         // Most common case, particle inside grid for all deposits
         if ( k0 >= 0 && k0+1 < size0 && k1 >= 0 && k1+1 < size1 ) {
-            gpu::device::atomic_fetch_add( &d_data[(k1  )*size0 + k0  ], (1-w0) * (1-w1) * norm );
-            gpu::device::atomic_fetch_add( &d_data[(k1  )*size0 + k0+1],    w0  * (1-w1) * norm );
-            gpu::device::atomic_fetch_add( &d_data[(k1+1)*size0 + k0  ], (1-w0) *    w1  * norm );
-            gpu::device::atomic_fetch_add( &d_data[(k1+1)*size0 + k0+1],    w0  *    w1  * norm );
+            gpu::device::atomic_fetch_add( &d_data[(k1  )*size0 + k0  ], (1-w0) * (1-w1) * pnorm );
+            gpu::device::atomic_fetch_add( &d_data[(k1  )*size0 + k0+1],    w0  * (1-w1) * pnorm );
+            gpu::device::atomic_fetch_add( &d_data[(k1+1)*size0 + k0  ], (1-w0) *    w1  * pnorm );
+            gpu::device::atomic_fetch_add( &d_data[(k1+1)*size0 + k0+1],    w0  *    w1  * pnorm );
         } else {
             // corner cases
             if ((k1   >= 0) && (k1   < size1)) {
                 if ((k0   >= 0) && (k0   < size0)) 
-                    gpu::device::atomic_fetch_add( &d_data[(k1  )*size0 + k0  ], (1-w0) * (1-w1) * norm );
+                    gpu::device::atomic_fetch_add( &d_data[(k1  )*size0 + k0  ], (1-w0) * (1-w1) * pnorm );
                 if ((k0+1 >= 0) && (k0+1 < size0)) 
-                    gpu::device::atomic_fetch_add( &d_data[(k1  )*size0 + k0+1],    w0  * (1-w1) * norm );
+                    gpu::device::atomic_fetch_add( &d_data[(k1  )*size0 + k0+1],    w0  * (1-w1) * pnorm );
             }
             if ((k1+1 >= 0) && (k1+1 < size1)) {
                 if ((k0   >= 0) && (k0   < size0)) 
-                    gpu::device::atomic_fetch_add( &d_data[(k1+1)*size0 + k0  ], (1-w0) *    w1  * norm );
+                    gpu::device::atomic_fetch_add( &d_data[(k1+1)*size0 + k0  ], (1-w0) *    w1  * pnorm );
                 if ((k0+1 >= 0) && (k0+1 < size0)) 
-                    gpu::device::atomic_fetch_add( &d_data[(k1+1)*size0 + k0+1],    w0  *    w1  * norm );
+                    gpu::device::atomic_fetch_add( &d_data[(k1+1)*size0 + k0+1],    w0  *    w1  * pnorm );
             }
         }
     }
@@ -1792,7 +1818,7 @@ void species_t<P>::dep_phasespace( float * const d_data, const phasespace::quant
         float2 const crange = phasespace::cell_range<quant>( range, dx );
         
         phasespace::kernel::dep_pha1<quant> <<< grid, block >>> (
-            d_data, crange, size, norm, 
+            d_data, crange, size, norm, q,
             particles -> view()
         );
     });
@@ -1841,7 +1867,7 @@ void species_t<P>::dep_phasespace(
             float2 const crange1 = phasespace::cell_range<quant1>( range1, dx );
             
             phasespace::kernel::dep_pha2<quant0,quant1> <<< grid, block >>> (
-                d_data, crange0, size0, crange1, size1, norm, 
+                d_data, crange0, size0, crange1, size1, norm, q,
                 particles -> view()
             );
         }

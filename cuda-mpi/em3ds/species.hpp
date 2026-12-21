@@ -22,8 +22,10 @@ namespace part3d {
 /**
  * @brief Particle quantity identifiers (for gather)
  *
+ * @note `q` is the individual particle charge (species_q); for species with
+ *       a single charge it is the species reference charge
  */
-enum class quantity { x, y, z, ux, uy, uz };
+enum class quantity { x, y, z, ux, uy, uz, q };
 }
 
 namespace em3ds {
@@ -349,7 +351,8 @@ public:
      * @brief Save particle data to file
      *
      * @note Saves positions and generalized velocities for all particles in
-     *       simulation units, to PARTICLES/<name>/particles-<name>-<iter>.zdf
+     *       simulation units, and the individual particle charges for
+     *       species_q, to PARTICLES/<name>/particles-<name>-<iter>.zdf
      * @warning Collective operation, must be called by all parallel nodes.
      */
     virtual void save() const = 0;
@@ -673,7 +676,9 @@ public:
      * @brief Deposit 1D phasespace density (local particles only)
      *
      * @note Output data is zeroed before deposition. Used by
-     *       save_phasespace().
+     *       save_phasespace(). With individual particle charges (species_q)
+     *       each particle is weighted by q_i / q, so that the phasespace
+     *       is a charge density.
      *
      * @param d_data    Device data buffer, size >= size
      * @param quant     Quantity for axis
@@ -709,7 +714,9 @@ public:
      * @note Values are returned as `scale.x * val + scale.y`; positions
      *       (val) are in cell units, relative to the global grid origin.
      *       Particles are stored in the same order as in the particle buffer,
-     *       i.e. d_data[ tile_offset + i ].
+     *       i.e. d_data[ tile_offset + i ]. The charge (`part3d::quantity::q`)
+     *       is the individual particle charge for species_q, and the
+     *       reference charge (get_q()) otherwise.
      * @warning This expects the particle buffer to be compact, it will fail if
      *          called with a non-compact buffer.
      *
@@ -724,7 +731,8 @@ public:
      * @brief Save particle data to file
      *
      * @note Saves positions and generalized velocities for all particles in
-     *       simulation units, to PARTICLES/<name>/particles-<name>-<iter>.zdf
+     *       simulation units, and the individual particle charges for
+     *       species_q, to PARTICLES/<name>/particles-<name>-<iter>.zdf
      * @warning Collective operation, must be called by all parallel nodes.
      */
     void save() const override;

@@ -20,6 +20,7 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <array>
 #include <cmath>
@@ -2834,6 +2835,310 @@ int test_kspace_rotate() {
 }
 
 /**
+ * @brief Species used by the diagnostic tests
+ *
+ * @details Thermal plasma (with a fluid velocity) in a 16 x 8 x 12 cell box
+ *          (4 x 4 x 3 tiles, anisotropic cells), advanced with zero fields
+ *          for `niter` iterations, so that the particles are spread across
+ *          tiles / ranks. species_q uses a non uniform density profile
+ *          (test_lin_profile), so the particles have different charges.
+ *
+ * @tparam S    Species type (species or species_q)
+ */
+template< class S = em3ds::species >
+struct diag_setup {
+    static constexpr bool has_q = std::is_same_v< S, em3ds::species_q >;
+    fft_config const cfg   = { make_uint3( 4, 2, 4 ), make_uint3( 4, 4, 3 ) };
+    uint3  const gdims     = cfg.gdims();
+    float3 const dx        = make_float3( 0.5, 0.4, 0.45 );
+    float3 const box       = make_float3( dx.x * gdims.x, dx.y * gdims.y, dx.z * gdims.z );
+    double const dt        = 0.24;
+
+    mpi::cart3d parallel;
+    em3ds::emf emf;
+    em3ds::current cur;
+    em3ds::charge chg;
+    S s;
+
+    diag_setup( int const niter ) :
+        parallel( make_uint3( 1, 1, mpi::size() ) ),
+        emf( cfg.ntiles, cfg.tile_dims, box, dt, parallel ),
+        cur( cfg.ntiles, cfg.tile_dims, box, dt, parallel ),
+        chg( cfg.ntiles, cfg.tile_dims, box, dt, parallel ),
+        s( has_q ? "electrons_q" : "electrons", -1.0f, make_uint3( 2, 1, 2 ) )
+    {
+        if constexpr ( has_q ) s.set_density( em3ds::density::custom( 1.0f, test_lin_profile{ box.x, box.y } ) );
+        s.set_udist( em3ds::udist::thermal( make_float3( 0.1, 0.2, 0.15 ), make_float3( -0.05, 0.1, 0.02 ) ) );
+        s.initialize( box, cfg.ntiles, cfg.tile_dims, dt, 0, parallel );
+        for( int i = 0; i < niter; i++ ) {
+            cur.zero(); chg.zero();
+            s.advance( emf, cur, chg );
+        }
+    }
+
+    /// @brief Checks if the setup can be used with P processes
+    static bool valid( unsigned const P ) {
+        return fft_config{ make_uint3( 4, 2, 4 ), make_uint3( 4, 4, 3 ) }.valid( P );
+    }
+};
+
+/**
+ * @brief Tests species::gather()
+ *
+ * @details For all quantities (positions scaled as in species::save(), i.e.
+ *          by the cell size) the gathered value of every particle (at its
+ *          particle buffer position) must match the particle data. The
+ *          charge must be the individual particle charge for species_q
+ *          (non uniform profile), and the reference charge for species.
+ *          Also checks that the particle buffer is compact (required by
+ *          save()).
+ */
+template< class S >
+void test_gather_species( int & nconfig ) {
+    if ( ! diag_setup<S>::valid( mpi::size() ) ) return;
+    diag_setup<S> d( 10 );
+
+    auto & p = d.s.get_particles();
+    auto v = p.view();
+    uint3 const nt = p.get_local_ntiles();
+    uint3 const ts = p.get_local_tile_start();
+    uint3 const td = p.get_tile_dims();
+    int const nlt  = nt.x * nt.y * nt.z;
+    std::vector<int> np( nlt ), off( nlt );
+    gpu::device::memcpy_tohost( np.data(), v.tile_np, nlt );
+    gpu::device::memcpy_tohost( off.data(), v.tile_offset, nlt );
+
+    // Compact buffer
+    uint64_t const local = d.s.local_np();
+    size_t end = 0;
+    for( int t = 0; t < nlt; t++ ) end = std::max<size_t>( end, off[t] + np[t] );
+    CHECK( end == local, "particle buffer not compact (%zu, %lu particles)", end, (unsigned long) local );
+
+    std::vector<int3> ix( end ); std::vector<float3> x( end ), u( end ); std::vector<float> q( end );
+    if ( end ) {
+        gpu::device::memcpy_tohost( ix.data(), v.ix, end );
+        gpu::device::memcpy_tohost( x.data(), v.x, end );
+        gpu::device::memcpy_tohost( u.data(), v.u, end );
+        if constexpr ( em3ds::has_charge< decltype( v ) > ) gpu::device::memcpy_tohost( q.data(), v.q, end );
+    }
+
+    float * d_data = gpu::device::malloc<float>( std::max<size_t>( end, 1 ) );
+    std::vector<float> g[7];
+    float2 const scale[7] = {
+        make_float2( d.dx.x, 0 ), make_float2( d.dx.y, 0 ), make_float2( d.dx.z, 0 ),
+        make_float2( 1, 0 ), make_float2( 1, 0 ), make_float2( 1, 0 ), make_float2( 1, 0 )
+    };
+    part3d::quantity const quant[7] = { part3d::quantity::x, part3d::quantity::y, part3d::quantity::z,
+        part3d::quantity::ux, part3d::quantity::uy, part3d::quantity::uz, part3d::quantity::q };
+    for( int c = 0; c < 7; c++ ) {
+        g[c].resize( end );
+        d.s.gather( quant[c], d_data, scale[c] );
+        if ( end ) gpu::device::memcpy_tohost( g[c].data(), d_data, end );
+    }
+    gpu::device::free( d_data );
+
+    size_t bad = 0;
+    double const dxv[3] = { d.dx.x, d.dx.y, d.dx.z };
+    float qmin = std::numeric_limits<float>::max(), qmax = std::numeric_limits<float>::lowest();
+    for( int t = 0; t < nlt; t++ ) {
+        int3 const c = part3d::tile_coords( t, make_int3( nt.x, nt.y, nt.z ) );
+        int const o[3] = { (int)( ( ts.x + c.x ) * td.x ), (int)( ( ts.y + c.y ) * td.y ), (int)( ( ts.z + c.z ) * td.z ) };
+        for( int i = 0; i < np[t]; i++ ) {
+            size_t const n = off[t] + i;
+            int const cell[3] = { o[0] + ix[n].x, o[1] + ix[n].y, o[2] + ix[n].z };
+            float const pos[3] = { x[n].x, x[n].y, x[n].z };
+            for( int a = 0; a < 3; a++ ) {
+                double const ex = dxv[a] * ( cell[a] + 0.5 + pos[a] );
+                bad += std::abs( g[a][n] - ex ) > 1e-5 * ( 1 + std::abs( ex ) );
+            }
+            bad += ( g[3][n] != u[n].x ) + ( g[4][n] != u[n].y ) + ( g[5][n] != u[n].z );
+            bad += ( g[6][n] != ( d.has_q ? q[n] : d.s.get_q() ) );
+            qmin = std::min( qmin, g[6][n] ); qmax = std::max( qmax, g[6][n] );
+        }
+    }
+
+    MPI_Allreduce( MPI_IN_PLACE, &bad, 1, MPI_UNSIGNED_LONG, MPI_SUM, MPI_COMM_WORLD );
+    MPI_Allreduce( MPI_IN_PLACE, &qmin, 1, MPI_FLOAT, MPI_MIN, MPI_COMM_WORLD );
+    MPI_Allreduce( MPI_IN_PLACE, &qmax, 1, MPI_FLOAT, MPI_MAX, MPI_COMM_WORLD );
+    CHECK( bad == 0, "%s: %zu wrong gathered values", d.s.name.c_str(), bad );
+    // Test design check: species_q particles must have different charges
+    CHECK( d.has_q == ( qmin < qmax ), "%s: charge range [%g, %g]", d.s.name.c_str(), qmin, qmax );
+    nconfig++;
+}
+
+int test_gather() {
+    test_header( __func__ );
+    int nconfig = 0;
+    test_gather_species< em3ds::species   >( nconfig );
+    test_gather_species< em3ds::species_q >( nconfig );
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Host phasespace value of a particle (spatial quantities in cell
+ *        units)
+ */
+double host_pha_value( host_part const & h, em3ds::phasespace::quantity q ) {
+    switch( q ) {
+    case em3ds::phasespace::quantity::x  : return h.X(0);
+    case em3ds::phasespace::quantity::y  : return h.X(1);
+    case em3ds::phasespace::quantity::z  : return h.X(2);
+    case em3ds::phasespace::quantity::ux : return h.u.x;
+    case em3ds::phasespace::quantity::uy : return h.u.y;
+    case em3ds::phasespace::quantity::uz : return h.u.z;
+    }
+    return 0;
+}
+
+/**
+ * @brief Tests species::dep_phasespace() (1D and 2D)
+ *
+ * @details Phasespaces of several quantities / quantity pairs (spatial,
+ *          momentum and mixed, with ranges covering and cutting the particle
+ *          distribution) are compared with a host (double precision)
+ *          deposit, after summing over all ranks. A 2D phasespace with
+ *          quant1 <= quant0 must be left zeroed. For species_q (non uniform
+ *          profile) each particle is weighted by q_i / q_ref.
+ */
+template< class S >
+void test_phasespace_species( int & nconfig, double & max_err ) {
+    using Q = em3ds::phasespace::quantity;
+
+    struct p1 { Q q; float2 range; int size; };
+    struct p2 { Q q0; float2 r0; int n0; Q q1; float2 r1; int n1; };
+
+    if ( ! diag_setup<S>::valid( mpi::size() ) ) return;
+    diag_setup<S> d( 10 );
+
+    double const dxv[3] = { d.dx.x, d.dx.y, d.dx.z };
+    double const q = std::abs( d.s.get_q() );
+    auto const hp = host_particles( d.s.get_particles() );
+
+    // Particle weight (individual charge / reference charge)
+    auto weight = [&]( host_part const & h ) {
+        return d.has_q ? static_cast<double>( h.q ) / d.s.get_q() : 1.0;
+    };
+
+    // Spatial ranges in simulation units, converted to cell units for the host deposit
+    auto crange = [&]( Q const qq, float2 r ) {
+        int const a = static_cast<int>( qq );
+        if ( a < 3 ) return std::make_pair( r.x / dxv[a], r.y / dxv[a] );
+        return std::make_pair( (double) r.x, (double) r.y );
+    };
+
+    auto compare = [&]( std::vector<float> & dev, std::vector<double> & host, char const * what ) {
+        MPI_Allreduce( MPI_IN_PLACE, dev.data(), dev.size(), MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD );
+        MPI_Allreduce( MPI_IN_PLACE, host.data(), host.size(), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
+        double hmax = 0, err = 0;
+        for( size_t i = 0; i < host.size(); i++ ) {
+            hmax = std::max( hmax, std::abs( host[i] ) );
+            err  = std::max( err, std::abs( dev[i] - host[i] ) );
+        }
+        CHECK( hmax > 0, "%s %s: empty phasespace", d.s.name.c_str(), what );
+        CHECK( err <= 1e-4 * hmax, "%s %s: max. difference %g (max. value %g)",
+            d.s.name.c_str(), what, err, hmax );
+        max_err = std::max( max_err, err / hmax );
+    };
+
+    // 1D phasespaces
+    p1 const pha1[] = {
+        { Q::x,  make_float2( 0, d.box.x ), 32 },
+        { Q::z,  make_float2( 0.5, d.box.z - 1.0 ), 20 },
+        { Q::uy, make_float2( -0.3, 0.4 ), 25 },
+    };
+    for( auto const & c : pha1 ) {
+        std::vector<double> host( c.size, 0 );
+        auto const r = crange( c.q, c.range );
+        double const rdx  = c.size / ( r.second - r.first );
+        double const norm = q * dxv[0] * dxv[1] * dxv[2] * c.size / ( c.range.y - c.range.x );
+        for( auto const & h : hp ) {
+            double const n = ( host_pha_value( h, c.q ) - r.first ) * rdx - 0.5;
+            int const k = std::floor( n ); double const w = n - k;
+            double const pn = weight( h ) * norm;
+            if ( k   >= 0 && k   < c.size ) host[k  ] += ( 1 - w ) * pn;
+            if ( k+1 >= 0 && k+1 < c.size ) host[k+1] +=      w   * pn;
+        }
+        float * d_data = gpu::device::malloc<float>( c.size );
+        d.s.dep_phasespace( d_data, c.q, c.range, c.size );
+        std::vector<float> dev( c.size );
+        gpu::device::memcpy_tohost( dev.data(), d_data, c.size );
+        gpu::device::free( d_data );
+        std::string qn, ql, qu; em3ds::phasespace::qinfo( c.q, qn, ql, qu );
+        compare( dev, host, qn.c_str() );
+    }
+
+    // 2D phasespaces
+    p2 const pha2[] = {
+        { Q::x,  make_float2( 0, d.box.x ), 16, Q::ux, make_float2( -0.4, 0.3 ), 12 },
+        { Q::y,  make_float2( 0, d.box.y ), 8,  Q::z,  make_float2( 0, d.box.z ), 12 },
+        { Q::ux, make_float2( -0.2, 0.2 ), 10, Q::uz, make_float2( -0.3, 0.3 ), 14 },
+    };
+    for( auto const & c : pha2 ) {
+        std::vector<double> host( c.n0 * c.n1, 0 );
+        auto const r0 = crange( c.q0, c.r0 );
+        auto const r1 = crange( c.q1, c.r1 );
+        double const rdx0 = c.n0 / ( r0.second - r0.first );
+        double const rdx1 = c.n1 / ( r1.second - r1.first );
+        double const norm = q * dxv[0] * dxv[1] * dxv[2] * ( c.n0 / ( c.r0.y - c.r0.x ) ) * ( c.n1 / ( c.r1.y - c.r1.x ) );
+        for( auto const & h : hp ) {
+            double const n0 = ( host_pha_value( h, c.q0 ) - r0.first ) * rdx0 - 0.5;
+            double const n1 = ( host_pha_value( h, c.q1 ) - r1.first ) * rdx1 - 0.5;
+            int const k0 = std::floor( n0 ); double const w0 = n0 - k0;
+            int const k1 = std::floor( n1 ); double const w1 = n1 - k1;
+            for( int j = 0; j < 2; j++ ) for( int i = 0; i < 2; i++ ) {
+                int const a = k0 + i, b = k1 + j;
+                if ( a >= 0 && a < c.n0 && b >= 0 && b < c.n1 )
+                    host[ b * c.n0 + a ] += ( i ? w0 : 1 - w0 ) * ( j ? w1 : 1 - w1 ) * weight( h ) * norm;
+            }
+        }
+        float * d_data = gpu::device::malloc<float>( c.n0 * c.n1 );
+        d.s.dep_phasespace( d_data, c.q0, c.r0, c.n0, c.q1, c.r1, c.n1 );
+        std::vector<float> dev( c.n0 * c.n1 );
+        gpu::device::memcpy_tohost( dev.data(), d_data, c.n0 * c.n1 );
+        gpu::device::free( d_data );
+        std::string qn0, qn1, ql, qu;
+        em3ds::phasespace::qinfo( c.q0, qn0, ql, qu );
+        em3ds::phasespace::qinfo( c.q1, qn1, ql, qu );
+        compare( dev, host, ( qn0 + qn1 ).c_str() );
+    }
+
+    // Invalid 2D phasespace (quant1 <= quant0): data is only zeroed
+    {
+        int const n = 8 * 8;
+        float * d_data = gpu::device::malloc<float>( n );
+        std::vector<float> dev( n, 1 );
+        gpu::host::memcpy_todevice( d_data, dev.data(), n );
+        d.s.dep_phasespace( d_data, Q::uz, make_float2( -1, 1 ), 8, Q::x, make_float2( 0, d.box.x ), 8 );
+        gpu::device::memcpy_tohost( dev.data(), d_data, n );
+        gpu::device::free( d_data );
+        bool zero = true;
+        for( auto v : dev ) zero = zero && ( v == 0 );
+        CHECK( zero, "uz-x phasespace not zeroed" );
+    }
+    nconfig++;
+}
+
+int test_phasespace() {
+    test_header( __func__ );
+    int nconfig = 0;
+    double max_err = 0;
+    test_phasespace_species< em3ds::species   >( nconfig, max_err );
+    test_phasespace_species< em3ds::species_q >( nconfig, max_err );
+    if ( mpi::rank() == 0 ) printf( "  max. rel. difference %.1e\n", max_err );
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Density profile of the species_q in test_save(),
+ *        f = 0.25 + 0.75 x / Lx (in [0.25, 1) inside the box)
+ */
+struct test_save_profile {
+    float Lx;
+    __host__ __device__ float operator()( float3 const x ) const { return 0.25f + 0.75f * ( x.x / Lx ); }
+};
+
+/**
  * @brief Writes the diagnostic files checked by check_save.py
  *
  * @details On a 16 x 12 x 36 grid (P = 1, 2, 3, 4, 6, 12):
@@ -2844,6 +3149,9 @@ int test_kspace_rotate() {
  *            fBx
  *          - species (uniform, 2^3 particles per cell, cold u = (0.1, 0.2,
  *            0.3)): particles, charge, x and ux-uz phasespaces
+ *          - species_q "test_q" (same, with the custom density profile
+ *            f = 0.25 + 0.75 x / Lx, see test_save_profile): particles
+ *            (including q), charge and x phasespace
  *          The grid files are written at iteration 1 (after advance()),
  *          the species files at iteration 0, see check_save.py for the
  *          expected values.
@@ -2900,6 +3208,14 @@ void test_save() {
     sp.save_phasespace( em3ds::phasespace::quantity::ux, make_float2( -1, 1 ), 64,
                         em3ds::phasespace::quantity::uz, make_float2( -1, 1 ), 32 );
 
+    em3ds::species_q spq( "test_q", -1.0f, make_uint3( 2, 2, 2 ) );
+    spq.set_density( em3ds::density::custom( 1.0f, test_save_profile{ box.x } ) );
+    spq.set_udist( em3ds::udist::cold( make_float3( 0.1, 0.2, 0.3 ) ) );
+    spq.initialize( box, cfg.ntiles, cfg.tile_dims, dt, 2, part );
+    spq.save();
+    spq.save_charge();
+    spq.save_phasespace( em3ds::phasespace::quantity::x, make_float2( 0, box.x ), 32 );
+
     if ( mpi::root() ) std::cout << "  wrote CHARGE, CURRENT, EMF, PARTICLES and PHASESPACE files,"
                                     " check with ./check_save.py\n";
 }
@@ -2937,6 +3253,8 @@ int main( int argc, char *argv[] ) {
     errors += test_gauss_kspace();
     errors += test_species_q_equiv();
     errors += test_species_q_inject();
+    errors += test_gather();
+    errors += test_phasespace();
     errors += test_plasma_osc();
     errors += test_weibel();
     errors += test_kspace_rotate();

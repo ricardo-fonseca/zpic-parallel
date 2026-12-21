@@ -14,7 +14,9 @@ so that the r2c transforms only hold the k = (2, -3, -5) mode, which must be
 found at the rotated position ky' = -3 + ny/2, kz' = -5 + nz/2 with the
 matching axis values. The EM fields are the PSATD result after 1 iteration
 from zero fields, and the species files hold a uniform cold species
-(2^3 particles per cell, n = 1, q < 0, u = (0.1, 0.2, 0.3)).
+(2^3 particles per cell, n = 1, q < 0, u = (0.1, 0.2, 0.3)), "test", and
+the same species with individual particle charges (species_q) and the
+density profile f = 0.25 + 0.75 x / Lx, "test_q".
 """
 
 import sys
@@ -124,6 +126,37 @@ check( data.shape == ( 32, 64 ) and np.isclose( total, np.prod( box ), rtol = 1e
     f"ux-uz phasespace: shape {data.shape}, integral {total:.6g}, expected {np.prod( box ):.6g}" )
 kz_, kx_ = np.unravel_index( np.argmax( data ), data.shape )
 check( kx_ in ( 34, 35 ) and kz_ in ( 20, 21 ), f"ux-uz phasespace: peak at ({kx_}, {kz_})" )
+
+print( "Species with individual particle charges (species_q)" )
+def fq( x ):
+    """Density profile of test_q"""
+    return 0.25 + 0.75 * x / box[0]
+
+data, info = zdf.read( "PARTICLES/test/particles-test-000000.zdf" )
+check( 'q' not in data, "particles (species): no q quantity" )
+
+data, info = zdf.read( "PARTICLES/test_q/particles-test_q-000000.zdf" )
+check( 'q' in data, "particles (species_q): q quantity present" )
+if 'q' in data:
+    q_ref = -1.0 / 8
+    x = np.asarray( data['x'], dtype = np.float64 )
+    err = np.max( np.abs( np.asarray( data['q'] ) / q_ref - fq( x ) ) )
+    check( len( data['q'] ) == np_exp and err < 1e-5,
+        f"particles (species_q): number {len( data['q'] )}, max. |q / q_ref - f( x )| {err:.3g}" )
+
+data, info = zdf.read( "CHARGE/test_q/test_q-charge-000000.zdf" )
+# Nodes 1 .. nx-1 (node 0 gets the particles of the last cell, periodic)
+expected = - fq( np.arange( 1, nx ) * dx[0] )[ np.newaxis, np.newaxis, : ]
+err = np.max( np.abs( data[ :, :, 1: ] - expected ) )
+check( data.shape == ( nz, ny, nx ) and err < 1e-5, f"species_q charge: max. error {err:.3g}" )
+
+data, info = zdf.read( "PHASESPACE/test_q/test_q-x-000000.zdf" )
+# The bin centers are at the particle x positions (1/4, 3/4 of the cells).
+# Each bin adds ~1700 different float32 values (atomics, partition dependent
+# order), so the rounding error is a few 1e-5
+xc = ( np.arange( 32 ) + 0.5 ) * box[0] / 32
+check( data.shape == ( 32, ) and np.allclose( data[1:-1], box[1] * box[2] * fq( xc[1:-1] ), rtol = 1e-4 ),
+    f"species_q x phasespace: max. rel. error {np.max( np.abs( data[1:-1] / ( box[1] * box[2] * fq( xc[1:-1] ) ) - 1 ) ):.3g}" )
 
 print( "All files OK" if nerr == 0 else f"{nerr} checks FAILED" )
 sys.exit( 0 if nerr == 0 else 1 )
