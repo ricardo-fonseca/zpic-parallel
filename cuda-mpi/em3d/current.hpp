@@ -195,9 +195,12 @@ class current {
      * @param box               Global simulation box size
      * @param dt                Time step
      * @param parallel          Parallel partition
+     * @param moving_window     (optional) Use a moving window along x,
+     *                          defaults to false. Requires non periodic x
+     *                          boundaries (current::bc::none, the default)
      */
     current( uint3 const global_ntiles, uint3 const tile_dims, float3 const box, double const dt,
-        const mpi::cart3d & parallel ) :
+        const mpi::cart3d & parallel, bool const moving_window = false ) :
         box(box),
         dt(dt)
     {
@@ -213,6 +216,12 @@ class current {
         // Zero initial current
         // This is only relevant for diagnostics, current is always zeroed before deposition
         J -> zero();
+
+        // Moving window along x
+        if ( moving_window ) {
+            if ( parallel.periodic.x ) util::fatal( "current: the moving window requires non periodic x boundaries" );
+            mov_window.init( box.x, J -> get_global_dims().x );
+        }
 
         // Default boundary conditions follow the partition periodicity:
         // periodic where the partition is periodic, none otherwise
@@ -256,32 +265,6 @@ class current {
         if ( ! part.on_edge( coord::cart3d::y, edge::upper ) ) local_bc.y.upper = current::bc::none;
         if ( ! part.on_edge( coord::cart3d::z, edge::lower ) ) local_bc.z.lower = current::bc::none;
         if ( ! part.on_edge( coord::cart3d::z, edge::upper ) ) local_bc.z.upper = current::bc::none;
-    }
-
-    /**
-     * @brief Turns on the moving window algorithm
-     *
-     * Sets both x boundaries to current::bc::none. Can only be called before
-     * the simulation has started (iter = 0); calls util::fatal() otherwise or
-     * if the x boundaries are periodic.
-     */
-    void set_moving_window() {
-        if ( iter != 0 ) {
-            util::fatal( "set_moving_window() called with iter != 0" );
-        }
-
-        // Use the global values, local values may have been reset on internal ranks
-        if ( global_bc.x.lower == current::bc::periodic ) {
-            util::fatal( "Unable to set_moving_window() with periodic x boundaries" );
-        }
-
-        // Turn moving window on
-        mov_window.init( box.x, J -> get_global_dims().x );
-
-        // Correct boundary conditions
-        auto new_bc = global_bc;
-        new_bc.x.lower = new_bc.x.upper = current::bc::none;
-        set_bc( new_bc );
     }
 
     /**

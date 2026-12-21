@@ -85,9 +85,15 @@ cathode::cathode( std::string const name, float const m_q, uint3 const ppc,
  * @param dt_               Time step
  * @param id_               Species unique identifier
  * @param parallel          Parallel configuration
+ * @param moving_window     Must be false (cathodes cannot be used with a
+ *                          moving window)
  */
 void cathode::initialize( float3 const box_, uint3 const global_ntiles, uint3 const tile_dims,
-    double const dt_, int const id_, mpi::cart3d & parallel ) {
+    double const dt_, int const id_, mpi::cart3d & parallel, bool const moving_window ) {
+
+    if ( moving_window ) {
+        util::fatal( "cathodes cannot be used with moving windows" );
+    }
 
     // species::initialize() would turn open x boundaries into periodic ones
     if ( parallel.periodic.x ) {
@@ -127,7 +133,7 @@ void cathode::initialize( float3 const box_, uint3 const global_ntiles, uint3 co
     }
 
     // Complete species initialization (will inject initial particles, if any)
-    species::initialize( box_, global_ntiles, tile_dims, dt_, id_, parallel );
+    species::initialize( box_, global_ntiles, tile_dims, dt_, id_, parallel, false );
 
     // dx is only known after species::initialize()
     if ( vel * dt / dx.x >= 1.0 ) {

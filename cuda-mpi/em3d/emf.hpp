@@ -188,9 +188,12 @@ class emf {
      * @param box               Global simulation box size
      * @param dt                Time step
      * @param parallel          Parallel partition
+     * @param moving_window     (optional) Use a moving window along x,
+     *                          defaults to false. Requires non periodic x
+     *                          boundaries (emf::bc::none, the default)
      */
     emf( uint3 const global_ntiles, uint3 const tile_dims, float3 const box,
-        double const dt, const mpi::cart3d & parallel ) :
+        double const dt, const mpi::cart3d & parallel, bool const moving_window = false ) :
         dx( make_float3( box.x / ( tile_dims.x * global_ntiles.x ),
                          box.y / ( tile_dims.y * global_ntiles.y ),
                          box.z / ( tile_dims.z * global_ntiles.z ) ) ),
@@ -233,6 +236,12 @@ class emf {
         // Zero fields
         E -> zero();
         B -> zero();
+
+        // Moving window along x
+        if ( moving_window ) {
+            if ( parallel.periodic.x ) util::fatal( "emf: the moving window requires non periodic x boundaries" );
+            mov_window.init( dx.x );
+        }
 
         // Default boundary conditions follow the partition periodicity:
         // periodic where the partition is periodic, none otherwise
@@ -317,31 +326,6 @@ class emf {
         if ( ! part.on_edge( coord::cart3d::y, edge::upper ) ) local_bc.y.upper = emf::bc::none;
         if ( ! part.on_edge( coord::cart3d::z, edge::lower ) ) local_bc.z.lower = emf::bc::none;
         if ( ! part.on_edge( coord::cart3d::z, edge::upper ) ) local_bc.z.upper = emf::bc::none;
-    }
-
-    /**
-     * @brief Turns on the moving window algorithm
-     * 
-     * Sets both x boundaries to emf::bc::none. Can only be called before the
-     * simulation has started (iter = 0); calls util::fatal() otherwise or if
-     * the x boundaries are periodic.
-     */
-    void set_moving_window() { 
-        if ( iter != 0 ) {
-            util::fatal( "set_moving_window() called with iter != 0" );
-        }
-
-        // Use the global values, local values may have been reset on internal ranks
-        if ( global_bc.x.lower == emf::bc::periodic ) {
-            util::fatal( "Unable to set_moving_window() with periodic x boundaries" );
-        }
-
-        mov_window.init( dx.x );
-
-        // Correct boundary conditions
-        auto new_bc = global_bc;
-        new_bc.x.lower = new_bc.x.upper = emf::bc::none;
-        set_bc( new_bc );
     }
 
     /**

@@ -135,9 +135,11 @@ public:
      * @param dt_               Time step
      * @param id_               Species unique identifier
      * @param parallel          Parallel configuration
+     * @param moving_window     Must be false (cathodes cannot be used with
+     *                          a moving window)
      */
     void initialize( float3 const box_, uint3 const global_ntiles, uint3 const tile_dims,
-        double const dt_, int const id_, mpi::cart3d & parallel ) override;
+        double const dt_, int const id_, mpi::cart3d & parallel, bool const moving_window ) override;
 
     /**
      * @brief Free stream particles 1 timestep and inject new particles
@@ -161,10 +163,6 @@ public:
      * @param current   Electric current density
      */
     void advance( emf const & emf, current & current ) override;
-
-    void advance_mov_window( emf const &, current & ) override {
-        util::fatal( "cathodes cannot be used with moving windows" );
-    }
 
     /**
      * @brief Sets the boundary condition type
