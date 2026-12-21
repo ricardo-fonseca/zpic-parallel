@@ -33,17 +33,6 @@
 #include "grid/tiled2d_vec3.cuh"
 
 /**
- * @brief Name of a trajectory splitter (-x option)
- */
-char const * splitter_name( em2d::species::splitter const s ) {
-    switch( s ) {
-        case em2d::species::splitter::cases:   return "cases";
-        case em2d::species::splitter::ordered: return "ordered";
-    }
-    return "unknown";
-}
-
-/**
  * @brief Description of the move / deposit blocks per SM setting (-b option)
  */
 std::string blocks_name( int const min_blocks ) {
@@ -86,8 +75,6 @@ struct run_options {
     int imax = 0;
     /// @brief Diagnostic output interval (-1 - test default, 0 - none)
     int ndump = -1;
-    /// @brief Trajectory splitter used by the current deposit
-    em2d::species::splitter split = em2d::species::splitter::cases;
     /// @brief Current accumulation in the move / deposit kernel
     em2d::species::deposit deposit = em2d::species::deposit::fixed64;
     /// @brief Count trajectory segments
@@ -103,7 +90,6 @@ struct run_options {
 
     /// @brief Sets the current deposit options of a species
     void set_deposit( em2d::species & sp ) const {
-        sp.split_type      = split;
         sp.deposit_type    = deposit;
         sp.count_seg       = count_seg;
         if ( min_blocks >= 0 ) sp.move_min_blocks = min_blocks;
@@ -220,7 +206,6 @@ void test_weibel( run_options const & opt ) {
         std::cout << "Total particles  : " << np << '\n';
         std::cout << "dt               : " << dt << '\n';
         std::cout << "Iterations       : " << imax << '\n';
-        std::cout << "Splitter         : " << splitter_name( opt.split ) << '\n';
         std::cout << "Deposit          : " << deposit_name( opt.deposit ) << '\n';
         std::cout << "Push block size  : " << push_block_name( opt.push_block, opt.deposit ) << '\n';
         std::cout << "Deposit blocks/SM: " << blocks_name( opt.min_blocks ) << '\n';
@@ -352,7 +337,6 @@ void test_lwfa( run_options const & opt ) {
         std::cout << "Particles / cell : " << ppc << '\n';
         std::cout << "dt               : " << dt << '\n';
         std::cout << "Iterations       : " << imax << '\n';
-        std::cout << "Splitter         : " << splitter_name( opt.split ) << '\n';
         std::cout << "Deposit          : " << deposit_name( opt.deposit ) << '\n';
         std::cout << "Push block size  : " << push_block_name( opt.push_block, opt.deposit ) << '\n';
         std::cout << "Deposit blocks/SM: " << blocks_name( opt.min_blocks ) << '\n';
@@ -497,7 +481,7 @@ void test_gc( run_options const & opt ) {
  */
 void cli_help( char * argv0 ) {
     std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-p px,py] [-g nx,ny] [-T tx,ty]\n";
-    std::cerr << "       [-n iter] [-d ndump] [-x splitter] [-m mode] [-c] [-b blocks]\n";
+    std::cerr << "       [-n iter] [-d ndump] [-m mode] [-c] [-b blocks]\n";
     std::cerr << "       [-k threads] [-w mode] [-f mode]\n";
     std::cerr << '\n';
     std::cerr << "Options:\n";
@@ -513,10 +497,6 @@ void cli_help( char * argv0 ) {
     std::cerr << "                  t = 3 box.x (lwfa), 1000 (gc)\n";
     std::cerr << "  -d <ndump>      Diagnostic output interval (weibel, lwfa), 0 disables\n";
     std::cerr << "                  diagnostics. Defaults to 0 (weibel), 100 (lwfa)\n";
-    std::cerr << "  -x <splitter>   Trajectory splitter used by the current deposit:\n";
-    std::cerr << "                  'cases' (default, case by case split) or 'ordered'\n";
-    std::cerr << "                  (crossings in time order, unrolled loop), see\n";
-    std::cerr << "                  species::splitter\n";
     std::cerr << "  -m <mode>       Current accumulation in the push / move / deposit kernels:\n";
     std::cerr << "                  'fixed64' (default, 64 bit fixed point with 2 x 32 bit atomics\n";
     std::cerr << "                  and carry, contributions >= 1.5e-8 |q| are summed exactly) or\n";
@@ -570,7 +550,7 @@ int main( int argc, char *argv[] ) {
     std::string test = "weibel";
     int silent = 0;
     int c;
-    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:x:m:cb:k:w:f:" ) ) != -1 ) {
+    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:m:cb:k:w:f:" ) ) != -1 ) {
         bool ok = true;
         switch ( c ) {
         case 't':
@@ -592,11 +572,6 @@ int main( int argc, char *argv[] ) {
         case 'd':
             opt.ndump = std::atoi( optarg );
             ok = opt.ndump >= 0;
-            break;
-        case 'x':
-            if ( std::string( optarg ) == "cases" ) opt.split = em2d::species::splitter::cases;
-            else if ( std::string( optarg ) == "ordered" ) opt.split = em2d::species::splitter::ordered;
-            else ok = false;
             break;
         case 'm':
             if ( std::string( optarg ) == "float" ) opt.deposit = em2d::species::deposit::fp32;

@@ -179,10 +179,10 @@ namespace dep {
  * q vz times the fraction of the time step spent on the segment, times the
  * time average of the (bilinear) particle shape along the segment.
  *
- * Two trajectory splitters are available (see species::splitter):
- * dep_current_cases() (case by case split, x first then y) and
- * dep_current_ordered() (crossings in time order, single unrolled loop).
- * Both give the same segments, up to round-off.
+ * The trajectory is split with dep_current_cases() (case by case split,
+ * x first then y). A time ordered splitter (crossings in time order, single
+ * unrolled loop, as em3d) was also tested; it gave the same segments but was
+ * slower in the LWFA and Weibel benchmarks, and was removed.
  */
 
 /**
@@ -391,112 +391,12 @@ inline void dep_current_cases(
 }
 
 /**
- * @brief Deposit current for a particle trajectory, splitting it into
- *        segments that start and end in the same cell (time ordered split)
+ * @brief Deposit current for a particle trajectory (case by case split, see
+ *        dep_current_cases())
  *
- * @note The crossing times along each direction (as fractions of the
- *       displacement) are t_i = ( ±0.5 - x0_i ) / Δ_i. The trajectory is
- *       split at these times, in increasing order, and each segment is
- *       deposited as soon as it is found, so only 1 segment is kept at a
- *       time. Each segment gets the fraction of the out of plane current
- *       (qvz) given by its time interval. This gives the same segments as
- *       the case by case split (dep_current_cases()), with a single code
- *       path for all crossing combinations (port of em3d::dep::dep_current()).
- *
- * @note The coordinate along the crossing direction is set exactly to
- *       ±0.5 at the end of a segment and ∓0.5 at the start of the next one,
- *       and the other coordinate is copied from the end of the previous
- *       segment, so consecutive segments are exactly continuous; the last
- *       segment ends exactly at the final particle position, x1 - deltai.
- *       Crossings at the same time (through a cell corner) produce zero
- *       length segments, which deposit no current.
- *
- * @param ix0       Initial cell
- * @param x0        Initial position, x0 ∈ [-0.5, 0.5)
- * @param x1        Final position, x0 + Δ (not corrected for the cell
- *                  crossing), with |Δ| < 1
- * @param deltai    Cell crossing, -1, 0 or +1 along each direction, i.e.
- *                  (x1 >= 0.5) - (x1 < -0.5)
- * @param qnx       Normalization values for in plane current deposition,
- *                  q Δx_i / Δt
- * @param qvz       Out of plane current, q vz / 3 (see dep_current_seg())
- * @param J         Current density accumulator, pointer to cell (0,0)
- *                  (typically in shared memory), see dep_current_seg()
- * @param plane     Accumulator plane stride (words, see acc::)
- * @param ystride   J grid y stride
- *
- * @tparam A        Accumulator type (see acc::)
- */
-template< class A >
-__device__
-inline void dep_current_ordered(
-    int2 const ix0, float2 const x0, float2 const x1, int2 const deltai,
-    float2 const qnx, float const qvz, typename A::word * __restrict__ J, int const plane, int const ystride )
-{
-    const float2 delta = make_float2( x1.x - x0.x, x1.y - x0.y );
-
-    // Crossing times (fraction of the displacement), 2 means no crossing
-    constexpr float none = 2.0f;
-    float tx = ( deltai.x ) ? fminf( ( 0.5f * deltai.x - x0.x ) / delta.x, 1.0f ) : none;
-    float ty = ( deltai.y ) ? fminf( ( 0.5f * deltai.y - x0.y ) / delta.y, 1.0f ) : none;
-
-    int2   cell  = ix0;                         // Cell of current segment
-    float2 xs    = x0;                          // Start of current segment
-    float2 shift = make_float2( 0.0f, 0.0f );   // Accumulated cell shift
-    float  ts    = 0;                           // Start time of current segment
-
-    // At most 2 crossings, i.e. 3 segments
-    //
-    // Note: the loop must be fully unrolled for performance (in em3d the
-    // compiler otherwise keeps the loop, with a single copy of the segment
-    // deposit inside it)
-    #pragma unroll
-    for( int k = 0; k < 3; k++ ) {
-        const float tn = fminf( tx, ty );
-
-        // Crossing direction for this segment (-1 for the last segment)
-        const int axis = ( tn == none ) ? -1 : ( ( tn == tx ) ? 0 : 1 );
-
-        // Segment end (position and time)
-        float2 xe;
-        float  te;
-        if ( axis < 0 ) {
-            // Last segment, ends at the final particle position
-            xe = make_float2( x1.x - shift.x, x1.y - shift.y );
-            te = 1.0f;
-        } else {
-            // Segment ends at the next crossing
-            xe = make_float2(
-                fmaf( delta.x, tn, x0.x ) - shift.x,
-                fmaf( delta.y, tn, x0.y ) - shift.y
-            );
-            if ( axis == 0 ) xe.x = 0.5f * deltai.x;
-            if ( axis == 1 ) xe.y = 0.5f * deltai.y;
-            te = tn;
-        }
-
-        dep_current_seg<A>( cell, xs, xe, qnx, qvz * ( te - ts ), J, plane, ystride );
-
-        if ( axis < 0 ) break;
-
-        // Next segment starts on the opposite face of the next cell
-        xs = xe;
-        ts = te;
-        if ( axis == 0 ) { xs.x = - xe.x; cell.x += deltai.x; shift.x += deltai.x; tx = none; }
-        if ( axis == 1 ) { xs.y = - xe.y; cell.y += deltai.y; shift.y += deltai.y; ty = none; }
-    }
-}
-
-/**
- * @brief Deposit current for a particle trajectory using the trajectory
- *        splitter `S` (see species::splitter)
- *
- * @tparam S        Trajectory splitter
  * @param ix0       Initial cell
  * @param x0        Initial position
- * @param delta     Particle displacement (only used by the case by case split,
- *                  which must give the same results as before the split
- *                  was moved here)
+ * @param delta     Particle displacement
  * @param x1        Final position, x0 + delta (not corrected for the cell crossing)
  * @param deltai    Cell crossing
  * @param qnx       Normalization values for in plane current deposition
@@ -507,13 +407,12 @@ inline void dep_current_ordered(
  *
  * @tparam A        Accumulator type (see acc::)
  */
-template< species::splitter S, class A >
+template< class A >
 __device__ inline void dep_current(
     int2 const ix0, float2 const x0, float2 const delta, float2 const x1, int2 const deltai,
     float2 const qnx, float const qvz, typename A::word * __restrict__ J, int const plane, int const ystride )
 {
-    if constexpr ( S == species::splitter::cases )   dep_current_cases<A>( ix0, x0, delta, x1, deltai, qnx, qvz, J, plane, ystride );
-    if constexpr ( S == species::splitter::ordered ) dep_current_ordered<A>( ix0, x0, x1, deltai, qnx, qvz, J, plane, ystride );
+    dep_current_cases<A>( ix0, x0, delta, x1, deltai, qnx, qvz, J, plane, ystride );
 }
 
 /**
@@ -524,7 +423,7 @@ __device__ inline void dep_current(
  *       grid. Particle charges are given relative to `qref` (accumulator
  *       units for a charge of `qref`), with |q| <= qref.
  */
-template< species::splitter S, class A >
+template< class A >
 __global__
 void test_deposit_kernel( int const ngrids, int const * __restrict__ off, int2 const * __restrict__ cell,
     float2 const * __restrict__ x0, float2 const * __restrict__ x1, float2 const * __restrict__ qnx,
@@ -552,33 +451,12 @@ void test_deposit_kernel( int const ngrids, int const * __restrict__ off, int2 c
             );
             float2 const delta = make_float2( xn.x - x0[p].x, xn.y - x0[p].y );
             float2 const q = make_float2( qnx[p].x * scale, qnx[p].y * scale );
-            dep_current<S, A>( cell[p], x0[p], delta, xn, deltai, q, qvz[p] * scale, Jg, plane, ystride );
+            dep_current<A>( cell[p], x0[p], delta, xn, deltai, q, qvz[p] * scale, Jg, plane, ystride );
         }
         gpu::block::sync();
 
         acc::store<A>( buf, 3 * grid_stride, plane, reinterpret_cast<float *>( & J[ g * grid_stride ] ), unit );
         gpu::block::sync();
-    }
-}
-
-/**
- * @brief Helper function to dispatch the trajectory splitter as a compile
- *        time constant
- *
- * @note The lambda function should be declared as [&] ( auto sc ), and start
- *       with
- *           constexpr auto S = decltype(sc)::value;
- *       Templated kernels can then be called as kernel<S>(...)
- *
- * @tparam F    Generic lambda function type
- * @param s     Trajectory splitter
- * @param f     Lambda function that launches the kernel
- */
-template < typename F >
-inline void dispatch_splitter( species::splitter s, F && f ) {
-    switch( s ) {
-    case species::splitter::cases:   f( std::integral_constant< species::splitter, species::splitter::cases >{} ); break;
-    case species::splitter::ordered: f( std::integral_constant< species::splitter, species::splitter::ordered >{} ); break;
     }
 }
 
@@ -595,7 +473,6 @@ inline void dispatch_splitter( species::splitter s, F && f ) {
  * @note With acc::type::fixed64 at most acc::fixed64::max_np particles may
  *       be deposited on each grid.
  * 
- * @param split         Trajectory splitter
  * @param type          Accumulator type
  * @param ngrids        Number of grids
  * @param off           (device) Particle offsets per grid, ngrids + 1 values
@@ -610,22 +487,19 @@ inline void dispatch_splitter( species::splitter s, F && f ) {
  * @param offset        Position of cell (0,0) inside each grid
  * @param ystride       Grid y stride
  */
-void test_deposit( species::splitter const split, acc::type const type, int const ngrids, int const * const off,
+void test_deposit( acc::type const type, int const ngrids, int const * const off,
     int2 const * const cell, float2 const * const x0, float2 const * const x1, float2 const * const qnx,
     float const * const qvz, float const qref, float3 * const J, int const grid_stride, int const offset,
     int const ystride )
 {
     if ( ngrids <= 0 ) return;
     int const nblocks = ( ngrids < 65535 ) ? ngrids : 65535;
-    dispatch_splitter( split, [&] ( auto sc ) {
-        constexpr auto S = decltype(sc)::value;
-        acc::dispatch( type, [&] ( auto ac ) {
-            using A = typename decltype(ac)::type;
-            size_t const shm_size = 3 * grid_stride * A::planes * sizeof( typename A::word );
-            gpu::block::set_shmem_size( test_deposit_kernel<S, A>, shm_size );
-            test_deposit_kernel<S, A> <<< nblocks, 64, shm_size >>> ( ngrids, off, cell, x0, x1, qnx, qvz, qref,
-                J, grid_stride, offset, ystride );
-        });
+    acc::dispatch( type, [&] ( auto ac ) {
+        using A = typename decltype(ac)::type;
+        size_t const shm_size = 3 * grid_stride * A::planes * sizeof( typename A::word );
+        gpu::block::set_shmem_size( test_deposit_kernel<A>, shm_size );
+        test_deposit_kernel<A> <<< nblocks, 64, shm_size >>> ( ngrids, off, cell, x0, x1, qnx, qvz, qref,
+            J, grid_stride, offset, ystride );
     });
 }
 
@@ -959,7 +833,6 @@ void move(
  * @note The current is deposited using the unshifted cell indices, see
  *       move_deposit()
  *
- * @tparam S        Trajectory splitter (see species::splitter)
  * @tparam A        Shared memory accumulator type (see acc::)
  * @param J         Current density accumulator, pointer to cell (0,0), see
  *                  dep::dep_current_seg()
@@ -974,7 +847,7 @@ void move(
  * @param x         (in/out) Particle position inside cell
  * @param ncross    (in/out) Number of cell crossings
  */
-template< species::splitter S, class A >
+template< class A >
 __device__ inline void move_dep_part(
     typename A::word * __restrict__ J, int const plane, int const ystride,
     float2 const dt_dx, float2 const qnx, float const qs, int2 const shift,
@@ -1008,7 +881,7 @@ __device__ inline void move_dep_part(
     float const qvz = qs * pu.z * rg * (1.0f / 3.0f);
 
     // Split trajectory and deposit current
-    dep::dep_current<S, A>( ix0, x0, delta, x1, deltai, qnx, qvz, J, plane, ystride );
+    dep::dep_current<A>( ix0, x0, delta, x1, deltai, qnx, qvz, J, plane, ystride );
     ncross += ( deltai.x != 0 ) + ( deltai.y != 0 );
 
     // Correct position
@@ -1054,12 +927,11 @@ __device__ inline void move_dep_part(
  * @param d_nseg            (out) Number of trajectory segments deposited, ignored
  *                          if nullptr
  *
- * @tparam S                Trajectory splitter (see species::splitter)
  * @tparam MinBlocks        Minimum number of blocks per SM (`__launch_bounds__`),
  *                          0 for the compiler default
  * @tparam A                Shared memory accumulator type (see acc::)
  */
-template< species::splitter S, int MinBlocks, class A >
+template< int MinBlocks, class A >
 __global__ __launch_bounds__(opt_move_block, MinBlocks)
 void move_deposit(
     part2d::particles_view const part,
@@ -1120,7 +992,7 @@ void move_deposit(
             int2   pix = ix[i];
             float2 px  = x[i];
 
-            move_dep_part<S, A>( J, plane, ystride, dt_dx, qnx, qs, shift, u[i], pix, px, ncross );
+            move_dep_part<A>( J, plane, ystride, dt_dx, qnx, qs, shift, u[i], pix, px, ncross );
 
             // Store result
             x[i]  = px;
@@ -1188,7 +1060,6 @@ struct no_tile_exit {
  *       tile_sort() can skip bnd_check()
  *
  * @tparam type          Pusher type
- * @tparam S             Trajectory splitter (see species::splitter)
  * @tparam A             Shared memory accumulator type (see acc::)
  * @tparam Block         Block size (__launch_bounds__)
  * @tparam track         Track particles leaving their tiles
@@ -1210,7 +1081,7 @@ struct no_tile_exit {
  *                       tiles (see part2d::tile_exit), ignored if `track` is
  *                       not set
  */
-template< species::pusher type, species::splitter S, class A, int Block, bool track >
+template< species::pusher type, class A, int Block, bool track >
 __global__ __launch_bounds__(Block, opt_fused_sm_blocks<A>)
 void push_move_deposit(
     part2d::particles_view const part,
@@ -1300,7 +1171,7 @@ void push_move_deposit(
             if constexpr ( type == species::pusher::euler ) pu = dudt_boris_euler( alpha, e, b, pu, energy );
 
             // Move particle and deposit current
-            move_dep_part<S, A>( J, plane, ystride, dt_dx, qnx, qs, shift, pu, pix, px, ncross );
+            move_dep_part<A>( J, plane, ystride, dt_dx, qnx, qs, shift, pu, pix, px, ncross );
 
             // Store result
             u[i]  = pu;
@@ -1622,21 +1493,18 @@ void species::move( grid::tiled2d_vec3<float> & J, const int2 shift )
 
     unsigned long long * const nseg = ( count_seg ) ? d_nseg : nullptr;
 
-    // Launch the move / deposit kernel for the trajectory splitter, the
-    // minimum number of blocks per SM and the accumulator type
-    dep::dispatch_splitter( split_type, [&] ( auto sc ) {
-        constexpr auto S = decltype(sc)::value;
-        dispatch_min_blocks( move_min_blocks, [&] ( auto mb ) {
-            constexpr int MinBlocks = decltype(mb)::value;
-            acc::dispatch( deposit_type, [&] ( auto ac ) {
-                using A = typename decltype(ac)::type;
-                size_t const shm_size = 3 * J.tile_vol * A::planes * sizeof( typename A::word );
-                gpu::block::set_shmem_size( kernel::move_deposit<S, MinBlocks, A>, shm_size );
-                kernel::move_deposit<S, MinBlocks, A> <<< grid, block, shm_size >>> (
-                    particles -> view(), J.view(), dt_dx, dx_dt, q, deposit_max_np, shift, d_nmove, nseg
-                );
-                gpu::device::check_launch_if_enabled();
-            });
+    // Launch the move / deposit kernel for the minimum number of blocks per
+    // SM and the accumulator type
+    dispatch_min_blocks( move_min_blocks, [&] ( auto mb ) {
+        constexpr int MinBlocks = decltype(mb)::value;
+        acc::dispatch( deposit_type, [&] ( auto ac ) {
+            using A = typename decltype(ac)::type;
+            size_t const shm_size = 3 * J.tile_vol * A::planes * sizeof( typename A::word );
+            gpu::block::set_shmem_size( kernel::move_deposit<MinBlocks, A>, shm_size );
+            kernel::move_deposit<MinBlocks, A> <<< grid, block, shm_size >>> (
+                particles -> view(), J.view(), dt_dx, dx_dt, q, deposit_max_np, shift, d_nmove, nseg
+            );
+            gpu::device::check_launch_if_enabled();
         });
     });
 }
@@ -1757,31 +1625,28 @@ bool species::push_move( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3
     bool const track = track_exit();
     auto const exit = particles -> tile_exit( *sort );
 
-    // Launch the fused kernel for the pusher, splitter, accumulator and
-    // block size, with or without tracking
+    // Launch the fused kernel for the pusher, accumulator and block size,
+    // with or without tracking
     dispatch_pusher( push_type, [&] ( auto pc ) {
         constexpr auto type = decltype(pc)::value;
-        dep::dispatch_splitter( split_type, [&] ( auto sc ) {
-            constexpr auto S = decltype(sc)::value;
-            acc::dispatch( deposit_type, [&] ( auto ac ) {
-                using A = typename decltype(ac)::type;
-                int const block = ( push_block > 0 ) ? push_block : opt_push_block( deposit_type );
-                dispatch_push_block( block, [&] ( auto bc ) {
-                    constexpr int Block = decltype(bc)::value;
-                    size_t const shm_size = 2 * E.tile_vol * sizeof(float3) +
-                        3 * J.tile_vol * A::planes * sizeof( typename A::word );
-                    auto launch = [&] ( auto tc ) {
-                        constexpr bool T = decltype(tc)::value;
-                        gpu::block::set_shmem_size( kernel::push_move_deposit<type, S, A, Block, T>, shm_size );
-                        kernel::push_move_deposit<type, S, A, Block, T> <<< grid, Block, shm_size >>> (
-                            particles -> view(), E.cview(), B.cview(), alpha, J.view(),
-                            dt_dx, dx_dt, q, deposit_max_np, shift, d_energy, d_nmove, nseg, exit
-                        );
-                        gpu::device::check_launch_if_enabled();
-                    };
-                    if ( track ) launch( std::true_type{} );
-                    else         launch( std::false_type{} );
-                });
+        acc::dispatch( deposit_type, [&] ( auto ac ) {
+            using A = typename decltype(ac)::type;
+            int const block = ( push_block > 0 ) ? push_block : opt_push_block( deposit_type );
+            dispatch_push_block( block, [&] ( auto bc ) {
+                constexpr int Block = decltype(bc)::value;
+                size_t const shm_size = 2 * E.tile_vol * sizeof(float3) +
+                    3 * J.tile_vol * A::planes * sizeof( typename A::word );
+                auto launch = [&] ( auto tc ) {
+                    constexpr bool T = decltype(tc)::value;
+                    gpu::block::set_shmem_size( kernel::push_move_deposit<type, A, Block, T>, shm_size );
+                    kernel::push_move_deposit<type, A, Block, T> <<< grid, Block, shm_size >>> (
+                        particles -> view(), E.cview(), B.cview(), alpha, J.view(),
+                        dt_dx, dx_dt, q, deposit_max_np, shift, d_energy, d_nmove, nseg, exit
+                    );
+                    gpu::device::check_launch_if_enabled();
+                };
+                if ( track ) launch( std::true_type{} );
+                else         launch( std::false_type{} );
             });
         });
     });

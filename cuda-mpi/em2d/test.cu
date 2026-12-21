@@ -2846,15 +2846,10 @@ inline int dep_idx( int i, int j ) { return ( j + 1 ) * dep_n + ( i + 1 ); }
 
 /// @brief Deposits the current of particle trajectories on a set of grids (species.cu)
 namespace em2d { namespace dep {
-void test_deposit( species::splitter split, acc::type type, int ngrids, int const * off, int2 const * cell,
+void test_deposit( acc::type type, int ngrids, int const * off, int2 const * cell,
     float2 const * x0, float2 const * x1, float2 const * qnx, float const * qvz, float qref,
     float3 * J, int grid_stride, int offset, int ystride );
 } }
-
-/// @brief Trajectory splitters tested by test_dep_current() / test_current()
-struct { em2d::species::splitter type; char const * name; } const dep_splitters[] = {
-    { em2d::species::splitter::cases, "cases" }, { em2d::species::splitter::ordered, "ordered" }
-};
 
 /// @brief Current accumulators tested by test_dep_current() / test_current()
 struct { acc::type type; char const * name; } const dep_accumulators[] = {
@@ -2874,10 +2869,10 @@ struct { acc::type type; char const * name; } const dep_accumulators[] = {
  *            (CIC) charge density of the initial and final positions
  *          - the deposited current, including the out of plane Jz, against
  *            a double precision host reference (ref_deposit())
- *          - that both trajectory splitters give the same current, up to
+ *          - that all accumulators give the same current, up to
  *            round-off
  *
- *          Repeated for all trajectory splitters (species::splitter).
+ *          Repeated for all accumulators (acc::type).
  */
 int test_dep_current() {
     test_header( __func__ );
@@ -2964,16 +2959,16 @@ int test_dep_current() {
     // Maximum particle charge (reference charge for the accumulators)
     float const qref = 2;
 
-    for( auto const & sp : dep_splitters ) for( auto const & ac : dep_accumulators ) {
+    for( auto const & ac : dep_accumulators ) {
         gpu::device::zero( d_J, np * nloc );
-        em2d::dep::test_deposit( sp.type, ac.type, np, d_off, d_cell, d_x0, d_x1, d_qnx, d_qvz, qref, d_J, nloc, dep_idx( 0, 0 ), dep_n );
+        em2d::dep::test_deposit( ac.type, np, d_off, d_cell, d_x0, d_x1, d_qnx, d_qvz, qref, d_J, nloc, dep_idx( 0, 0 ), dep_n );
 
         std::vector<float3> J( np * nloc );
         gpu::device::memcpy_tohost( J.data(), d_J, J.size() );
 
         double max_cont = 0, max_ref = 0, max_jz = 0, max_split = 0;
-        bool const first = ( &sp == &dep_splitters[0] ) && ( &ac == &dep_accumulators[0] );
-        std::string const name = std::string( sp.name ) + "/" + ac.name;
+        bool const first = ( &ac == &dep_accumulators[0] );
+        std::string const name = ac.name;
 
         for( int p = 0; p < np; p++ ) {
             double const xo[2] = { x0[p].x, x0[p].y };
@@ -3023,7 +3018,7 @@ int test_dep_current() {
             }
         }
 
-        // Splitters and accumulators must agree (up to round-off)
+        // Accumulators must agree (up to round-off)
         if ( first ) Jfirst = J;
         else {
             for( int p = 0; p < np; p++ ) {
@@ -3041,13 +3036,13 @@ int test_dep_current() {
                                  np, nseg[1], nseg[2], nseg[3] );
             printf( "  %-15s max. continuity residual %.2e, max. difference vs. reference %.2e (Jz %.2e)",
                     name.c_str(), max_cont, max_ref, max_jz );
-            if ( ! first ) printf( ", vs. %s/%s %.2e", dep_splitters[0].name, dep_accumulators[0].name, max_split );
+            if ( ! first ) printf( ", vs. %s %.2e", dep_accumulators[0].name, max_split );
             printf( "\n" );
         }
 
         CHECK( max_cont < 1e-6, "%s: continuity equation residual %g", name.c_str(), max_cont );
         CHECK( max_ref  < 1e-6, "%s: difference vs. reference deposit %g", name.c_str(), max_ref );
-        CHECK( max_split < 1e-6, "%s: difference vs. %s/%s %g", name.c_str(), dep_splitters[0].name, dep_accumulators[0].name, max_split );
+        CHECK( max_split < 1e-6, "%s: difference vs. %s %g", name.c_str(), dep_accumulators[0].name, max_split );
     }
 
     gpu::device::free( d_cell ); gpu::device::free( d_off );
@@ -3184,15 +3179,13 @@ void host_current_images( global2 & G, em2d::current::bc_type const bc ) {
  *            emf::advance( current ): div E = Δρ
  *          - (walls / periodic only) that the filtered current matches a
  *            host model of the filter passes with image refresh
- *          The current is deposited with the case by case trajectory split
- *          (species::splitter::cases) and the default (fixed64) accumulator;
- *          final deposits with the time ordered split
- *          (species::splitter::ordered) and with the float accumulator must
- *          give the same current up to roundoff.
+ *          The current is deposited with the default (fixed64) accumulator;
+ *          a final deposit with the float accumulator must give the same
+ *          current up to roundoff.
  */
 void test_current_config( uint2 const pdims, uint2 const tile_dims, uint2 const gdims,
     current_config const & c, double & max_cont, double & max_img, double & max_gauss, double & max_filt,
-    double & max_split, double & max_ref, double & max_acc ) {
+    double & max_ref, double & max_acc ) {
 
     using cbc = em2d::current::bc;
     em2d::current::bc_type const bc = c.bc;
@@ -3293,12 +3286,11 @@ void test_current_config( uint2 const pdims, uint2 const tile_dims, uint2 const 
         gpu::device::memcpy_todevice( d_qvz, qvz.data(), cell.size() );
     }
 
-    auto deposit = [&]( em2d::species::splitter const split = em2d::species::splitter::cases,
-                        acc::type const type = acc::type::fixed64 ) {
+    auto deposit = [&]( acc::type const type = acc::type::fixed64 ) {
         cur.zero();
         auto const Jv = cur.J -> view();
         // Particle charges are in [-1, 1]
-        em2d::dep::test_deposit( split, type, nlt, d_off, d_cell, d_x0, d_x1, d_qnx, d_qvz, 1.0f,
+        em2d::dep::test_deposit( type, nlt, d_off, d_cell, d_x0, d_x1, d_qnx, d_qvz, 1.0f,
             Jv.tile_buffer( 0u ), Jv.tile_vol, Jv.inner_offset, Jv.tile_ystride() );
         cur.advance();
     };
@@ -3306,7 +3298,7 @@ void test_current_config( uint2 const pdims, uint2 const tile_dims, uint2 const 
     deposit();
     global2 G = gather_global( * cur.J, parallel.get_comm() );
 
-    // Last case by case deposit (compared with the time ordered deposit below)
+    // Last fixed64 deposit (compared with the float accumulator deposit below)
     global2 Glast = G;
 
     // Charge density (real + image charges) of the initial and final positions
@@ -3524,19 +3516,10 @@ void test_current_config( uint2 const pdims, uint2 const tile_dims, uint2 const 
         filt /= jmax;
     }
 
-    // The time ordered split must give the same current, up to float roundoff
-    double split = 0;
-    {
-        deposit( em2d::species::splitter::ordered );
-        global2 const Go = gather_global( * cur.J, parallel.get_comm() );
-        for( size_t i = 0; i < Go.v.size(); i++ ) split = std::max( split, std::abs( Go.v[i] - Glast.v[i] ) );
-        split /= jmax;
-    }
-
     // The float accumulator must give the same current, up to float roundoff
     double accd = 0;
     {
-        deposit( em2d::species::splitter::cases, acc::type::fp32 );
+        deposit( acc::type::fp32 );
         global2 const Gf = gather_global( * cur.J, parallel.get_comm() );
         for( size_t i = 0; i < Gf.v.size(); i++ ) accd = std::max( accd, std::abs( Gf.v[i] - Glast.v[i] ) );
         accd /= jmax;
@@ -3552,12 +3535,11 @@ void test_current_config( uint2 const pdims, uint2 const tile_dims, uint2 const 
     CHECK( img < 1e-6, "%s: image currents error %g (pdims %u,%u tile %u,%u)", c.name, img, pdims.x, pdims.y, tile_dims.x, tile_dims.y );
     CHECK( gauss < 1e-5, "%s: Gauss's law residual %g (pdims %u,%u tile %u,%u)", c.name, gauss, pdims.x, pdims.y, tile_dims.x, tile_dims.y );
     CHECK( filt < 1e-5, "%s: filtered current error %g (pdims %u,%u tile %u,%u)", c.name, filt, pdims.x, pdims.y, tile_dims.x, tile_dims.y );
-    CHECK( split < 1e-5, "%s: ordered vs cases splitter difference %g (pdims %u,%u tile %u,%u)", c.name, split, pdims.x, pdims.y, tile_dims.x, tile_dims.y );
     CHECK( accd < 1e-5, "%s: float vs fixed64 accumulator difference %g (pdims %u,%u tile %u,%u)", c.name, accd, pdims.x, pdims.y, tile_dims.x, tile_dims.y );
 
     max_cont = std::max( max_cont, cont ); max_img = std::max( max_img, img );
     max_gauss = std::max( max_gauss, gauss ); max_filt = std::max( max_filt, filt );
-    max_split = std::max( max_split, split ); max_ref = std::max( max_ref, ref );
+    max_ref = std::max( max_ref, ref );
     max_acc = std::max( max_acc, accd );
 }
 
@@ -3595,16 +3577,16 @@ int test_current() {
 
     for( auto const & c : configs ) {
         int n = 0;
-        double cont = 0, img = 0, gauss = 0, filt = 0, split = 0, ref = 0, accd = 0;
+        double cont = 0, img = 0, gauss = 0, filt = 0, ref = 0, accd = 0;
         for_all_partitions( [&]( uint2 const dims ) {
             for( auto const & td : tiles ) {
                 if ( ! tiles_fit( gdims, td, dims ) ) continue;
-                test_current_config( dims, td, gdims, c, cont, img, gauss, filt, split, ref, accd );
+                test_current_config( dims, td, gdims, c, cont, img, gauss, filt, ref, accd );
                 n++;
             }
         });
-        if ( mpi::rank() == 0 ) printf( "  %-24s %3d configs, continuity %.1e, reference %.1e, images %.1e, Gauss %.1e, filter %.1e, ordered %.1e, float %.1e\n",
-            c.name, n, cont, ref, img, gauss, filt, split, accd );
+        if ( mpi::rank() == 0 ) printf( "  %-24s %3d configs, continuity %.1e, reference %.1e, images %.1e, Gauss %.1e, filter %.1e, float %.1e\n",
+            c.name, n, cont, ref, img, gauss, filt, accd );
         nconfig += n;
     }
 
@@ -5650,8 +5632,8 @@ int test_plasma_osc() {
  *        species::get_nseg()) and the move / deposit kernel variants
  *
  * @details Particles with velocities set from their position (up to ~0.75
- *          cells per step) are moved once with species::move( J ), for both
- *          splitters, all species::move_min_blocks values and the fixed64
+ *          cells per step) are moved once with species::move( J ), for all
+ *          species::move_min_blocks values and the fixed64
  *          (also in sets of 7 particles) and float accumulators, or with the
  *          fused species::push_move() (uniform E and B fields), for all
  *          species::push_block values. The particles
@@ -5686,7 +5668,6 @@ int test_count_seg() {
         fill_all( * emf.E, [&]( int c, int, int, bool ) { return 0.2f - 0.1f * c; } );
         fill_all( * emf.B, [&]( int c, int, int, bool ) { return 0.3f + 0.2f * c; } );
 
-        for( auto split : { em2d::species::splitter::cases, em2d::species::splitter::ordered } )
         for( bool fused : { false, true } )
         for( int mb : { 0, 4, 5, 6 } )          // move: min. blocks; fused: block size 256, 384, 512 (0, 4, 5)
         for( int dep : { 0, 1, 2 } )            // 0 - fixed64, 1 - fixed64 in sets of 7, 2 - float
@@ -5699,7 +5680,6 @@ int test_count_seg() {
             cur.zero();
 
             em2d::species s( "electrons", -1.0f, make_uint2( 2, 3 ) );
-            s.split_type      = split;
             s.count_seg       = count;
             s.move_min_blocks = mb;
             s.push_block      = push_block;
@@ -5761,8 +5741,7 @@ int test_count_seg() {
             }
             max_jerr = std::max( max_jerr, jerr );
 
-            char const * sname = ( split == em2d::species::splitter::cases ) ?
-                ( fused ? "cases (fused)" : "cases" ) : ( fused ? "ordered (fused)" : "ordered" );
+            char const * sname = fused ? "fused" : "move";
             CHECK( same, "%s, min. blocks %d: number of particles changed in move", sname, mb );
             CHECK( cnt[1] > 0, "%s, min. blocks %d: no cell crossings", sname, mb );
             CHECK( cnt[4] == cnt[3], "%s, min. blocks %d: %llu particle pushes counted, expected %llu (pdims %u,%u)",
