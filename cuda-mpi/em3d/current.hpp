@@ -293,6 +293,41 @@ class current {
     const filter::digital & get_filter() const noexcept { return filter; }
 
     /**
+     * @brief Testing only: apply a filter along x one pass at a time, with
+     *        all guard cells and wall images updated after every pass
+     *        (filter::digital::apply(), as for the other filter
+     *        directions), instead of the fused kernel (default false)
+     *
+     * @note Both give the same result, bit for bit (see apply_filter()).
+     *       Used as the reference by the unit tests.
+     */
+    bool filter_by_pass = false;
+
+    /// @brief Maximum number of passes of the fused x filter
+    static constexpr int filter_x_max_passes = 16;
+
+    /**
+     * @brief Returns true if apply_filter() uses the fused x filter kernel
+     *
+     * @note Requires a filter along x with at most filter_x_max_passes
+     *       passes, and fewer passes than the tile size along x, a single
+     *       rank along x (the neighbouring tiles must all be local), and
+     *       enough shared memory.
+     */
+    bool filter_fused() const;
+
+    /**
+     * @brief Apply the digital filter
+     *
+     * @note Every pass also processes the first upper guard cells (upper
+     *       wall nodes), and the wall images are refreshed after every pass.
+     *       Guard cells and images must be valid on entry (see advance()).
+     *
+     * @note For a filter along x, see current.cu.
+     */
+    void apply_filter();
+
+    /**
      * @brief Get the iteration number
      *
      * @return int
@@ -328,6 +363,41 @@ class current {
      * @param jc    Current component to save
      */
     void save( fcomp::cart const jc ) const;
+
+    private:
+
+    /**
+     * @brief Device scratch buffer (edge columns of all tiles) for the fused
+     *        x filter, grown as needed
+     */
+    struct scratch_buffer {
+        char * ptr = nullptr;
+        std::size_t size = 0;
+
+        scratch_buffer() = default;
+        scratch_buffer( const scratch_buffer & ) = delete;
+        scratch_buffer & operator=( const scratch_buffer & ) = delete;
+        ~scratch_buffer() { gpu::device::free( ptr ); }
+
+        /// @brief Get a buffer of at least n bytes
+        char * get( std::size_t const n ) {
+            if ( n > size ) {
+                gpu::device::free( ptr );
+                ptr  = gpu::device::malloc<char>( n );
+                size = n;
+            }
+            return ptr;
+        }
+    } filter_scratch;
+
+    /// @brief Shared memory available per block (bytes, 0 - not queried yet)
+    mutable std::size_t filter_shm_limit = 0;
+
+    /// @brief Shared memory needed by the fused x filter kernel (bytes)
+    std::size_t filter_x_shm() const;
+
+    /// @brief All passes of the x filter in a single kernel
+    void apply_filter_x_fused();
 };
 
 } // namespace em3d

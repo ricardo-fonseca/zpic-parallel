@@ -202,7 +202,8 @@ void test_weibel( run_options const & opt ) {
  *          window), using a moving window. Open boundaries along x (moving
  *          window), periodic along y and z. The current is smoothed with a
  *          compensated binomial filter along x (4 binomial passes plus the
- *          compensator), the same filter as the em2d and q3d LWFA tests.
+ *          compensator), the same filter as the em2d and q3d LWFA tests
+ *          (all passes in a single kernel, see current::apply_filter()).
  *
  *          The tile size is 16 x 8 x 8, the cells are 0.04 x 0.2 x 0.2 and
  *          there are 2^3 particles per cell. With the default 32 x 16 x 16
@@ -289,7 +290,9 @@ void test_lwfa( run_options const & opt ) {
         std::cout << "Diagnostics      : ";
         if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
         else std::cout << "none\n";
-        std::cout << "Current filter   : x, compensated binomial (4 passes + compensator)\n";
+        std::cout << "Current filter   : x, compensated binomial (4 passes + compensator), ";
+        if ( sim.current.filter_fused() ) std::cout << "fused kernel\n";
+        else std::cout << "one kernel per pass (x guard cells only)\n";
         std::cout << "Window shift     : " << ( opt.yee_shift ? "in the Yee kernel\n" : "x_shift_left()\n" );
         std::cout << "Laser            : " << laser << '\n';
     }

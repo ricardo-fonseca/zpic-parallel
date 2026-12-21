@@ -1901,7 +1901,7 @@ class tiled3d {
      * @note See kernel3_x(), kernel3_y() and kernel3_z()
      */
     template < int axis, typename S >
-    void kernel3_dir( S const a, S const b, S const c, bool const upper_ext ) {
+    void kernel3_dir( S const a, S const b, S const c, bool const upper_ext, bool const update_gc ) {
 
         char const name = "xyz"[ axis ];
         unsigned int const gcl = comp<axis>( gc ).lower;
@@ -1934,7 +1934,7 @@ class tiled3d {
         ); 
 
         // Update guard cells
-        copy_to_gc();
+        if ( update_gc ) copy_to_gc();
     }
 
     /**
@@ -1990,7 +1990,7 @@ class tiled3d {
      * @brief Perform a convolution with a 3 point kernel [a,b,c] along x
      * 
      * @note Guard cells must be up to date on entry. Guard cells are updated
-     *       on exit.
+     *       on exit, unless `update_gc` is false.
      * 
      * @warning Collective operation, must be called by all parallel nodes.
      * 
@@ -2001,10 +2001,17 @@ class tiled3d {
      *                      upper guard cell along all directions, see 
      *                      kernel::tiled3d::kernel3(). Requires 2 upper x
      *                      guard cells and 1 upper y and z guard cells.
+     * @param update_gc     (optional) Update the guard cells (copy_to_gc())
+     *                      after the convolution, defaults to true. If false
+     *                      the caller must update them, e.g. copy_to_gc_x()
+     *                      between consecutive passes along x (which only
+     *                      read the x guard cells), and copy_to_gc() after
+     *                      the last one.
      */
     template < typename S >
-    void kernel3_x( S const a, S const b, S const c, bool const upper_ext = false ) {
-        kernel3_dir<0>( a, b, c, upper_ext );
+    void kernel3_x( S const a, S const b, S const c, bool const upper_ext = false,
+        bool const update_gc = true ) {
+        kernel3_dir<0>( a, b, c, upper_ext, update_gc );
     }
 
     /**
@@ -2014,8 +2021,9 @@ class tiled3d {
      *       and 1 upper x and z guard cells.
      */
     template < typename S >
-    void kernel3_y( S const a, S const b, S const c, bool const upper_ext = false ) {
-        kernel3_dir<1>( a, b, c, upper_ext );
+    void kernel3_y( S const a, S const b, S const c, bool const upper_ext = false,
+        bool const update_gc = true ) {
+        kernel3_dir<1>( a, b, c, upper_ext, update_gc );
     }
 
     /**
@@ -2025,8 +2033,9 @@ class tiled3d {
      *       and 1 upper x and y guard cells.
      */
     template < typename S >
-    void kernel3_z( S const a, S const b, S const c, bool const upper_ext = false ) {
-        kernel3_dir<2>( a, b, c, upper_ext );
+    void kernel3_z( S const a, S const b, S const c, bool const upper_ext = false,
+        bool const update_gc = true ) {
+        kernel3_dir<2>( a, b, c, upper_ext, update_gc );
     }
 
     /**

@@ -5636,6 +5636,141 @@ int test_diag_save() {
 }
 
 /**
+ * @brief Tests the implementation of the filter along x
+ *        (current::apply_filter())
+ *
+ * @details Two identical currents (random raw deposit in all tile values,
+ *          including guard cells) advanced with current::advance() (guard
+ *          cell sums, fold, guard cells / images, filter), with the filter
+ *          applied one pass at a time with all guard cells and images
+ *          updated after every pass (current::filter_by_pass, reference)
+ *          and with the default implementation (fused kernel, or one kernel
+ *          per pass updating only the x guard cells between passes), must
+ *          give identical results (all tile values, including guard cells).
+ *          Periodic x, open x, and pec / pmc x walls, periodic / pec / pmc
+ *          y and z boundaries, and the geometries / filters:
+ *          - 4 x 2 x 2 tiles of 8 x 4 x 4: compensated order 4 (5 passes),
+ *            binomial order 1 (1 pass)
+ *          - 3 x 2 x 2 tiles of 4 x 4 x 4: compensated order 2 (3 passes,
+ *            the largest fused filter for 4 cell tiles), binomial order 2,
+ *            and compensated order 4 (5 passes, never fused)
+ *          - 1 x 2 x 2 tiles of 8 x 4 x 4 (a single tile along x):
+ *            compensated order 4
+ *          The fused kernel must be used if and only if there is a single
+ *          rank along x and fewer passes than the tile size along x.
+ */
+int test_filter_x() {
+    test_header( __func__ );
+
+    using bc = em3d::current::bc;
+    struct fx_config { bc::type x, y, z; char const * name; };
+    fx_config const configs[] = {
+        { bc::periodic, bc::periodic, bc::periodic, "periodic x, y, z" },
+        { bc::periodic, bc::pec     , bc::pmc     , "periodic x, pec y, pmc z" },
+        { bc::none    , bc::pmc     , bc::periodic, "open x, pmc y, periodic z" },
+        { bc::none    , bc::periodic, bc::periodic, "open x, periodic y, z" },
+        { bc::pec     , bc::pmc     , bc::pec     , "pec x, pmc y, pec z" },
+        { bc::pmc     , bc::pec     , bc::pmc     , "pmc x, pec y, pmc z" },
+    };
+
+    using ax = em3d::filter::axis;
+    struct flt_config { em3d::filter::digital f; char const * name; };
+    struct geometry { uint3 tile_dims, ntiles; std::vector< flt_config > filters; };
+    std::vector< geometry > const geometries = {
+        { make_uint3( 8, 4, 4 ), make_uint3( 4, 2, 2 ), {
+            { em3d::filter::compensated( ax::x, 4 ), "compensated x, order 4" },
+            { em3d::filter::binomial( ax::x, 1 ), "binomial x, order 1" } } },
+        { make_uint3( 4, 4, 4 ), make_uint3( 3, 2, 2 ), {
+            { em3d::filter::compensated( ax::x, 2 ), "compensated x, order 2" },
+            { em3d::filter::binomial( ax::x, 2 ), "binomial x, order 2" },
+            { em3d::filter::compensated( ax::x, 4 ), "compensated x, order 4" } } },
+        { make_uint3( 8, 4, 4 ), make_uint3( 1, 2, 2 ), {
+            { em3d::filter::compensated( ax::x, 4 ), "compensated x, order 4" } } },
+    };
+
+    // All tile values of a grid (host copy, raw bytes)
+    auto values = []( grid::tiled3d_vec3<float> const & g ) {
+        uint3 const nt = g.get_local_ntiles();
+        size_t const n = g.tile_vol * nt.x * nt.y * nt.z;
+        std::vector<float3> h( n );
+        gpu::device::memcpy_tohost( h.data(), g.buffer(), n );
+        std::vector< uint8_t > b( n * sizeof( float3 ) );
+        std::memcpy( b.data(), h.data(), b.size() );
+        return b;
+    };
+    // Random values on all local tile values (including guard cells)
+    auto fill_random = []( grid::tiled3d_vec3<float> & g, std::mt19937 & gen ) {
+        std::uniform_real_distribution<float> dist( -1.0f, 1.0f );
+        uint3 const nt = g.get_local_ntiles();
+        size_t const n = g.tile_vol * nt.x * nt.y * nt.z;
+        std::vector<float3> h( n );
+        for( auto & v : h ) v = make_float3( dist( gen ), dist( gen ), dist( gen ) );
+        gpu::device::memcpy_todevice( g.buffer(), h.data(), n );
+    };
+
+    int nconfig = 0;
+    for( auto const & geo : geometries ) {
+        uint3 const tile_dims = geo.tile_dims;
+        uint3 const ntiles    = geo.ntiles;
+        uint3 const gdims     = make_uint3( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y, ntiles.z * tile_dims.z );
+        float3 const dx       = make_float3( 0.25f, 0.2f, 0.2f );
+        float3 const box      = make_float3( dx.x * gdims.x, dx.y * gdims.y, dx.z * gdims.z );
+        float const dt        = 0.95f * em3d::emf::courant( dx );
+
+        for( auto const & c : configs ) {
+            for( auto const & fc : geo.filters ) {
+                for_all_partitions( [&]( uint3 const partition ) {
+                    if ( ntiles.x < partition.x || ntiles.y < partition.y || ntiles.z < partition.z ) return;
+
+                    mpi::cart3d parallel( partition,
+                        make_int3( c.x == bc::periodic, c.y == bc::periodic, c.z == bc::periodic ) );
+                    em3d::current jr( ntiles, tile_dims, box, dt, parallel );
+                    em3d::current jd( ntiles, tile_dims, box, dt, parallel );
+                    jr.filter_by_pass = true;
+
+                    for( auto * j : { &jr, &jd } ) {
+                        auto b = j -> get_bc();
+                        b.x.lower = b.x.upper = c.x;
+                        b.y.lower = b.y.upper = c.y;
+                        b.z.lower = b.z.upper = c.z;
+                        j -> set_bc( b );
+                        j -> set_filter( fc.f );
+
+                        // Identical random raw deposit
+                        std::mt19937 gen( 2024 + mpi::rank() );
+                        fill_random( * j -> J, gen );
+                    }
+                    auto const raw = values( * jr.J );
+
+                    bool const fused = jd.filter_fused();
+                    bool const expect = ( partition.x == 1 ) && ( fc.f.get_passes().size() < tile_dims.x );
+                    CHECK( fused == expect, "filter_fused() %d with partition %u,%u,%u, %s (expected %d)",
+                        fused, partition.x, partition.y, partition.z, fc.name, expect );
+                    CHECK( ! jr.filter_fused(), "filter_fused() true with filter_by_pass" );
+
+                    for( auto * j : { &jr, &jd } ) j -> advance();
+
+                    auto const ref = values( * jr.J );
+                    int ok = ( values( * jd.J ) == ref );
+                    MPI_Allreduce( MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD );
+
+                    if ( mpi::root() && partition.x == 1 && partition.y == 1 && partition.z == 1 )
+                        printf( "  %u x %u x %u tiles of %u x %u x %u, %s, %s: %s, %s\n",
+                            ntiles.x, ntiles.y, ntiles.z, tile_dims.x, tile_dims.y, tile_dims.z, c.name, fc.name,
+                            fused ? "fused" : "one kernel per pass", ok ? "identical" : "different" );
+                    CHECK( ok, "%u x %u x %u tiles, %s, %s, partition %u,%u,%u: results differ from the reference",
+                        ntiles.x, ntiles.y, ntiles.z, c.name, fc.name, partition.x, partition.y, partition.z );
+                    CHECK( ref != raw, "current not modified" );
+                    nconfig++;
+                });
+            }
+        }
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
  * @brief Tests the moving window shift of E and B in the Yee kernels
  *        (emf::yee_shift)
  *
@@ -5849,6 +5984,7 @@ int main( int argc, char *argv[] ) {
     errors += test_yee();
     errors += test_yee_bc();
     errors += test_filter();
+    errors += test_filter_x();
     errors += test_laser();
     errors += test_gaussian();
     errors += test_dep_current();
