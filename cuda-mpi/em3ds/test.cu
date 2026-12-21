@@ -2349,7 +2349,9 @@ int test_weibel() {
         // their tiles in the advance kernel, see part3d::tile_exit)
         for( auto const * name : { "electrons", "positrons" } ) {
             int nbad = 0;
-            tile_particles( sim.get_species( name ) -> get_particles(), nbad );
+            auto const * sp = dynamic_cast< em3ds::species * >( sim.get_species( name ) );
+            CHECK( sp != nullptr, "weibel: %s not found", name );
+            if ( sp ) tile_particles( sp -> get_particles(), nbad );
             CHECK( nbad == 0, "weibel: %d %s outside their tile", nbad, name );
         }
         CHECK( std::abs( et8 - et1 ) < 1e-3 * et1, "weibel: total energy %g -> %g", et1, et8 );

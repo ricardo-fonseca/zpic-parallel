@@ -3,6 +3,7 @@
 #include <string>
 #include <memory>
 #include <cmath>
+#include <utility>
 
 #include "parallel/partition.hpp"
 #include "part3d/particles.hpp"
@@ -69,14 +70,21 @@ namespace phasespace {
 
 
 /**
- * @brief Charged particles class
+ * @brief Charged particles, base class
+ *
+ * @details Holds everything that does not depend on the particle data type:
+ *          the parameters (name, m_q, ppc, density profile, velocity
+ *          distribution, pusher and deposit types) and the diagnostic
+ *          counters, together with the interface used by the simulation
+ *          class. The implementation is given by species_t<P>, P being the
+ *          particle data class.
  *
  * @note 3D version of the em2ds species class. The field solve is spectral,
  *       so all fields (and the current / charge deposited by the particles)
  *       are defined at the cell nodes. Only periodic boundaries are
  *       supported.
  */
-class species {
+class species_base {
 
 public:
 
@@ -146,15 +154,6 @@ protected:
     /// @brief Iteration
     int iter;
 
-    /// @brief Particle data buffer
-    part3d::particles *particles;
-
-    /// @brief Secondary data buffer to speed up some calculations
-    part3d::particles *tmp;
-
-    /// @brief Particle tile sort aux. data
-    part3d::particle_sort *sort;
-
     /// @brief Initial density profile
     std::unique_ptr<density::profile> density;
 
@@ -163,8 +162,6 @@ protected:
 
     /// @brief Number of particles being injected
     int * np_inj;
-
-private:
 
     /// @brief Total species energy on device
     double * d_energy;
@@ -181,11 +178,11 @@ public:
     const float m_q;
 
     /// @brief Type of particle pusher to use
-    species::pusher push_type;
+    species_base::pusher push_type;
 
     /// @brief Current / charge accumulation in the move / deposit kernel
     /// (defaults to deposit::fixed64)
-    species::deposit deposit_type;
+    species_base::deposit deposit_type;
 
     /**
      * @brief Maximum number of particles accumulated in shared memory before
@@ -204,7 +201,7 @@ public:
      * @param m_q   Mass over charge ratio
      * @param ppc   Number of particles per cell
      */
-    species( std::string const name, float const m_q, uint3 const ppc ):
+    species_base( std::string const name, float const m_q, uint3 const ppc ):
     ppc(ppc), name(name), m_q(m_q)
     {
 
@@ -221,14 +218,11 @@ public:
         // Set default parameters
         density   = std::make_unique<density::uniform>( 1.0 );
         udist     = std::make_unique<udist::none>();
-        push_type = species::pusher::boris;
-        deposit_type = species::deposit::fixed64;
+        push_type = species_base::pusher::boris;
+        deposit_type = species_base::deposit::fixed64;
         deposit_max_np = deposit_fixed_max_np;
 
         // Nullify pointers to data structures
-        particles = nullptr;
-        tmp = nullptr;
-        sort = nullptr;
         np_inj = nullptr;
 
         // Invalidate parameters that will be set on initialize
@@ -243,10 +237,10 @@ public:
         d_nmove = nullptr;
     }
 
-    species( const species & ) = delete;
-    species( species && ) = delete;
-    species & operator=( const species & ) = delete;
-    species & operator=( species && ) = delete;
+    species_base( const species_base & ) = delete;
+    species_base( species_base && ) = delete;
+    species_base & operator=( const species_base & ) = delete;
+    species_base & operator=( species_base && ) = delete;
 
     /**
      * @brief Initialize data structures and inject initial particle distribution
@@ -261,19 +255,15 @@ public:
      * @param parallel          Parallel configuration
      */
     virtual void initialize( float3 const box_, uint3 const global_ntiles, uint3 const tile_dims,
-        double const dt_, int const id_, mpi::cart3d & parallel );
+        double const dt_, int const id_, mpi::cart3d & parallel ) = 0;
 
     /**
      * @brief Destroy the Species object
      */
-    virtual ~species() {
+    virtual ~species_base() {
         gpu::device::free( np_inj );
         gpu::device::free( d_energy );
         gpu::device::free( d_nmove );
-
-        delete( tmp );
-        delete( sort );
-        delete( particles );
     };
 
     /**
@@ -309,6 +299,218 @@ public:
 
     /// @brief Get the udist object (read only)
     const udist::type & get_udist() const { return *udist; }
+
+    /**
+     * @brief Free stream particles 1 timestep
+     *
+     * @note Particles are free-streamed (no momentum update), no current is
+     *       deposited. Used mostly for debug purposes.
+     */
+    virtual void advance() = 0;
+
+    /**
+     * @brief Free stream particles 1 timestep, depositing current / charge
+     *
+     * This routine will:
+     * 1. Advance positions and deposit current / charge
+     * 2. Sort particles according to tiles
+     *
+     * @param current   Electric current density
+     * @param charge    Electric charge density
+     */
+    virtual void advance( current &current, charge &charge ) = 0;
+
+    /**
+     * @brief Advance particles 1 iteration
+     *
+     * This routine will:
+     * 1. Advance momenta
+     * 2. Advance positions and deposit current / charge
+     * 3. Sort particles according to tiles
+     *
+     * @param emf       EM fields
+     * @param current   Electric current density
+     * @param charge    Electric charge density
+     */
+    virtual void advance( emf const &emf, current &current, charge &charge ) = 0;
+
+    /**
+     * @brief Deposit species charge
+     *
+     * @note Charge is accumulated on existing data, call add_from_gc()
+     *       afterwards
+     *
+     * @param charge    Charge density grid
+     */
+    virtual void deposit_charge( grid::tiled3d<float> &charge ) const = 0;
+
+    /**
+     * @brief Save particle data to file
+     *
+     * @note Saves positions and generalized velocities for all particles in
+     *       simulation units, to PARTICLES/<name>/particles-<name>-<iter>.zdf
+     * @warning Collective operation, must be called by all parallel nodes.
+     */
+    virtual void save() const = 0;
+
+    /**
+     * @brief Save charge density for species to file
+     *
+     * @note Saves to CHARGE/<name>/<name>-charge-<iter>.zdf
+     * @warning Collective operation, must be called by all parallel nodes.
+     */
+    virtual void save_charge() const = 0;
+
+    /**
+     * @brief Save 1D phasespace density to file
+     *
+     * @note Saves to PHASESPACE/<name>/<name>-<q>-<iter>.zdf
+     * @warning Collective operation, must be called by all parallel nodes.
+     *
+     * @param quant     Phasespace quantity
+     * @param range     Value range
+     * @param size      Number of grid points
+     */
+    virtual void save_phasespace (
+        phasespace::quantity quant, float2 const range, int const size ) const = 0;
+
+    /**
+     * @brief Save 2D phasespace density to file
+     *
+     * @note quant1 must be indexed higher than quant0 (the phasespace is not
+     *       saved otherwise). Saves to
+     *       PHASESPACE/<name>/<name>-<q0><q1>-<iter>.zdf
+     * @warning Collective operation, must be called by all parallel nodes.
+     *
+     * @param quant0    axis 0 quantity
+     * @param range0    axis 0 value range
+     * @param size0     axis 0 number of points
+     * @param quant1    axis 1 quantity
+     * @param range1    axis 1 value range
+     * @param size1     axis 1 number of points
+     */
+    virtual void save_phasespace (
+        phasespace::quantity quant0, float2 const range0, int const size0,
+        phasespace::quantity quant1, float2 const range1, int const size1 ) const = 0;
+
+    /**
+     * @brief Returns total time centered kinetic energy (local node)
+     *
+     * @note The energy is computed during push_move(); the value refers to
+     *       the last push
+     *
+     * @return double
+     */
+    double get_energy() const {
+        double energy;
+        gpu::device::memcpy_tohost( &energy, d_energy, 1 );
+
+        // Normalize and return
+        return energy * q * m_q * dx.x * dx.y * dx.z;
+    }
+
+    /**
+     * @brief Returns total number of particles moved on local node
+     *
+     * @return uint64_t
+     */
+    unsigned long long get_nmove() const {
+        unsigned long long nmove;
+        gpu::device::memcpy_tohost( &nmove, d_nmove, 1 );
+        return nmove;
+    }
+
+    /// @brief Gets the number of iterations
+    auto get_iter() const { return iter; }
+
+    /// @brief Reference particle charge
+    float get_q() const { return q; }
+
+    /// @brief Returns the maximum number of particles per tile
+    virtual uint32_t tile_np_max() const = 0;
+
+    /// @brief Returns the (node) local number of particles
+    virtual uint64_t local_np() const = 0;
+
+    /**
+     * @brief Gets global number of particles
+     *
+     * @note By default, the correct result is only returned on root node
+     *
+     * @param all           Return result on all parallel nodes (defaults to false)
+     * @return uint64_t     Global number of particles
+     */
+    virtual uint64_t global_np( bool all = false ) = 0;
+};
+
+/**
+ * @brief Charged particles class, templated on the particle data class
+ *
+ * @note All the particle data structures and kernels are templated on the
+ *       particle class P (e.g. part3d::particles), so that species with
+ *       additional particle quantities share the same implementation.
+ *       Instantiated explicitly in species.cu.
+ *
+ * @tparam P    Particle data class
+ */
+template< class P >
+class species_t : public species_base {
+
+protected:
+
+    /// @brief Particle data buffer
+    P *particles;
+
+    /// @brief Secondary data buffer to speed up some calculations
+    P *tmp;
+
+    /// @brief Particle tile sort aux. data
+    part3d::particle_sort *sort;
+
+public:
+
+    /// @brief Particle data view type (kernel arguments)
+    using view_type = decltype( std::declval< P & >().view() );
+
+    /**
+     * @brief Construct a new Species object
+     *
+     * @param name  Name for the species object (used for diagnostics)
+     * @param m_q   Mass over charge ratio
+     * @param ppc   Number of particles per cell
+     */
+    species_t( std::string const name, float const m_q, uint3 const ppc ):
+        species_base( name, m_q, ppc ),
+        particles( nullptr ), tmp( nullptr ), sort( nullptr ) {}
+
+    species_t( const species_t & ) = delete;
+    species_t( species_t && ) = delete;
+    species_t & operator=( const species_t & ) = delete;
+    species_t & operator=( species_t && ) = delete;
+
+    /**
+     * @brief Initialize data structures and inject initial particle distribution
+     *
+     * @note The parallel partition must be periodic along all directions
+     *
+     * @param box               Global simulation box size
+     * @param global_ntiles     Global number of tiles
+     * @param tile_dims         Individual tile grid size
+     * @param dt                Time step
+     * @param id                Species unique identifier
+     * @param parallel          Parallel configuration
+     */
+    void initialize( float3 const box_, uint3 const global_ntiles, uint3 const tile_dims,
+        double const dt_, int const id_, mpi::cart3d & parallel ) override;
+
+    /**
+     * @brief Destroy the Species object
+     */
+    ~species_t() override {
+        delete( tmp );
+        delete( sort );
+        delete( particles );
+    };
 
     /**
      * @brief Inject particles in the specified range of the simulation
@@ -392,7 +594,7 @@ public:
      * @note Particles are free-streamed (no momentum update), no current is
      *       deposited. Used mostly for debug purposes.
      */
-    virtual void advance() {
+    void advance() override {
 
         // Advance positions
         move();
@@ -414,7 +616,7 @@ public:
      * @param current   Electric current density
      * @param charge    Electric charge density
      */
-    virtual void advance( current &current, charge &charge ) {
+    void advance( current &current, charge &charge ) override {
 
         // Advance positions and deposit current/charge
         move( * current.J, * charge.rho );
@@ -438,7 +640,7 @@ public:
      * @param current   Electric current density
      * @param charge    Electric charge density
      */
-    virtual void advance( emf const &emf, current &current, charge &charge ){
+    void advance( emf const &emf, current &current, charge &charge ) override {
 
         // Advance momenta and positions, deposit current/charge (also tracks
         // particles leaving their tiles)
@@ -459,7 +661,7 @@ public:
      *
      * @param charge    Charge density grid
      */
-    void deposit_charge( grid::tiled3d<float> &charge ) const;
+    void deposit_charge( grid::tiled3d<float> &charge ) const override;
 
     /**
      * @brief Deposit 1D phasespace density (local particles only)
@@ -519,7 +721,7 @@ public:
      *       simulation units, to PARTICLES/<name>/particles-<name>-<iter>.zdf
      * @warning Collective operation, must be called by all parallel nodes.
      */
-    void save() const;
+    void save() const override;
 
     /**
      * @brief Save charge density for species to file
@@ -527,7 +729,7 @@ public:
      * @note Saves to CHARGE/<name>/<name>-charge-<iter>.zdf
      * @warning Collective operation, must be called by all parallel nodes.
      */
-    void save_charge() const;
+    void save_charge() const override;
 
     /**
      * @brief Save 1D phasespace density to file
@@ -540,7 +742,7 @@ public:
      * @param size      Number of grid points
      */
     void save_phasespace (
-        phasespace::quantity quant, float2 const range, int const size ) const;
+        phasespace::quantity quant, float2 const range, int const size ) const override;
 
     /**
      * @brief Save 2D phasespace density to file
@@ -559,46 +761,13 @@ public:
      */
     void save_phasespace (
         phasespace::quantity quant0, float2 const range0, int const size0,
-        phasespace::quantity quant1, float2 const range1, int const size1 ) const;
-
-    /**
-     * @brief Returns total time centered kinetic energy (local node)
-     *
-     * @note The energy is computed during push_move(); the value refers to
-     *       the last push
-     *
-     * @return double
-     */
-    double get_energy() const {
-        double energy;
-        gpu::device::memcpy_tohost( &energy, d_energy, 1 );
-
-        // Normalize and return
-        return energy * q * m_q * dx.x * dx.y * dx.z;
-    }
-
-    /**
-     * @brief Returns total number of particles moved on local node
-     *
-     * @return uint64_t
-     */
-    unsigned long long get_nmove() const {
-        unsigned long long nmove;
-        gpu::device::memcpy_tohost( &nmove, d_nmove, 1 );
-        return nmove;
-    }
-
-    /// @brief Gets the number of iterations
-    auto get_iter() const { return iter; }
-
-    /// @brief Reference particle charge
-    float get_q() const { return q; }
+        phasespace::quantity quant1, float2 const range1, int const size1 ) const override;
 
     /// @brief Returns the maximum number of particles per tile
-    uint32_t tile_np_max() const { return particles -> tile_np_max(); }
+    uint32_t tile_np_max() const override { return particles -> tile_np_max(); }
 
     /// @brief Returns the (node) local number of particles
-    uint64_t local_np() const { return particles -> local_np(); }
+    uint64_t local_np() const override { return particles -> local_np(); }
 
     /**
      * @brief Gets global number of particles
@@ -608,14 +777,19 @@ public:
      * @param all           Return result on all parallel nodes (defaults to false)
      * @return uint64_t     Global number of particles
      */
-    uint64_t global_np( bool all = false ) {
+    uint64_t global_np( bool all = false ) override {
         return particles -> global_np( all );
     }
 
     /**
      * @brief Access to the particle data (e.g. for tests)
      */
-    part3d::particles & get_particles() const { return * particles; }
+    P & get_particles() const { return * particles; }
 };
+
+/**
+ * @brief Charged particles (single charge for all particles)
+ */
+using species = species_t< part3d::particles >;
 
 } // namespace em3ds

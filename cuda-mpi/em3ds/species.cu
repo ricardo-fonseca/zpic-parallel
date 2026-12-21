@@ -35,7 +35,8 @@ int constexpr opt_move_min_blocks = 2048;
  * @param id_               Species unique identifier
  * @param parallel          Parallel configuration
  */
-void species::initialize( float3 const box_, uint3 const global_ntiles, uint3 const tile_dims,
+template< class P >
+void species_t<P>::initialize( float3 const box_, uint3 const global_ntiles, uint3 const tile_dims,
     double const dt_, int const id_, mpi::cart3d & parallel ) {
 
     // Only periodic boundaries are supported
@@ -75,8 +76,8 @@ void species::initialize( float3 const box_, uint3 const global_ntiles, uint3 co
 
     // Create particle data structures
     int3 const periodic = make_int3( 1, 1, 1 );
-    particles = new part3d::particles( global_ntiles, tile_dims, max_part, parallel, periodic );
-    tmp = new part3d::particles( global_ntiles, tile_dims, max_part, parallel, periodic );
+    particles = new P( global_ntiles, tile_dims, max_part, parallel, periodic );
+    tmp = new P( global_ntiles, tile_dims, max_part, parallel, periodic );
     sort = new part3d::particle_sort( local_ntiles, max_part, parallel, periodic );
     np_inj = gpu::device::malloc<int>( part3d::local_tiles( local_ntiles ) );
 
@@ -525,9 +526,10 @@ inline void dep_current(
  * @param dt_dx     Time step over cell size
  * @param d_nmove   Number of particles moved
  */
+template< class V >
 __global__
 void move(
-    part3d::particles_view const part,
+    V const part,
     float3 const dt_dx,
     unsigned long long * const __restrict__ d_nmove )
 {
@@ -713,10 +715,10 @@ __device__ inline void add_acc( typename A::word const * const __restrict__ curr
  *                          grids (A::sets only)
  * @param d_nmove           (out) Number of particles pushed (for performance metrics)
  */
-template< class A >
+template< class A, class V >
 __global__ __launch_bounds__(opt_move_block<A>, opt_move_sm_blocks<A>)
 void move_deposit(
-    part3d::particles_view const part,
+    V const part,
     grid::tiled3d_view<float3> current,
     grid::tiled3d_view<float> charge,
     float3 const dt_dx, float const q, int const max_np,
@@ -827,10 +829,10 @@ void move_deposit(
  * @param exit          (in/out) Tracking of particles leaving their tiles (see
  *                      part3d::tile_exit)
  */
-template< species::pusher type, class A >
+template< species_base::pusher type, class A, class V >
 __global__ __launch_bounds__(opt_fused_block<A>, opt_fused_sm_blocks<A>)
 void push_move_deposit(
-    part3d::particles_view const part,
+    V const part,
     grid::tiled3d_view<const float3> const E_grid, grid::tiled3d_view<const float3> const B_grid,
     float const alpha,
     grid::tiled3d_view<float3> current,
@@ -915,8 +917,8 @@ void push_move_deposit(
 
             // Advance momentum
             float3 pu = u[i];
-            if constexpr ( type == species::pusher::boris ) pu = dudt_boris( alpha, e, b, pu, energy );
-            if constexpr ( type == species::pusher::euler ) pu = dudt_boris_euler( alpha, e, b, pu, energy );
+            if constexpr ( type == species_base::pusher::boris ) pu = dudt_boris( alpha, e, b, pu, energy );
+            if constexpr ( type == species_base::pusher::euler ) pu = dudt_boris_euler( alpha, e, b, pu, energy );
 
             // Move particle, deposit current and charge
             move_dep_part<A>( J, rho, plane, ystride, zstride, dt_dx, qs, pu, pix, px );
@@ -962,9 +964,10 @@ void push_move_deposit(
  * @param q         Species charge per particle
  * @param charge    Charge density grid
  */
+template< class V >
 __global__
 void dep_charge_all(
-    part3d::particles_view const part, const float q,
+    V const part, const float q,
     grid::tiled3d_view<float> charge )
 {
     const int tid      = blockIdx.x;
@@ -1017,19 +1020,19 @@ void dep_charge_all(
  * @param f     Lambda function that launches the kernel
  */
 template < typename F >
-inline void dispatch_pusher( species::pusher p, F && f ) {
+inline void dispatch_pusher( species_base::pusher p, F && f ) {
     switch( p ) {
-    case species::pusher::boris: f( std::integral_constant< species::pusher, species::pusher::boris >{} ); break;
-    case species::pusher::euler: f( std::integral_constant< species::pusher, species::pusher::euler >{} ); break;
+    case species_base::pusher::boris: f( std::integral_constant< species_base::pusher, species_base::pusher::boris >{} ); break;
+    case species_base::pusher::euler: f( std::integral_constant< species_base::pusher, species_base::pusher::euler >{} ); break;
     }
 }
 
 /**
  * @brief Launches the move / deposit kernel with accumulator type A
  */
-template< class A >
+template< class A, class V >
 void launch_move_deposit( dim3 const grid_dim,
-    part3d::particles_view const part,
+    V const part,
     grid::tiled3d_vec3<float> & J, grid::tiled3d<float> & rho,
     float3 const dt_dx, float const q, int const max_np,
     unsigned long long * d_nmove )
@@ -1039,8 +1042,8 @@ void launch_move_deposit( dim3 const grid_dim,
 
     int const block = kernel::opt_move_block<A>;
 
-    gpu::block::set_shmem_size( kernel::move_deposit<A>, shm_size );
-    kernel::move_deposit<A> <<< grid_dim, block, shm_size >>> (
+    gpu::block::set_shmem_size( kernel::move_deposit<A,V>, shm_size );
+    kernel::move_deposit<A,V> <<< grid_dim, block, shm_size >>> (
         part, J.view(), rho.view(), dt_dx, q, max_np, d_nmove
     );
 }
@@ -1053,7 +1056,8 @@ void launch_move_deposit( dim3 const grid_dim,
  * @param J         Electric current density
  * @param rho       Electric charge density
  */
-void species::move( grid::tiled3d_vec3<float> & J, grid::tiled3d<float> & rho )
+template< class P >
+void species_t<P>::move( grid::tiled3d_vec3<float> & J, grid::tiled3d<float> & rho )
 {
     // The shared memory buffers assume the same tiling for J and rho
     if ( J.tile_vol != rho.tile_vol || J.get_local_ntiles() != rho.get_local_ntiles() ) {
@@ -1073,7 +1077,7 @@ void species::move( grid::tiled3d_vec3<float> & J, grid::tiled3d<float> & rho )
     if ( tile_blocks < 1 ) tile_blocks = 1;
     dim3 grid( ntiles, tile_blocks );
 
-    if ( deposit_type == species::deposit::fixed64 &&
+    if ( deposit_type == species_base::deposit::fixed64 &&
          ( deposit_max_np < 1 || deposit_max_np > deposit_fixed_max_np ) ) {
         util::fatal( "species::move(): deposit_max_np must be in the range [1, " +
             std::to_string( deposit_fixed_max_np ) + "]" );
@@ -1092,7 +1096,8 @@ void species::move( grid::tiled3d_vec3<float> & J, grid::tiled3d<float> & rho )
  * This is usually used for test species: species that do not self-consistently
  * influence the simulation
  */
-void species::move( )
+template< class P >
+void species_t<P>::move( )
 {
     const float3 dt_dx = make_float3(
         dt / dx.x,
@@ -1114,9 +1119,9 @@ void species::move( )
  * @tparam type     Pusher type
  * @tparam A        Shared memory accumulator type (see acc::)
  */
-template< species::pusher type, class A >
+template< species_base::pusher type, class A, class V >
 void launch_push_move( dim3 const grid_dim,
-    part3d::particles_view const part,
+    V const part,
     grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3<float> const & B, float const alpha,
     grid::tiled3d_vec3<float> & J, grid::tiled3d<float> & rho,
     float3 const dt_dx, float const q, int const max_np,
@@ -1127,8 +1132,8 @@ void launch_push_move( dim3 const grid_dim,
         ( 3 * J.tile_vol + rho.tile_vol ) * A::planes * sizeof( typename A::word );
     int const block = kernel::opt_fused_block<A>;
 
-    gpu::block::set_shmem_size( kernel::push_move_deposit<type, A>, shm_size );
-    kernel::push_move_deposit<type, A> <<< grid_dim, block, shm_size >>> (
+    gpu::block::set_shmem_size( kernel::push_move_deposit<type, A, V>, shm_size );
+    kernel::push_move_deposit<type, A, V> <<< grid_dim, block, shm_size >>> (
         part, E.cview(), B.cview(), alpha, J.view(), rho.view(), dt_dx, q, max_np, d_energy, d_nmove, exit
     );
 }
@@ -1144,7 +1149,8 @@ void launch_push_move( dim3 const grid_dim,
  * @param J         Electric current density
  * @param rho       Electric charge density
  */
-void species::push_move( grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3<float> const & B,
+template< class P >
+void species_t<P>::push_move( grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3<float> const & B,
     grid::tiled3d_vec3<float> & J, grid::tiled3d<float> & rho )
 {
     // The shared memory buffers assume the same tiling for all grids
@@ -1154,7 +1160,7 @@ void species::push_move( grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3
         util::fatal( "species::push_move(): field, current and charge grids must have the same tiling" );
     }
 
-    if ( deposit_type == species::deposit::fixed64 &&
+    if ( deposit_type == species_base::deposit::fixed64 &&
          ( deposit_max_np < 1 || deposit_max_np > deposit_fixed_max_np ) ) {
         util::fatal( "species::push_move(): deposit_max_np must be in the range [1, " +
             std::to_string( deposit_fixed_max_np ) + "]" );
@@ -1196,14 +1202,15 @@ void species::push_move( grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3
  *
  * @param charge    Charge density grid
  */
-void species::deposit_charge( grid::tiled3d<float> &charge ) const {
+template< class P >
+void species_t<P>::deposit_charge( grid::tiled3d<float> &charge ) const {
 
     dim3 grid( part3d::local_tiles( particles -> get_local_ntiles() ) );
     auto block = 64;
     size_t shm_size = charge.tile_vol * sizeof(float);
 
-    gpu::block::set_shmem_size( kernel::dep_charge_all, shm_size );
-    kernel::dep_charge_all <<< grid, block, shm_size >>> (
+    gpu::block::set_shmem_size( kernel::dep_charge_all<view_type>, shm_size );
+    kernel::dep_charge_all<view_type> <<< grid, block, shm_size >>> (
         particles -> view(), q, charge.view()
     );
 }
@@ -1214,7 +1221,8 @@ void species::deposit_charge( grid::tiled3d<float> &charge ) const {
  * The routine will create a new charge grid, deposit the charge and save the grid
  * 
  */
-void species::save_charge() const {
+template< class P >
+void species_t<P>::save_charge() const {
 
     // For linear interpolation we only require 1 guard cell at the upper boundary
     bounds_3d<unsigned int> gc;
@@ -1294,10 +1302,10 @@ namespace kernel {
  * @param scale     Scale factor
  * @param d_data    Output data
  */
-template < part3d::quantity quant >
+template < part3d::quantity quant, class V >
 __global__
 void gather( 
-    part3d::particles_view src,
+    V src,
     const float2 scale,
     float * const __restrict__ d_data
 ) {
@@ -1342,7 +1350,8 @@ void gather(
  * @param d_data    Output data buffer, assumed to have size >= np
  * @param scale     Scale factor for data
  */
-void species::gather( part3d::quantity quant, float * const __restrict__ d_data, 
+template< class P >
+void species_t<P>::gather( part3d::quantity quant, float * const __restrict__ d_data, 
     const float2 scale ) const
 {
     const dim3 grid( part3d::local_tiles( particles -> get_local_ntiles() ) );
@@ -1377,7 +1386,8 @@ void species::gather( part3d::quantity quant, float * const __restrict__ d_data,
  * @brief Save particle data to file
  * 
  */
-void species::save() const {
+template< class P >
+void species_t<P>::save() const {
 
     const std::string path = "PARTICLES";
 
@@ -1570,12 +1580,12 @@ namespace kernel {
  *
  * @note Launch with one block per local tile
  */
-template < phasespace::quantity quant >
+template < phasespace::quantity quant, class V >
 __global__
 void dep_pha1(
     float * const __restrict__ d_data, float2 const range, int const size,
     float const norm, 
-    part3d::particles_view const part )
+    V const part )
 {
     const int  tid      = blockIdx.x;
     const int3 tile_idx = part3d::tile_coords( tid, make_int3( part.local_ntiles.x, part.local_ntiles.y, part.local_ntiles.z ) );
@@ -1613,14 +1623,14 @@ void dep_pha1(
  *
  * @note Launch with one block per local tile
  */
-template < phasespace::quantity quant0, phasespace::quantity quant1 >
+template < phasespace::quantity quant0, phasespace::quantity quant1, class V >
 __global__
 void dep_pha2(
     float * const __restrict__ d_data, 
     float2 const range0, int const size0,
     float2 const range1, int const size1,
     float const norm, 
-    part3d::particles_view const part )
+    V const part )
 {
     static_assert( quant1 > quant0, "quant1 must be > quant0" );
 
@@ -1721,7 +1731,8 @@ inline void dispatch( quantity q, F && f ) {
  * @param range     Phasespace value range
  * @param size      Phasespace grid size
  */
-void species::dep_phasespace( float * const d_data, const phasespace::quantity quant, 
+template< class P >
+void species_t<P>::dep_phasespace( float * const d_data, const phasespace::quantity quant, 
     float2 range, const int size ) const
 {
     // Zero device memory
@@ -1759,7 +1770,8 @@ void species::dep_phasespace( float * const d_data, const phasespace::quantity q
  * @param range1    Range of values of quantity 1
  * @param size1     Phasespace grid size for quantity 1
  */
-void species::dep_phasespace( 
+template< class P >
+void species_t<P>::dep_phasespace( 
     float * const d_data,
     const phasespace::quantity quant0, float2 range0, const int size0,
     const phasespace::quantity quant1, float2 range1, const int size1 ) const
@@ -1805,7 +1817,8 @@ void species::dep_phasespace(
  * @param range     Phasespace range
  * @param size      Phasespace grid size
  */
-void species::save_phasespace( phasespace::quantity quant, float2 const range, 
+template< class P >
+void species_t<P>::save_phasespace( phasespace::quantity quant, float2 const range, 
     int const size ) const
 {
     // Get metadata for quantity
@@ -1870,7 +1883,8 @@ void species::save_phasespace( phasespace::quantity quant, float2 const range,
  * @param range1    Range of values of quantity 1
  * @param size1     Phasespace grid size for quantity 0
  */
-void species::save_phasespace( 
+template< class P >
+void species_t<P>::save_phasespace( 
     phasespace::quantity quant0, float2 const range0, int const size0,
     phasespace::quantity quant1, float2 const range1, int const size1 )
     const
@@ -1942,5 +1956,8 @@ void species::save_phasespace(
 
     gpu::device::free( d_data );
 }
+
+/// @brief Explicit instantiation (species)
+template class species_t< part3d::particles >;
 
 } // namespace em3ds

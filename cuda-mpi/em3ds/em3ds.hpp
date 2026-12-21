@@ -104,7 +104,7 @@ class simulation {
     em3ds::charge charge;
 
     /// @brief Vector of particle species
-    std::vector< em3ds::species * > species;
+    std::vector< em3ds::species_base * > species;
 
     /**
      * @brief Construct a new simulation object
@@ -143,7 +143,7 @@ class simulation {
      *
      * @param s     Particle species
      */
-    void add_species( em3ds::species & s ) {
+    void add_species( em3ds::species_base & s ) {
         species.push_back( &s );
         s.initialize( box, global_ntiles, tile_dims, dt, species.size(), parallel );
     }
@@ -154,7 +154,7 @@ class simulation {
      * @param name                species name
      * @return species* (nullptr if not found)
      */
-    em3ds::species * get_species( const std::string & name ) {
+    em3ds::species_base * get_species( const std::string & name ) {
         auto it = std::find_if( species.begin(), species.end(),
             [&name]( const auto & s ) { return s->name == name; } );
         return ( it != species.end() ) ? *it : nullptr;
