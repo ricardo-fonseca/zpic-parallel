@@ -255,7 +255,9 @@ void test_weibel( run_options const & opt ) {
  *          z polarization) focused at the right edge of the box enters a cold
  *          electron plasma (n = 1, step profile starting at the right edge of
  *          the initial window), using a moving window. Open boundaries along
- *          x (moving window), periodic along y.
+ *          x (moving window), periodic along y. The current is smoothed
+ *          with a compensated binomial filter along x (4 binomial passes
+ *          plus the compensator), the same filter as the q3d LWFA test.
  *
  *          The tile size is 32 x 32, the cells are 0.02 x 0.1 and there are
  *          4 x 4 particles per cell. With the default 48 x 8 tiles the box is
@@ -287,6 +289,9 @@ void test_lwfa( run_options const & opt ) {
     // Moving window along x, periodic along y
     em2d::simulation sim( ntiles, tile_dims, box, dt, opt.partition,
         { .x = axis_type::moving_window, .y = axis_type::periodic } );
+
+    // Current filtering (same as the q3d LWFA test)
+    sim.current.set_filter( em2d::filter::compensated( em2d::filter::axis::x, 4 ) );
 
     // Background plasma
     uint2 const ppc = make_uint2( 4, 4 );
@@ -327,6 +332,7 @@ void test_lwfa( run_options const & opt ) {
         std::cout << "Diagnostics      : ";
         if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
         else std::cout << "none\n";
+        std::cout << "Current filter   : x, compensated binomial (4 passes + compensator)\n";
         std::cout << "Laser            : " << laser << '\n';
     }
 
