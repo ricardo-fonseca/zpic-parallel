@@ -20,6 +20,7 @@
 #include <iostream>
 #include <cstdio>
 #include <string>
+#include <sstream>
 
 #include "core/gpu.cuh"
 #include "core/vec_types.cuh"
@@ -119,8 +120,17 @@ struct run_options {
 
 /**
  * @brief Prints the run time and performance (root only)
+ *
+ * @param sim       Simulation
+ * @param opt       Run options
+ * @param timer     Timer (stopped)
+ * @param nmove0    (optional) Particle pushes before the timer was started,
+ *                  not included in the performance
+ * @param info      (optional) Timing information, printed after the
+ *                  iteration count
  */
-void report( em2d::simulation & sim, run_options const & opt, timer::clock & timer ) {
+void report( em2d::simulation & sim, run_options const & opt, timer::clock & timer,
+    uint64_t const nmove0 = 0, std::string const & info = "" ) {
     auto const nmove = sim.get_nmove();
     auto const nseg  = ( opt.count_seg ) ? sim.get_nseg() : 0;
     if ( sim.parallel.root() ) {
@@ -128,10 +138,11 @@ void report( em2d::simulation & sim, run_options const & opt, timer::clock & tim
             std::cout << "Segments / particle push: " << static_cast<double>( nseg ) / nmove << '\n';
         }
         std::cout << "Simulation complete at i = " << sim.get_iter() << '\n';
+        if ( ! info.empty() ) std::cout << info << '\n';
         auto const time = timer.elapsed( timer::units::s );
         std::cout << "Elapsed time: " << time << " s\n";
         // The benchmark script reads the value after "Performance:"
-        std::cout << "Performance: " << nmove / time / 1.e9 << " GPart/s\n";
+        std::cout << "Performance: " << ( nmove - nmove0 ) / time / 1.e9 << " GPart/s\n";
     }
 }
 
@@ -268,6 +279,14 @@ void test_weibel( run_options const & opt ) {
  *          0.25 time steps fill the window with plasma). These are the
  *          parameters of the previous em2d LWFA test.
  *
+ *          As in the q3d LWFA test, the performance is measured once the
+ *          plasma fills the box: the window (moving at c from t = 0) is full
+ *          of plasma at t = x_p = box.x - 0.25 (1/3 of the default run). The
+ *          timer starts, and the particle push counter is sampled, at the
+ *          first iteration with t >= x_p; diagnostics after that point are
+ *          included in the timing. If the run ends before x_p the whole run
+ *          is timed.
+ *
  * @note Diagnostics (E, J, the electron charge density and the electron
  *       x-ux phasespace) are saved every 100 iterations by default (-d
  *       option, 0 disables them). The previous em2d test did not save the
@@ -360,9 +379,22 @@ void test_lwfa( run_options const & opt ) {
     timer::clock timer;
     timer.start();
 
+    // The plasma fills the box at t = x_p, timing starts there
+    double const t_fill = box.x - 0.25;
+    uint64_t nmove0 = 0;
+    unsigned int n0 = 0;
+    bool timing = false;
+
     // The energy diagnostic is computed on the first and last iterations
     while ( sim.get_iter() < static_cast<unsigned int>( imax ) ) {
         unsigned int const n = sim.get_iter();
+        if ( ! timing && sim.get_t() >= t_fill ) {
+            // Particle pushes so far (collective)
+            nmove0 = sim.get_nmove( true );
+            n0 = n;
+            timing = true;
+            timer.start();
+        }
         if ( ndump > 0 && n % ndump == 0 ) diag();
         bool const energy = ( n == 0 || n + 1 == static_cast<unsigned int>( imax ) );
         sim.advance( energy );
@@ -381,7 +413,15 @@ void test_lwfa( run_options const & opt ) {
         std::cout << "Particles        : " << np << '\n';
     }
 
-    report( sim, opt, timer );
+    std::ostringstream info;
+    if ( timing ) {
+        info << "Timing from i = " << n0 << " (t = " << n0 * dt << " >= " << t_fill
+             << ", plasma fills the box), " << imax - n0 << " iterations";
+    } else {
+        info << "(*warning*) The run ends before t = " << t_fill
+             << " (plasma fills the box), timing the whole run";
+    }
+    report( sim, opt, timer, nmove0, info.str() );
 }
 
 /**
