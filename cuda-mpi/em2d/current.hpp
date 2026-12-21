@@ -79,12 +79,8 @@ class current {
     /// @brief Iteration number
     int iter = 0;
 
-    /**
-     * @brief Digital filter
-     * 
-     * @note Owned by this object, use set_filter() to replace it
-     */
-    std::unique_ptr<filter::digital> filter;
+    /// @brief Digital filter (default none)
+    filter::digital filter;
 
     /**
      * @brief Check if boundary condition is a conducting wall
@@ -232,9 +228,6 @@ class current {
         if ( ! parallel.periodic.y ) default_bc.y.lower = default_bc.y.upper = current::bc::none;
         set_bc( default_bc );
 
-        // Disable filtering by default
-        filter = std::make_unique<filter::none>( );
-        filter_passes.clear();
     };
     
     current( const current& ) = delete;
@@ -294,8 +287,7 @@ class current {
      * @param new_filter    New filter object
      */
     void set_filter( const filter::digital & new_filter ) {
-        filter = new_filter.clone();
-        filter_passes = filter -> get_passes();
+        filter = new_filter;
     }
 
     /**
@@ -303,25 +295,18 @@ class current {
      * 
      * @return const filter::digital& 
      */
-    const filter::digital & get_filter() const noexcept { return *filter; }
+    const filter::digital & get_filter() const noexcept { return filter; }
 
     /**
-     * @brief Implementation of a filter along x, see apply_filter()
+     * @brief Testing only: apply a filter along x one pass at a time, with
+     *        all guard cells and wall images updated after every pass
+     *        (filter::digital::apply(), as for the other filter
+     *        directions), instead of the fused kernel (default false)
      *
-     * All give the same result (bit for bit), the other filter directions
-     * always use `pass`:
-     * - pass:      one kernel per pass, all guard cells and wall images are
-     *              updated after every pass (filter::digital::apply(),
-     *              reference, kept for testing)
-     * - x_gc:      one kernel per pass, only the x guard cells (and the x
-     *              wall images) are updated between passes
-     * - x_fused:   all passes in a single kernel, if possible (see
-     *              filter_fused()), otherwise x_gc
+     * @note Both give the same result, bit for bit (see apply_filter()).
+     *       Used as the reference by the unit tests.
      */
-    enum class filter_impl { pass, x_gc, x_fused };
-
-    /// @brief Implementation of a filter along x (default x_fused)
-    filter_impl filter_mode = filter_impl::x_fused;
+    bool filter_by_pass = false;
 
     /// @brief Maximum number of passes of the fused x filter
     static constexpr int filter_x_max_passes = 16;
@@ -329,7 +314,7 @@ class current {
     /**
      * @brief Returns true if apply_filter() uses the fused x filter kernel
      *
-     * @note Requires filter_mode = x_fused, a filter along x with at most
+     * @note Requires a filter along x with at most
      *       filter_x_max_passes passes, and fewer passes than the tile size
      *       along x, a single rank along x (the neighbouring tiles must all
      *       be local), and enough shared memory.
@@ -344,7 +329,7 @@ class current {
      *       every pass. Guard cells and images must be valid on entry (see
      *       advance()).
      *
-     * @note For a filter along x only, see filter_mode and current.cu.
+     * @note For a filter along x, see current.cu.
      */
     void apply_filter();
 
@@ -378,9 +363,6 @@ class current {
     void save( fcomp::cart const jc ) const;
 
     private:
-
-    /// @brief Kernel passes of the filter (filter -> get_passes())
-    std::vector< filter::digital::kernel3 > filter_passes;
 
     /**
      * @brief Device scratch buffer (edge columns of all tiles) for the fused

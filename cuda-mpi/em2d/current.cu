@@ -510,17 +510,17 @@ void current::process_bc( const bool fold ) {
  * @brief Shared memory needed by the fused x filter kernel (bytes)
  */
 std::size_t current::filter_x_shm() const {
-    const auto P = filter_passes.size();
+    const auto P = filter.get_passes().size();
     const auto tile_dims = J -> tile_dims;
     return 2 * ( tile_dims.x + 2 * P + 1 ) * ( tile_dims.y + 1 ) * sizeof( float3 );
 }
 
 bool current::filter_fused() const {
 
-    if ( filter_mode != filter_impl::x_fused ) return false;
-    if ( filter -> get_dirs() != filter::axis::x ) return false;
+    if ( filter_by_pass ) return false;
+    if ( filter.get_dirs() != filter::axis::x ) return false;
 
-    const auto P = filter_passes.size();
+    const auto P = filter.get_passes().size();
     if ( P < 1 || P > static_cast<std::size_t>( filter_x_max_passes ) ) return false;
 
     // The edge tiles must hold all the physical x boundaries in their window
@@ -542,14 +542,15 @@ bool current::filter_fused() const {
  */
 void current::apply_filter_x_fused() {
 
-    const int P = filter_passes.size();
+    auto const & fp = filter.get_passes();
+    const int P = fp.size();
 
     kernel::filter_x_passes passes;
     passes.n = P;
     for( int k = 0; k < P; k++ ) {
-        passes.a[k] = filter_passes[k].a;
-        passes.b[k] = filter_passes[k].b;
-        passes.c[k] = filter_passes[k].c;
+        passes.a[k] = fp[k].a;
+        passes.b[k] = fp[k].b;
+        passes.c[k] = fp[k].c;
     }
 
     const uint2 ntiles    = J -> get_local_ntiles();
@@ -572,13 +573,20 @@ void current::apply_filter_x_fused() {
 /**
  * @brief Apply the digital filter
  *
- * @note For a filter along x only (filter_mode x_gc, or x_fused when
- *       filter_fused() is false), the passes do not read the y guard
- *       cells, so only the x guard cells are updated between passes
+ * @note For a filter along x, all passes are done in a single kernel (plus
+ *       a kernel copying the tile edge columns, see
+ *       kernel::current_filter_x()) if filter_fused() is true, followed by
+ *       a final guard cell / image update.
+ *
+ * @note Otherwise (several ranks along x, too many passes for the tile
+ *       size or shared memory), one kernel per pass is used. The passes do
+ *       not read the y guard cells, so only the x guard cells are updated
+ *       between passes
  *       (copy_to_gc_x()), plus the wall images if there are x walls, and
  *       the y guard cells and images are only set after the last pass. This
  *       gives the same result as updating all guard cells and setting the
- *       images after every pass (filter_mode pass):
+ *       images after every pass (filter::digital::apply(), used for the
+ *       other directions and with filter_by_pass):
  *       - The first upper y guard row (computed by every pass, upper_ext)
  *         is computed from the same values as the first row of the tile
  *         above (its x guard cells come from the x neighbour's guard row,
@@ -590,21 +598,17 @@ void current::apply_filter_x_fused() {
  *         ±1 factors are exact).
  *       - The x wall images, in the x guard cells, are read by the next pass
  *         and are still set after every pass.
- *
- * @note With filter_mode x_fused, and if filter_fused() is true, all
- *       passes are done in a single kernel (plus a kernel copying the tile
- *       edge columns), see kernel::current_filter_x(), followed by the same
- *       final guard cell / image update.
  */
 void current::apply_filter() {
 
-    if ( filter_passes.empty() ) return;
+    auto const & passes = filter.get_passes();
+    if ( passes.empty() ) return;
 
-    if ( filter_mode == filter_impl::pass || filter -> get_dirs() != filter::axis::x ) {
+    if ( filter_by_pass || filter.get_dirs() != filter::axis::x ) {
         // Every filter pass ends with copy_to_gc(), which leaves physical
         // edge guard cells untouched, so the image currents at walls are
         // refreshed after each pass
-        filter -> apply( *J, true, [this]{ process_bc( false ); } );
+        filter.apply( *J, true, [this]{ process_bc( false ); } );
         return;
     }
 
@@ -613,11 +617,11 @@ void current::apply_filter() {
     } else {
         bool const x_walls = is_conducting( local_bc.x.lower ) || is_conducting( local_bc.x.upper );
 
-        for( size_t k = 0; k < filter_passes.size(); k++ ) {
-            auto const & p = filter_passes[k];
+        for( size_t k = 0; k < passes.size(); k++ ) {
+            auto const & p = passes[k];
             J -> kernel3_x( p.a, p.b, p.c, true, false );
 
-            if ( k + 1 < filter_passes.size() ) {
+            if ( k + 1 < passes.size() ) {
                 // Only the x guard cells (and x wall images) are read by the next pass
                 J -> copy_to_gc_x();
                 if ( x_walls ) process_bc( false );

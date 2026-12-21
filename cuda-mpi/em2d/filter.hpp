@@ -1,6 +1,5 @@
 #pragma once
 
-#include <memory>
 #include <vector>
 #include <functional>
 
@@ -12,10 +11,17 @@ namespace em2d {
 /**
  * @brief Digital filters for grid quantities (typically the current density)
  *
- * All filters are built from 3-point kernels applied with the grid's
- * kernel3_x(), kernel3_y() and kernel3_xy() routines. Filtering along both
- * x and y uses kernel3_xy(), a separable 3x3 kernel [a,b,c] ⊗ [a,b,c]
+ * All filters are a sequence of 3-point kernel passes, applied with the
+ * grid's kernel3_x(), kernel3_y() and kernel3_xy() routines. Filtering along
+ * both x and y uses kernel3_xy(), a separable 3x3 kernel [a,b,c] ⊗ [a,b,c]
  * applied with a single kernel launch and guard cell update per pass.
+ *
+ * A filter is a plain value (copyable, no virtual functions): the passes
+ * are data, available to other implementations of the same filter (see
+ * current::apply_filter()). The same design is used by q3d and em3d.
+ *
+ *      filter::digital f = filter::compensated( filter::axis::x, 4 );
+ *      f.apply( J, true, post_pass );      // J: grid::tiled2d_vec3<float>
  *
  * @note The kernel3_* routines read the i±1 (and, for kernel3_xy, corner)
  *       neighbours and update guard cells on exit with copy_to_gc(), so
@@ -29,7 +35,7 @@ namespace em2d {
  *       means calling copy_to_gc() after add_from_gc(), and applying any
  *       physical boundary conditions, before applying the filter.
  *
- * @note When the grid has enough upper guard cells (see upper_ext()) every
+ * @note When the grid has enough upper guard cells (see upper_ext) every
  *       pass is also computed on the first upper guard column / row. On a
  *       staggered grid the upper wall node of a PEC / PMC boundary sits on
  *       the first upper guard cell, and must be filtered like any interior
@@ -48,14 +54,19 @@ enum class axis : unsigned int {
 namespace detail {
 
 /// @brief Check if d is a valid filter axis
-inline bool valid( axis d ) {
+inline bool valid( const axis d ) {
     return d == axis::x || d == axis::y || d == axis::xy;
 }
 
 } // namespace detail
 
 /**
- * @brief Abstract digital filter
+ * @brief Digital filter, a sequence of 3-point kernel passes
+ *
+ * A default constructed filter does nothing (see filter::none). The
+ * binomial and compensated classes only set the passes in their
+ * constructors and add no data, so they can be freely converted to (stored
+ * as) filter::digital.
  */
 class digital {
     public:
@@ -73,61 +84,83 @@ class digital {
         float a, b, c;
     };
 
-    virtual std::unique_ptr<digital> clone() const = 0;
+    protected:
+
+    /// @brief Filter direction(s)
+    axis dirs = axis::xy;
+
+    /// @brief Kernel passes, applied in order
+    std::vector< kernel3 > passes;
+
+    /// @brief Apply a 3-point kernel along all selected directions
+    template < class G >
+    void apply_kernel3( G & fld, const kernel3 & k, const bool upper_ext ) const {
+        switch( dirs ) {
+        case( axis::x ):  fld.kernel3_x ( k.a, k.b, k.c, upper_ext ); break;
+        case( axis::y ):  fld.kernel3_y ( k.a, k.b, k.c, upper_ext ); break;
+        case( axis::xy ): fld.kernel3_xy( k.a, k.b, k.c, upper_ext ); break;
+        }
+    }
+
+    public:
 
     /**
-     * @brief Get the filter direction(s)
+     * @brief Construct an empty filter (no filtering)
      *
-     * @note filter::none returns axis::xy (no passes)
      */
-    virtual axis get_dirs() const = 0;
+    digital() = default;
 
     /**
-     * @brief Get the kernel passes, in the order they are applied by
-     *        apply()
+     * @brief Construct a filter from a sequence of kernel passes
      *
-     * @note Used by implementations that apply the passes themselves (see
-     *       current::apply_filter()); must match do_apply() exactly
+     * @param dirs      Filter direction(s): axis::x, axis::y or axis::xy
+     * @param passes    Kernel passes, applied in order
      */
-    virtual std::vector< kernel3 > get_passes() const = 0;
-
-    /**
-     * @brief Returns true if the filter does nothing
-     */
-    bool empty() const { return get_passes().empty(); }
+    digital( const axis dirs, std::vector< kernel3 > passes ) :
+        dirs( dirs ), passes( std::move( passes ) )
+    {
+        if ( ! detail::valid( dirs ) )
+            util::fatal( "filter: invalid filter direction" );
+    }
 
     /**
      * @brief Apply the filter
      *
+     * @note The post_pass hook is the third parameter, after upper_ext, so
+     *       that a lambda can never be mistaken for the bool argument
+     *
+     * @tparam G            Grid type, must provide kernel3_x(), kernel3_y()
+     *                      and kernel3_xy()
      * @param fld           Grid to filter, guard cells must be valid on entry
-     * @param ext           Process additional external row/column
+     * @param upper_ext     (optional) Also process the first upper guard
+     *                      column / row, defaults to false
      * @param post_pass     (optional) Called after every convolution pass
      */
-    void apply( grid::tiled2d_vec3<float> & fld, const bool ext, const hook & post_pass = hook{} ) const {
-        do_apply( fld, ext, post_pass );
+    template < class G >
+    void apply( G & fld, const bool upper_ext = false, const hook & post_pass = hook{} ) const {
+        for( const auto & k : passes ) {
+            apply_kernel3( fld, k, upper_ext );
+            if ( post_pass ) post_pass();
+        }
     }
 
     /**
-     * @brief Apply the filter (interior only)
+     * @brief Returns true if the filter does nothing
      *
-     * @param fld           Grid to filter, guard cells must be valid on entry
-     * @param post_pass     (optional) Called after every convolution pass
      */
-    void apply( grid::tiled2d_vec3<float> & fld, const hook & post_pass = hook{} ) const {
-        do_apply( fld, false, post_pass );
-    }
-
-    virtual ~digital() = default;
-
-    protected:
+    bool empty() const noexcept { return passes.empty(); }
 
     /**
-     * @brief Filter implementation, overridden by derived classes
+     * @brief Get the filter direction(s)
      *
-     * @note Derived classes override this instead of apply(), so they never
-     *       hide the apply() overloads
      */
-    virtual void do_apply( grid::tiled2d_vec3<float> & fld, const bool ext, const hook & post_pass ) const = 0;
+    axis get_dirs() const noexcept { return dirs; }
+
+    /**
+     * @brief Get the kernel passes
+     *
+     */
+    const std::vector< kernel3 > & get_passes() const noexcept { return passes; }
 };
 
 /**
@@ -135,15 +168,7 @@ class digital {
  */
 class none final : public digital {
     public:
-    std::unique_ptr<digital> clone() const override {
-        return std::make_unique<none>( *this );
-    }
-
-    axis get_dirs() const override { return axis::xy; }
-    std::vector< kernel3 > get_passes() const override { return {}; }
-
-    protected:
-    void do_apply( grid::tiled2d_vec3<float> &, const bool, const hook & ) const override { /* do nothing */ }
+    none() = default;
 };
 
 /**
@@ -153,28 +178,17 @@ class none final : public digital {
  * n = order.
  */
 class binomial : public digital {
+
     protected:
 
-    /// @brief Filter direction(s)
-    axis dirs;
-    /// @brief Binomial filter order (number of passes)
-    unsigned int order;
-
-    /// @brief Apply a 3-point kernel along all selected directions
-    void apply_kernel3( grid::tiled2d_vec3<float> & fld, float a, float b, float c, const bool ext ) const {
-        switch( dirs ) {
-        case( axis::x ):  fld.kernel3_x ( a, b, c, ext ); break;
-        case( axis::y ):  fld.kernel3_y ( a, b, c, ext ); break;
-        case( axis::xy ): fld.kernel3_xy( a, b, c, ext ); break;
-        }
+    /// @brief Binomial passes
+    static std::vector< kernel3 > binomial_passes( const unsigned int order ) {
+        return std::vector< kernel3 >( order, kernel3{ 0.25f, 0.5f, 0.25f } );
     }
 
-    void do_apply( grid::tiled2d_vec3<float> & fld, const bool ext, const hook & post_pass ) const override {
-        for( unsigned int i = 0; i < order; i++ ) {
-            apply_kernel3( fld, 0.25f, 0.5f, 0.25f, ext );
-            if ( post_pass ) post_pass();
-        }
-    }
+    /// @brief Construct from explicit passes (used by derived filters)
+    binomial( const axis dirs, std::vector< kernel3 > passes ) :
+        digital( dirs, std::move( passes ) ) { }
 
     public:
 
@@ -184,23 +198,8 @@ class binomial : public digital {
      * @param dirs     Filter direction(s): axis::x, axis::y or axis::xy
      * @param order    Filter order (number of passes), 0 is promoted to 1
      */
-    binomial( axis dirs, unsigned int order = 1 ) :
-        dirs( dirs ),
-        order( ( order > 0 ) ? order : 1 )
-    {
-        if ( ! detail::valid( dirs ) )
-            util::fatal( "filter: invalid filter direction" );
-    }
-
-    std::unique_ptr<digital> clone() const override {
-        return std::make_unique<binomial>( *this );
-    }
-
-    axis get_dirs() const override { return dirs; }
-
-    std::vector< kernel3 > get_passes() const override {
-        return std::vector< kernel3 >( order, kernel3{ 0.25f, 0.5f, 0.25f } );
-    }
+    binomial( const axis dirs, const unsigned int order = 1 ) :
+        digital( dirs, binomial_passes( ( order > 0 ) ? order : 1 ) ) { }
 };
 
 /**
@@ -215,39 +214,28 @@ class binomial : public digital {
  * which is flat to O(k^4), monotonically decreasing, and never exceeds 1.
  */
 class compensated final : public binomial {
-    public:
 
-    compensated( axis dirs, unsigned int order = 1 ) :
-        binomial( dirs, order ) { }
+    static std::vector< kernel3 > compensated_passes( unsigned int order ) {
+        if ( order == 0 ) order = 1;
+        auto p = binomial_passes( order );
 
-    std::unique_ptr<digital> clone() const override {
-        return std::make_unique<compensated>( *this );
-    }
-
-    std::vector< kernel3 > get_passes() const override {
-        auto p = binomial::get_passes();
-        p.push_back( compensator() );
+        // Compensator, normalized kernel (a, b, a) with 2a + b = 1
+        const float a = -0.25f * order;
+        const float b =  1.0f  + 0.5f * order;
+        p.push_back( kernel3{ a, b, a } );
         return p;
     }
 
-    protected:
+    public:
 
-    void do_apply( grid::tiled2d_vec3<float> & fld, const bool ext, const hook & post_pass ) const override {
-        // Binomial passes
-        binomial::do_apply( fld, ext, post_pass );
-
-        // Compensator
-        const auto k = compensator();
-        apply_kernel3( fld, k.a, k.b, k.c, ext );
-        if ( post_pass ) post_pass();
-    }
-
-    /// @brief Compensator, normalized kernel (a, b, a) with 2a + b = 1
-    digital::kernel3 compensator() const {
-        const float a = -0.25f * order;
-        const float b =  1.0f  + 0.5f * order;
-        return { a, b, a };
-    }
+    /**
+     * @brief Construct a new compensated binomial filter
+     *
+     * @param dirs     Filter direction(s): axis::x, axis::y or axis::xy
+     * @param order    Binomial order (number of binomial passes), 0 is promoted to 1
+     */
+    compensated( const axis dirs, const unsigned int order = 1 ) :
+        binomial( dirs, compensated_passes( order ) ) { }
 };
 
 } // namespace filter
