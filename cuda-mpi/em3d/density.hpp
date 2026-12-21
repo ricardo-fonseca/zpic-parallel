@@ -5,8 +5,16 @@
 
 #include "util/memory.cuh"
 #include "part3d/particles.hpp"
+#include "part3d_q/particles.hpp"
 
 namespace em3d {
+
+/**
+ * @brief Particle data (view) types with an individual particle charge
+ *        (quantity `q`, e.g. part3d_q)
+ */
+template< class V >
+concept has_charge = requires( V const & v ) { v.q; };
 
 namespace density {
 
@@ -27,7 +35,14 @@ namespace density {
      * each tile into `np` (one int per local tile, device memory). The two
      * methods are guaranteed to use exactly the same injection test.
      *
-     * @note Particles are injected in the same order as the 2D code: inside
+     * Profiles inject into both particle types: part3d (uniform particle charge)
+ * and part3d_q (individual particle charge). For part3d_q, `inject()` takes
+ * the reference particle charge `q_ref` (the charge of a particle at density
+ * n0), and particles are injected with charge `q_ref` times the profile value
+ * at the particle position (1 for the uniform / step / slab / sphere profiles,
+ * see density::custom for arbitrary profiles).
+ *
+ * @note Particles are injected in the same order as the 2D code: inside
      *       each tile the flat candidate index is `n = ppc_idx * vol + cell_idx`
      *       (particle-in-cell index slowest), with
      *       `ppc_idx = ( i2 * ppc.y + i1 ) * ppc.x + i0` and
@@ -47,6 +62,10 @@ namespace density {
         virtual void inject( part3d::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range ) const = 0;
 
         virtual void np_inject( part3d::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range, int * np ) const = 0;
+
+        virtual void inject( part3d_q::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range, float const q_ref ) const = 0;
+
+        virtual void np_inject( part3d_q::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range, int * np ) const = 0;
 
         virtual ~ profile() = default;
     };
@@ -72,6 +91,14 @@ namespace density {
             auto ntiles = part.get_local_ntiles();
             gpu::device::zero(np, static_cast<size_t>( ntiles.x ) * ntiles.y * ntiles.z );
         };
+        void inject( part3d_q::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range, float const q_ref ) const override {
+            // no injection
+        };
+        void np_inject( part3d_q::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range, int * np ) const override {
+            // no injection
+            auto ntiles = part.get_local_ntiles();
+            gpu::device::zero(np, static_cast<size_t>( ntiles.x ) * ntiles.y * ntiles.z );
+        };
     };
 
     /**
@@ -89,6 +116,8 @@ namespace density {
         };
         void inject( part3d::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range ) const override;
         void np_inject( part3d::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range, int * np ) const override;
+        void inject( part3d_q::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range, float const q_ref ) const override;
+        void np_inject( part3d_q::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range, int * np ) const override;
     };
 
     /**
@@ -113,6 +142,8 @@ namespace density {
 
         void inject( part3d::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range ) const override;
         void np_inject( part3d::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range, int * np ) const override;
+        void inject( part3d_q::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range, float const q_ref ) const override;
+        void np_inject( part3d_q::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range, int * np ) const override;
     };
 
     /**
@@ -140,6 +171,8 @@ namespace density {
 
         void inject( part3d::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range ) const override;
         void np_inject( part3d::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range, int * np ) const override;
+        void inject( part3d_q::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range, float const q_ref ) const override;
+        void np_inject( part3d_q::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range, int * np ) const override;
     };
 
     /**
@@ -164,6 +197,8 @@ namespace density {
         };
         void inject( part3d::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range ) const override;
         void np_inject( part3d::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range, int * np ) const override;
+        void inject( part3d_q::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range, float const q_ref ) const override;
+        void np_inject( part3d_q::particles & part, uint3 const ppc, float3 const dx, float3 const ref, bounds_3d<unsigned int> range, int * np ) const override;
     };
 
 }

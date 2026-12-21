@@ -3548,6 +3548,7 @@ struct host_part {
     int cell[3];        // Global cell
     float3 x;           // Position inside cell
     float3 u;           // Generalized velocity
+    float q = 0;        // Individual charge (part3d_q only, 0 otherwise)
     /// @brief Global position (cell units, node i at i)
     double X( int a ) const {
         float const xa = ( a == 0 ) ? x.x : ( ( a == 1 ) ? x.y : x.z );
@@ -3557,8 +3558,12 @@ struct host_part {
 
 /**
  * @brief Copies the local particles to the host
+ *
+ * @note Works with part3d and part3d_q particles (individual charge in
+ *       host_part::q)
  */
-std::vector<host_part> host_particles( part3d::particles & p ) {
+template< class P >
+std::vector<host_part> host_particles( P & p ) {
     auto v = p.view();
     uint3 const nt = p.get_local_ntiles();
     int const nlt  = nt.x * nt.y * nt.z;
@@ -3568,10 +3573,15 @@ std::vector<host_part> host_particles( part3d::particles & p ) {
     size_t size = 0;
     for( int t = 0; t < nlt; t++ ) size = std::max<size_t>( size, off[t] + np[t] );
     std::vector<int3> ix( size ); std::vector<float3> x( size ), u( size );
+    std::vector<float> qv;
     if ( size ) {
         gpu::device::memcpy_tohost( ix.data(), v.ix, size );
         gpu::device::memcpy_tohost( x.data(), v.x, size );
         gpu::device::memcpy_tohost( u.data(), v.u, size );
+        if constexpr ( em3d::has_charge< decltype( v ) > ) {
+            qv.resize( size );
+            gpu::device::memcpy_tohost( qv.data(), v.q, size );
+        }
     }
     uint3 const ts = p.get_local_tile_start();
     uint3 const td = p.get_tile_dims();
@@ -3590,6 +3600,7 @@ std::vector<host_part> host_particles( part3d::particles & p ) {
             h.cell[2] = g[2] * (int) td.z + q.z;
             h.x = x[ off[t] + i ];
             h.u = u[ off[t] + i ];
+            if constexpr ( em3d::has_charge< decltype( v ) > ) h.q = qv[ off[t] + i ];
             out.push_back( h );
         }
     }
@@ -3599,8 +3610,8 @@ std::vector<host_part> host_particles( part3d::particles & p ) {
 /**
  * @brief Sets the velocity of all local particles, u = f( particle )
  */
-template< class F >
-void set_u( part3d::particles & p, F f ) {
+template< class P, class F >
+void set_u( P & p, F f ) {
     auto v = p.view();
     uint3 const nt = p.get_local_ntiles();
     int const nlt  = nt.x * nt.y * nt.z;
@@ -4091,6 +4102,21 @@ unsigned int host_n_move( int const niter, double const dt, double const dx ) {
 }
 
 /**
+ * @brief Test profile for species_q, f( x ) = fx( x ) fy( y ) in [0.28, 1]
+ *
+ * @details fx = 0.4 + 0.6 min( x / Lx, 1 ), fy = 0.7 + 0.3 ( y / Ly ),
+ *          i.e. linear in x and y inside the box (Lx, Ly box size); f is
+ *          above the default threshold everywhere.
+ */
+struct test_lin_profile {
+    float Lx, Ly;
+    __host__ __device__ float operator()( float3 const x ) const {
+        float const s = ( x.x < Lx ) ? x.x / Lx : 1.0f;
+        return ( 0.4f + 0.6f * s ) * ( 0.7f + 0.3f * ( x.y / Ly ) );
+    }
+};
+
+/**
  * @brief Runs a 2 species thermal plasma with the given boundaries and checks
  *        Gauss's law, charge conservation and the charge deposit
  * 
@@ -4116,9 +4142,13 @@ unsigned int host_n_move( int const niter, double const dt, double const dx ) {
  *          particle shift and the current deposit (on unshifted indices)
  *          are kept in sync.
  */
+template< class S = em3d::species >
 void test_species_config( uint3 const pdims, uint3 const tile_dims, uint3 const gdims,
     species_config const & c, double & max_gauss, double & max_rho )
 {
+    /// @brief Species with an individual particle charge (and a test_lin_profile density)
+    constexpr bool has_q = std::is_same_v< S, em3d::species_q >;
+
     using sbc = em3d::species::bc;
     using cbc = em3d::current::bc;
     using ebc = em3d::emf::bc;
@@ -4159,7 +4189,8 @@ void test_species_config( uint3 const pdims, uint3 const tile_dims, uint3 const 
     em3d::current cur( ntiles, tile_dims, box, dt, parallel, c.mov_window );
     cur.set_bc( cb );
 
-    em3d::species elec( "electrons", -1.0, make_uint3( 1, 2, 1 ) );
+    S elec( "electrons", -1.0, make_uint3( 1, 2, 1 ) );
+    if constexpr ( has_q ) elec.set_density( em3d::density::custom( 1.0f, test_lin_profile{ box.x, box.y } ) );
     if ( c.mov_window ) {
         elec.set_udist( em3d::udist::thermal( make_float3( 0.05, 0.05, 0.05 ), make_float3( -0.1, 0.05, 0.05 ) ) );
     } else {
@@ -4170,7 +4201,8 @@ void test_species_config( uint3 const pdims, uint3 const tile_dims, uint3 const 
     if ( c.deposit_max_np > 0 ) elec.deposit_max_np = c.deposit_max_np;
     elec.initialize( box, ntiles, tile_dims, dt, 0, parallel, c.mov_window );
 
-    em3d::species ions( "ions", 4.0, make_uint3( 1, 2, 1 ) );
+    S ions( "ions", 4.0, make_uint3( 1, 2, 1 ) );
+    if constexpr ( has_q ) ions.set_density( em3d::density::custom( 1.0f, test_lin_profile{ box.x, box.y } ) );
     ions.set_udist( em3d::udist::thermal( make_float3( 0.1, 0.1, 0.1 ) ) );
     ions.set_bc( sb );
     ions.deposit_type = c.deposit;
@@ -4232,8 +4264,8 @@ void test_species_config( uint3 const pdims, uint3 const tile_dims, uint3 const 
         // Host charge density (all nodes 0..n)
         global3 rho( gdims );
         for( auto * sp : { &elec, &ions } ) {
-            double const q = sp -> get_q();
             for( auto const & h : host_particles( sp -> get_particles() ) ) {
+                double const q = has_q ? h.q : sp -> get_q();
                 double w[3]; int c0[3];
                 for( int a = 0; a < 3; a++ ) { c0[a] = h.cell[a]; w[a] = h.X(a) - c0[a]; }
                 for( int k = 0; k < 2; k++ ) for( int j = 0; j < 2; j++ ) for( int i = 0; i < 2; i++ ) {
@@ -4358,6 +4390,461 @@ int test_species() {
         if ( mpi::rank() == 0 ) printf( "  %-40s %3d configs, Gauss %.1e, charge %.1e\n", c.name, n, gauss, rho );
         nconfig += n;
     }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Tests species advance with an individual particle charge
+ *        (species_q, test_lin_profile density) with several boundary
+ *        conditions, see test_species_config()
+ *
+ * @details Electrons and ions get the same (non uniform) profile, so the
+ *          initial charge density is zero; Gauss's law, charge conservation
+ *          and the charge deposit (with the individual charges) are checked
+ *          after each iteration. With a moving window the new particles get
+ *          their charge from the profile at their (lab frame) position.
+ */
+int test_species_q() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint3 const gdims = make_uint3( 16, 12, 8 );
+    uint3 const tiles[] = { make_uint3( 4, 4, 4 ), make_uint3( 8, 4, 4 ) };
+
+    species_config const configs[] = {
+        { "periodic",                         { { 0, 0 }, { 0, 0 }, { 0, 0 } } },
+        { "x pec, y pmc, z per",              { { 1, 1 }, { 2, 2 }, { 0, 0 } } },
+        { "x open, y per, z pec",             { { 3, 3 }, { 0, 0 }, { 1, 1 } } },
+        { "x mov. window, y per, z pec",      { { 3, 3 }, { 0, 0 }, { 1, 1 } }, true },
+        { "periodic, float deposit",          { { 0, 0 }, { 0, 0 }, { 0, 0 } }, false, em3d::species::deposit::fp32 },
+        { "x mov. window, y per, z pec, sets of 7", { { 3, 3 }, { 0, 0 }, { 1, 1 } }, true, em3d::species::deposit::fixed64, 7 },
+    };
+
+    for( auto const & c : configs ) {
+        int n = 0;
+        double gauss = 0, rho = 0;
+        for_all_partitions( [&]( uint3 const dims ) {
+            for( auto const & td : tiles ) {
+                if ( gdims.x / td.x < dims.x || gdims.y / td.y < dims.y || gdims.z / td.z < dims.z ) continue;
+                test_species_config< em3d::species_q >( dims, td, gdims, c, gauss, rho );
+                n++;
+            }
+        });
+        if ( mpi::rank() == 0 ) printf( "  %-40s %3d configs, Gauss %.1e, charge %.1e\n", c.name, n, gauss, rho );
+        nconfig += n;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Sorted (bitwise) local particle data: global tile, cell, x, u, and
+ *        q / q_ref (1 for part3d particles)
+ *
+ * @note Particles are sorted so that the comparison does not depend on the
+ *       particle order inside each tile
+ */
+template< class S >
+std::vector< std::array<uint32_t, 11> > sorted_particles( S & s ) {
+    auto bits = []( float f ) { uint32_t b; std::memcpy( &b, &f, 4 ); return b; };
+    std::vector< std::array<uint32_t, 11> > out;
+    for( auto const & h : host_particles( s.get_particles() ) ) {
+        float const w = std::is_same_v< S, em3d::species_q > ? h.q / s.get_q() : 1.0f;
+        out.push_back( { (uint32_t) h.gtile, (uint32_t) h.cell[0], (uint32_t) h.cell[1], (uint32_t) h.cell[2],
+            bits( h.x.x ), bits( h.x.y ), bits( h.x.z ), bits( h.u.x ), bits( h.u.y ), bits( h.u.z ), bits( w ) } );
+    }
+    std::sort( out.begin(), out.end() );
+    return out;
+}
+
+/**
+ * @brief Results of a species / species_q equivalence run, see
+ *        test_species_q_equiv()
+ */
+struct equiv_result {
+    global3 E, B, J;
+    std::vector< std::array<uint32_t, 11> > elec, ions;
+    double energy;
+    unsigned long long nmove;
+};
+
+/**
+ * @brief Runs a 2 species plasma (uniform density) using species type S,
+ *        see test_species_q_equiv()
+ */
+template< class S >
+equiv_result run_equiv( uint3 const pdims, uint3 const tile_dims, uint3 const gdims,
+    species_config const & c, em3d::species::pusher const push )
+{
+    using sbc = em3d::species::bc;
+    using cbc = em3d::current::bc;
+    using ebc = em3d::emf::bc;
+
+    em3d::species::bc_type sb;
+    em3d::current::bc_type cb;
+    em3d::emf::bc_type eb;
+    int periodic[3];
+    sbc::type sl[3], su[3];
+    cbc::type cl[3], cu[3];
+    ebc::type el[3], eu[3];
+    for( int a = 0; a < 3; a++ ) {
+        periodic[a] = ( c.bnd[a][0] == 0 );
+        for( int s = 0; s < 2; s++ ) {
+            sbc::type st; cbc::type ct; ebc::type et;
+            switch( c.bnd[a][s] ) {
+                case 0: st = sbc::periodic;   ct = cbc::periodic; et = ebc::periodic; break;
+                case 1: st = sbc::reflecting; ct = cbc::pec;      et = ebc::pec; break;
+                case 2: st = sbc::reflecting; ct = cbc::pmc;      et = ebc::pmc; break;
+                default: st = sbc::open;      ct = cbc::none;     et = ebc::none; break;
+            }
+            ( s ? su : sl )[a] = st; ( s ? cu : cl )[a] = ct; ( s ? eu : el )[a] = et;
+        }
+    }
+    sb.x = { sl[0], su[0] }; sb.y = { sl[1], su[1] }; sb.z = { sl[2], su[2] };
+    cb.x = { cl[0], cu[0] }; cb.y = { cl[1], cu[1] }; cb.z = { cl[2], cu[2] };
+    eb.x = { el[0], eu[0] }; eb.y = { el[1], eu[1] }; eb.z = { el[2], eu[2] };
+
+    mpi::cart3d parallel( pdims, make_int3( periodic[0], periodic[1], periodic[2] ) );
+    uint3 const ntiles = make_uint3( gdims.x / tile_dims.x, gdims.y / tile_dims.y, gdims.z / tile_dims.z );
+    double const dxv[3] = { 0.5, 0.4, 0.45 };
+    float3 const box = make_float3( dxv[0] * gdims.x, dxv[1] * gdims.y, dxv[2] * gdims.z );
+    double const dt = 0.9 / std::sqrt( 1/(dxv[0]*dxv[0]) + 1/(dxv[1]*dxv[1]) + 1/(dxv[2]*dxv[2]) );
+
+    em3d::emf emf( ntiles, tile_dims, box, dt, parallel, c.mov_window );
+    emf.set_bc( eb );
+    em3d::current cur( ntiles, tile_dims, box, dt, parallel, c.mov_window );
+    cur.set_bc( cb );
+
+    // Electrons drift with respect to the ions, so that fields grow
+    S elec( "electrons", -1.0, make_uint3( 1, 1, 1 ) );
+    elec.set_udist( em3d::udist::thermal( make_float3( 0.05, 0.05, 0.05 ), make_float3( -0.1, 0.05, 0.05 ) ) );
+    elec.set_bc( sb );
+    elec.push_type = push;
+    elec.deposit_type = c.deposit;
+    if ( c.deposit_max_np > 0 ) elec.deposit_max_np = c.deposit_max_np;
+    elec.initialize( box, ntiles, tile_dims, dt, 0, parallel, c.mov_window );
+
+    S ions( "ions", 4.0, make_uint3( 1, 1, 1 ) );
+    ions.set_udist( em3d::udist::thermal( make_float3( 0.1, 0.1, 0.1 ) ) );
+    ions.set_bc( sb );
+    ions.push_type = push;
+    ions.deposit_type = c.deposit;
+    if ( c.deposit_max_np > 0 ) ions.deposit_max_np = c.deposit_max_np;
+    ions.initialize( box, ntiles, tile_dims, dt, 1, parallel, c.mov_window );
+
+    double energy = 0;
+    int const niter = c.mov_window ? 24 : 10;
+    for( int it = 0; it < niter; it++ ) {
+        cur.zero();
+        elec.advance( emf, cur );
+        ions.advance( emf, cur );
+        cur.advance();
+        emf.advance( cur );
+        energy += elec.get_energy() + ions.get_energy();
+    }
+
+    return equiv_result{
+        gather_global( * emf.E, parallel.get_comm() ),
+        gather_global( * emf.B, parallel.get_comm() ),
+        gather_global( * cur.J, parallel.get_comm() ),
+        sorted_particles( elec ), sorted_particles( ions ),
+        energy, elec.get_nmove() + ions.get_nmove() };
+}
+
+/**
+ * @brief Tests that species_q with a uniform density (all individual charges
+ *        equal to the reference charge) reproduces species
+ *
+ * @details Runs the same plasma with species and species_q (same injection,
+ *          same velocity distribution seeds) for several iterations, with
+ *          the fixed64 current accumulation (independent of the order of the
+ *          atomic operations). The fields, current and particle data (sorted
+ *          inside each rank) must be bitwise identical, all individual
+ *          charges must be equal to the reference charge, and the energy
+ *          must agree to round off (the double precision energy sums are
+ *          order dependent).
+ *
+ * @note The run is only bitwise reproducible if the push / move / deposit
+ *       kernel uses a single block per tile: with several blocks per tile
+ *       (less than opt_fused_min_blocks = 2048 local tiles, see species.cu)
+ *       the block currents are added to the global grid with float atomics,
+ *       in a non deterministic order. The grid therefore uses 8192 small
+ *       (4^3) tiles, i.e. at least 2048 local tiles for up to 4 ranks, and
+ *       the test checks first that 2 species runs are bitwise identical.
+ *       Accumulation in small sets (deposit_max_np) is not tested: the
+ *       particle order inside each tile after the tile sort is not
+ *       deterministic, so the particles in each set, and the round off of
+ *       the float sum of the set currents, change between runs.
+ */
+int test_species_q_equiv() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    // 8192 tiles, see note above (pec / pmc walls require tiles of at least
+    // 4 cells)
+    uint3 const gdims = make_uint3( 128, 64, 64 );
+    uint3 const tile_dims = make_uint3( 4, 4, 4 );
+
+    species_config const configs[] = {
+        { "periodic",                         { { 0, 0 }, { 0, 0 }, { 0, 0 } } },
+        { "x pec, y pmc, z per",              { { 1, 1 }, { 2, 2 }, { 0, 0 } } },
+        { "x open, y per, z pec",             { { 3, 3 }, { 0, 0 }, { 1, 1 } } },
+        { "x mov. window, y per, z pec",      { { 3, 3 }, { 0, 0 }, { 1, 1 } }, true },
+    };
+    em3d::species::pusher const pushers[] = { em3d::species::pusher::boris, em3d::species::pusher::euler };
+
+    double max_eerr = 0;
+    for( auto const & c : configs ) {
+        for( auto const push : pushers ) {
+            for_all_partitions( [&]( uint3 const dims ) {
+                if ( gdims.x / tile_dims.x < dims.x || gdims.y / tile_dims.y < dims.y || gdims.z / tile_dims.z < dims.z ) return;
+                auto const r0 = run_equiv< em3d::species   >( dims, tile_dims, gdims, c, push );
+                auto const rb = run_equiv< em3d::species   >( dims, tile_dims, gdims, c, push );
+                auto const r1 = run_equiv< em3d::species_q >( dims, tile_dims, gdims, c, push );
+
+                // Test design check: the run must be reproducible
+                bool const repro = ( r0.E.v == rb.E.v ) && ( r0.B.v == rb.B.v ) && ( r0.J.v == rb.J.v ) &&
+                                   ( r0.elec == rb.elec ) && ( r0.ions == rb.ions );
+                CHECK( repro, "%s: species runs are not reproducible, equivalence test is invalid (pdims %u,%u,%u)",
+                    c.name, dims.x, dims.y, dims.z );
+
+                CHECK( r0.E.v == r1.E.v, "%s: E differs (pdims %u,%u,%u)", c.name, dims.x, dims.y, dims.z );
+                CHECK( r0.B.v == r1.B.v, "%s: B differs (pdims %u,%u,%u)", c.name, dims.x, dims.y, dims.z );
+                CHECK( r0.J.v == r1.J.v, "%s: J differs (pdims %u,%u,%u)", c.name, dims.x, dims.y, dims.z );
+                CHECK( r0.elec == r1.elec, "%s: electron data differs (pdims %u,%u,%u)", c.name, dims.x, dims.y, dims.z );
+                CHECK( r0.ions == r1.ions, "%s: ion data differs (pdims %u,%u,%u)", c.name, dims.x, dims.y, dims.z );
+                CHECK( r0.nmove == r1.nmove, "%s: number of particles moved differs", c.name );
+
+                // Fields must not be trivially zero
+                double emax = 0;
+                for( auto const v : r0.E.v ) emax = std::max( emax, std::abs( v ) );
+                CHECK( emax > 0, "%s: zero E field", c.name );
+
+                double const eerr = std::abs( r1.energy / r0.energy - 1 );
+                CHECK( eerr < 1e-12, "%s: energy relative difference %g", c.name, eerr );
+                max_eerr = std::max( max_eerr, eerr );
+                nconfig++;
+            });
+        }
+    }
+    if ( mpi::rank() == 0 ) printf( "  max. energy relative difference %.1e\n", max_eerr );
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Test profile for species_q injection: a linear ramp along x times a
+ *        linear function of y
+ *
+ * @details f = s( x ) ( 0.5 + 0.5 y / Ly ), s = 0 for x < x0, ( x - x0 ) /
+ *          ( x1 - x0 ) for x in [x0, x1), 1 for x >= x1; f is in [0,1] for
+ *          y in [0, Ly].
+ */
+struct test_ramp_profile {
+    float x0, x1, Ly;
+    __host__ __device__ float operator()( float3 const x ) const {
+        float s = ( x.x - x0 ) / ( x1 - x0 );
+        s = ( s < 0 ) ? 0 : (( s > 1 ) ? 1 : s );
+        return s * ( 0.5f + 0.5f * ( x.y / Ly ) );
+    }
+};
+
+/**
+ * @brief Tests the injection of a species_q with a custom density profile
+ *
+ * @details Uses test_ramp_profile (linear in x and y in the ramp region,
+ *          zero below x0) and a threshold large enough that some candidate
+ *          particles in the ramp have 0 < f < threshold. Checks, against a
+ *          host model of the injection (same particle positions and
+ *          profile function):
+ *          - the global number of particles (only f >= threshold injected),
+ *            and that no particle has q / q_ref < threshold;
+ *          - the individual charge of each particle, q = q_ref f( x );
+ *          - the charge deposit, which must be n0 f( x ) on nodes inside
+ *            the region where f is linear (linear interpolation of a linear
+ *            function on a symmetric particle lattice is exact);
+ *          - the time centered energy of a push with E = B = 0, which must
+ *            be the sum of the particle energies weighted by q / q_ref;
+ *          - with a moving window (particles at rest, zero fields), the
+ *            charge and number of the particles after several window moves,
+ *            using the lab frame position for the profile.
+ */
+int test_species_q_inject() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    uint3 const tile_dims = make_uint3( 4, 4, 4 );
+    uint3 const ntiles    = make_uint3( 6, 3, 2 );
+    uint3 const gdims     = ntiles * tile_dims;
+    double const dxv[3]   = { 0.5, 0.4, 0.45 };
+    float3 const box      = make_float3( dxv[0] * gdims.x, dxv[1] * gdims.y, dxv[2] * gdims.z );
+    // Cell size as used by the species / profile (float)
+    float const dxf[3]    = { box.x / gdims.x, box.y / gdims.y, box.z / gdims.z };
+    double const dt       = 0.1;
+    uint3 const ppc       = make_uint3( 2, 2, 1 );
+    float const n0        = 1.3f;
+
+    // Ramp from x0 to x1, threshold 0.05; the window moves 3.5 units, so
+    // there are candidate particles below the threshold in both cases, and
+    // the ramp extends beyond the box (12 units) so that the particles
+    // injected by the window moves get position dependent charges
+    test_ramp_profile const prof{ 5.27f, 18.1f, box.y };
+    float const thr = 0.05f;
+
+    double max_qerr = 0, max_rerr = 0, max_eerr = 0;
+
+    for( int mw = 0; mw < 2; mw++ ) {
+        bool const mov_window = ( mw == 1 );
+
+        for_all_partitions( [&]( uint3 const dims ) {
+            if ( ntiles.x < dims.x || ntiles.y < dims.y || ntiles.z < dims.z ) return;
+            mpi::cart3d parallel( dims, make_int3( ! mov_window, 1, 1 ) );
+
+            em3d::species_q s( "electrons", -1.0, ppc );
+            s.set_density( em3d::density::custom( n0, prof, thr ) );
+            s.initialize( box, ntiles, tile_dims, dt, 0, parallel, mov_window );
+            float const q_ref = s.get_q();
+            CHECK( q_ref == -n0 / ( ppc.x * ppc.y * ppc.z ), "invalid reference charge %g", q_ref );
+
+            em3d::emf emf( ntiles, tile_dims, box, dt, parallel, mov_window );
+            em3d::current cur( ntiles, tile_dims, box, dt, parallel, mov_window );
+
+            // Moving window: particles at rest, zero fields, move the window
+            int const niter = mov_window ? 36 : 0;
+            for( int it = 0; it < niter; it++ ) {
+                cur.zero();
+                s.advance( emf, cur );
+                cur.advance();
+                emf.advance( cur );
+            }
+            // Window motion as used by the species (float)
+            float const motion = s.get_moving_window().motion();
+            if ( mov_window ) CHECK( s.get_moving_window().n_move() > 2, "too few window moves" );
+
+            // Host model of the profile at a particle position (same
+            // expressions and types as density::detail::custom_mask)
+            auto host_f = [&]( int const cell[3], float const pos[3] ) {
+                float const x[3] = {
+                    (float) std::fma( cell[0] + ( pos[0] + 0.5 ), (double) dxf[0], (double) motion ),
+                    (float) std::fma( cell[1] + ( pos[1] + 0.5 ), (double) dxf[1], 0.0 ),
+                    (float) std::fma( cell[2] + ( pos[2] + 0.5 ), (double) dxf[2], 0.0 ) };
+                return prof( make_float3( x[0], x[1], x[2] ) );
+            };
+
+            // Host model: number of candidate particles inside the window
+            // with f >= threshold
+            double const dpc[3] = { 1.0 / ppc.x, 1.0 / ppc.y, 1.0 / ppc.z };
+            unsigned const npc[3] = { ppc.x, ppc.y, ppc.z };
+            uint64_t host_np = 0;
+            double margin = 1;
+            for( int k = 0; k < (int) gdims.z; k++ ) for( int j = 0; j < (int) gdims.y; j++ ) for( int i = 0; i < (int) gdims.x; i++ ) {
+                int const cell[3] = { i, j, k };
+                for( unsigned i2 = 0; i2 < npc[2]; i2++ ) for( unsigned i1 = 0; i1 < npc[1]; i1++ ) for( unsigned i0 = 0; i0 < npc[0]; i0++ ) {
+                    float const pos[3] = { (float) std::fma( dpc[0], i0 + 0.5, -0.5 ), (float) std::fma( dpc[1], i1 + 0.5, -0.5 ),
+                                           (float) std::fma( dpc[2], i2 + 0.5, -0.5 ) };
+                    float const f = host_f( cell, pos );
+                    if ( f > 0 ) margin = std::min( margin, (double) std::abs( f - thr ) );
+                    host_np += ( f >= thr );
+                }
+            }
+            // Test design check: no candidate too close to the threshold
+            CHECK( margin > 1e-4, "candidate particle too close to the threshold (%g)", margin );
+
+            auto hp = host_particles( s.get_particles() );
+            uint64_t np = hp.size();
+            MPI_Allreduce( MPI_IN_PLACE, &np, 1, MPI_UINT64_T, MPI_SUM, parallel.get_comm() );
+            CHECK( np == host_np, "number of particles %llu, expected %llu (mov. window %d)",
+                (unsigned long long) np, (unsigned long long) host_np, mw );
+            CHECK( host_np > 0 && host_np < (uint64_t) gdims.x * gdims.y * gdims.z * ppc.x * ppc.y * ppc.z,
+                "test profile must inject some, but not all, candidate particles" );
+
+            // Individual charges
+            double qerr = 0;
+            size_t below = 0;
+            for( auto const & h : hp ) {
+                int const cell[3] = { h.cell[0], h.cell[1], h.cell[2] };
+                float const pos[3] = { h.x.x, h.x.y, h.x.z };
+                double const f = host_f( cell, pos );
+                qerr = std::max( qerr, std::abs( h.q / q_ref - f ) );
+                below += ( h.q / q_ref < thr );
+            }
+            MPI_Allreduce( MPI_IN_PLACE, &qerr, 1, MPI_DOUBLE, MPI_MAX, parallel.get_comm() );
+            CHECK( qerr < 1e-6, "individual charge error %g (mov. window %d)", qerr, mw );
+            CHECK( below == 0, "%zu particles below the threshold", below );
+            max_qerr = std::max( max_qerr, qerr );
+
+            // Charge deposit vs. n0 f on nodes where f is linear: the 2 x 2 x 2
+            // cells around the node must be inside the ramp along x, with all
+            // particles above the threshold, and inside the box along y
+            {
+                bounds_3d<unsigned int> const gc( bounds<unsigned int>( 0, 1 ), bounds<unsigned int>( 0, 1 ), bounds<unsigned int>( 0, 1 ) );
+                grid::tiled3d<float> charge( ntiles, tile_dims, gc, parallel );
+                charge.zero();
+                s.deposit_charge( charge );
+                charge.add_from_gc();
+                uint3 const ld = charge.get_local_dims();
+                uint3 const ts = charge.get_local_tile_start();
+                size_t const size = (size_t) ld.x * ld.y * ld.z;
+                float * d_buf = gpu::device::malloc<float>( size );
+                charge.gather( d_buf );
+                std::vector<float> h( size );
+                gpu::device::memcpy_tohost( h.data(), d_buf, size );
+                gpu::device::free( d_buf );
+
+                double rerr = 0;
+                int nchecked = 0;
+                for( unsigned k = 0; k < ld.z; k++ ) for( unsigned j = 0; j < ld.y; j++ ) for( unsigned i = 0; i < ld.x; i++ ) {
+                    int const m[3] = { (int)( ts.x * tile_dims.x + i ), (int)( ts.y * tile_dims.y + j ), (int)( ts.z * tile_dims.z + k ) };
+                    if ( m[0] < 1 || m[0] > (int) gdims.x - 1 ) continue;
+                    if ( m[1] < 1 || m[1] > (int) gdims.y - 1 ) continue;
+                    double const X = m[0] * dxv[0] + motion, Y = m[1] * dxv[1];
+                    double const slo = ( X - dxv[0] - prof.x0 ) / ( prof.x1 - prof.x0 );
+                    double const shi = ( X + dxv[0] - prof.x0 ) / ( prof.x1 - prof.x0 );
+                    if ( 0.5 * slo < thr + 0.01 || shi >= 1 ) continue;
+                    double const f = ( ( X - prof.x0 ) / ( prof.x1 - prof.x0 ) ) * ( 0.5 + 0.5 * Y / prof.Ly );
+                    rerr = std::max( rerr, std::abs( h[ ( k * ld.y + j ) * ld.x + i ] - ( - n0 * f ) ) / n0 );
+                    nchecked++;
+                }
+                MPI_Allreduce( MPI_IN_PLACE, &nchecked, 1, MPI_INT, MPI_SUM, parallel.get_comm() );
+                MPI_Allreduce( MPI_IN_PLACE, &rerr, 1, MPI_DOUBLE, MPI_MAX, parallel.get_comm() );
+                CHECK( nchecked > 0, "no nodes checked for the charge deposit" );
+                CHECK( rerr < 1e-5, "charge deposit error %g (mov. window %d)", rerr, mw );
+                max_rerr = std::max( max_rerr, rerr );
+            }
+
+            // Energy of a push with E = B = 0, weighted by q / q_ref
+            if ( ! mov_window ) {
+                set_u( s.get_particles(), []( host_part const & h ) {
+                    return make_float3( 0.3f + 0.05f * ( h.cell[0] % 4 ), -0.2f * ( h.cell[1] % 3 ), 0.4f );
+                } );
+                auto hp0 = host_particles( s.get_particles() );
+                cur.zero();
+                s.push_move( * emf.E, * emf.B, * cur.J );
+
+                double const alpha = 0.5 * dt / s.m_q;
+                double const zero[3] = { 0, 0, 0 };
+                double energy = 0;
+                for( auto const & h : hp0 ) {
+                    double u[3] = { h.u.x, h.u.y, h.u.z };
+                    double e = 0;
+                    host_push( false, alpha, zero, zero, u, e );
+                    energy += ( h.q / q_ref ) * e;
+                }
+                double ene[2] = { s.get_energy(), energy };
+                MPI_Allreduce( MPI_IN_PLACE, ene, 2, MPI_DOUBLE, MPI_SUM, parallel.get_comm() );
+                double const norm = (double) q_ref * s.m_q * dxf[0] * dxf[1] * dxf[2];
+                double const eerr = std::abs( ene[0] / ( norm * ene[1] ) - 1 );
+                CHECK( eerr < 1e-5, "energy relative error %g", eerr );
+                max_eerr = std::max( max_eerr, eerr );
+            }
+
+            nconfig++;
+        });
+    }
+
+    if ( mpi::rank() == 0 ) printf( "  max. charge error %.1e, max. charge deposit error %.1e, max. energy error %.1e\n",
+        max_qerr, max_rerr, max_eerr );
 
     return test_result( __func__, nconfig );
 }
@@ -5992,6 +6479,9 @@ int main( int argc, char *argv[] ) {
     errors += test_inject();
     errors += test_push();
     errors += test_species();
+    errors += test_species_q();
+    errors += test_species_q_equiv();
+    errors += test_species_q_inject();
     errors += test_reflect();
     errors += test_seg_count();
     errors += test_plasma_osc();

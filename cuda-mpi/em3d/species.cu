@@ -896,6 +896,33 @@ __device__ inline void move_dep_part(
 }
 
 /**
+ * @brief Current normalization values of a single particle
+ *
+ * @details For particles with an individual charge (see has_charge) the
+ *          reference values `qnx` (computed for the reference charge q) are
+ *          scaled by q_i / q, in [0,1] for valid profiles, so that the
+ *          accumulator units (and overflow bounds) are those of the reference
+ *          charge. q_i / q is exactly 1 for q_i = q. Otherwise returns `qnx`.
+ *
+ * @param qnx       Reference normalization values, q Δx_i / Δt (accumulator units)
+ * @param pq        Individual particle charges (tile), unused if `V` has no charge
+ * @param q         Reference particle charge
+ * @param i         Particle index (tile)
+ * @return float3   Normalization values for particle i
+ */
+template< class V >
+__device__ inline float3 part_qnx( float3 const qnx, float const * __restrict__ pq,
+    float const q, int const i )
+{
+    if constexpr ( has_charge< V > ) {
+        float const w = pq[i] / q;
+        return make_float3( qnx.x * w, qnx.y * w, qnx.z * w );
+    } else {
+        return qnx;
+    }
+}
+
+/**
  * @brief Kernel for moving particles, depositing current and (optionally)
  *        shifting particle cell indices
  * 
@@ -974,6 +1001,10 @@ void move_deposit(
     float3 * __restrict__ x  = &part.x[ part_offset ];
     float3 * __restrict__ u  = &part.u[ part_offset ];
 
+    // Individual particle charge (see has_charge)
+    [[maybe_unused]] float const * __restrict__ pq = nullptr;
+    if constexpr ( has_charge< V > ) pq = &part.q[ part_offset ];
+
     float * dev_J = reinterpret_cast< float * > ( current.tile_buffer(tile_id));
 
     // Number of cell crossings (segments - 1)
@@ -991,7 +1022,7 @@ void move_deposit(
             int3   pix = ix[i];
             float3 px  = x[i];
 
-            move_dep_part<A>( J, plane, ystride, zstride, dt_dx, qnx, shift, u[i], pix, px, ncross );
+            move_dep_part<A>( J, plane, ystride, zstride, dt_dx, part_qnx<V>( qnx, pq, q, i ), shift, u[i], pix, px, ncross );
 
             // Store result
             x[i]  = px;
@@ -1141,6 +1172,10 @@ void push_move_deposit(
     float3 * __restrict__ x  = &part.x[ part_offset ];
     float3 * __restrict__ u  = &part.u[ part_offset ];
 
+    // Individual particle charge (see has_charge)
+    [[maybe_unused]] float const * __restrict__ pq = nullptr;
+    if constexpr ( has_charge< V > ) pq = &part.q[ part_offset ];
+
     float * dev_J = reinterpret_cast< float * > ( current.tile_buffer(tile_id));
 
     double energy = 0;
@@ -1166,11 +1201,20 @@ void push_move_deposit(
 
             // Advance momentum
             float3 pu = u[i];
-            if constexpr ( type == species_base::pusher::boris ) pu = dudt_boris( alpha, e, b, pu, energy );
-            if constexpr ( type == species_base::pusher::euler ) pu = dudt_boris_euler( alpha, e, b, pu, energy );
+            if constexpr ( has_charge< V > ) {
+                // Particle energy is weighted by q_i / q (the energy is
+                // normalized to the reference charge q, see get_energy())
+                double part_energy = 0;
+                if constexpr ( type == species_base::pusher::boris ) pu = dudt_boris( alpha, e, b, pu, part_energy );
+                if constexpr ( type == species_base::pusher::euler ) pu = dudt_boris_euler( alpha, e, b, pu, part_energy );
+                energy += ( pq[i] / q ) * part_energy;
+            } else {
+                if constexpr ( type == species_base::pusher::boris ) pu = dudt_boris( alpha, e, b, pu, energy );
+                if constexpr ( type == species_base::pusher::euler ) pu = dudt_boris_euler( alpha, e, b, pu, energy );
+            }
 
             // Move particle and deposit current
-            move_dep_part<A>( J, plane, ystride, zstride, dt_dx, qnx, shift, pu, pix, px, ncross );
+            move_dep_part<A>( J, plane, ystride, zstride, dt_dx, part_qnx<V>( qnx, pq, q, i ), shift, pu, pix, px, ncross );
             tracker.check( i, pix );
 
             // Store result
@@ -1301,13 +1345,14 @@ void species_bc(
  * @note Launch with grid( local tiles )
  * 
  * @param part      Particle data
- * @param q         Species charge per particle
+ * @param q_ref     Species (reference) charge per particle, the individual
+ *                  particle charge is used instead if available (has_charge)
  * @param charge    Charge density grid
  */
 template< class V >
 __global__
 void dep_charge_all(
-    V const part, const float q, 
+    V const part, const float q_ref,
     grid::tiled3d_view<float> charge )
 {
     const int tid      = blockIdx.x;
@@ -1335,6 +1380,10 @@ void dep_charge_all(
     const int zstride = charge.tile_zstride();
 
     for( int i = gpu::block::thread_rank(); i < np; i += gpu::block::num_threads() ) {
+        // Individual particle charge (see has_charge)
+        float q = q_ref;
+        if constexpr ( has_charge< V > ) q = part.q[ part_off + i ];
+
         const int idx = ix[i].z * zstride + ix[i].y * ystride + ix[i].x;
         const float s0x = 0.5f - x[i].x;
         const float s1x = 0.5f + x[i].x;
@@ -2352,5 +2401,8 @@ void species_t<P>::save_phasespace(
 
 /// @brief Species with a uniform (reference) particle charge
 template class species_t< part3d::particles >;
+
+/// @brief Species with an individual particle charge
+template class species_t< part3d_q::particles >;
 
 } // namespace em3d

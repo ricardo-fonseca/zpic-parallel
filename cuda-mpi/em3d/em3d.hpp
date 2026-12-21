@@ -14,6 +14,7 @@
 #include "emf.hpp"
 #include "current.hpp"
 #include "species.hpp"
+#include "density_custom.cuh"
 
 namespace em3d {
 

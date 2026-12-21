@@ -80,6 +80,7 @@ SOURCE += species.cu
 SOURCE += cathode.cu
 
 SOURCE += part3d/particles.cu
+SOURCE += part3d_q/particles.cu
 
 # Simulation driver (tests / benchmarks such as the Weibel instability)
 MAIN = main.cu

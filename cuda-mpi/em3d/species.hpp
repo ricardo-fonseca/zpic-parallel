@@ -7,6 +7,7 @@
 
 #include "parallel/partition.hpp"
 #include "part3d/particles.hpp"
+#include "part3d_q/particles.hpp"
 #include "part/deposit_acc.cuh"
 
 #include "emf.hpp"
@@ -719,7 +720,12 @@ public:
         /// @brief position of lower corner of global grid in simulation units
         float3 const global_ref = make_float3( mov_window.motion(), 0, 0 );
 
-        density -> inject( *particles, ppc, dx, global_ref, range );
+        if constexpr ( has_charge< view_type > ) {
+            // Individual particle charge, q is the reference charge
+            density -> inject( *particles, ppc, dx, global_ref, range, q );
+        } else {
+            density -> inject( *particles, ppc, dx, global_ref, range );
+        }
     }
 
     /**
@@ -1044,5 +1050,15 @@ public:
  * @brief Charged particles class (uniform reference particle charge)
  */
 using species = species_t< part3d::particles >;
+
+/**
+ * @brief Charged particles class with an individual particle charge
+ *
+ * @details Each particle has its own charge q_i = q f, f in [0,1], q being
+ *          the reference particle charge (n0 / ppc, see get_q()); used for
+ *          arbitrary density profiles (see density::custom). The energy
+ *          diagnostic, current and charge deposits are weighted by q_i / q.
+ */
+using species_q = species_t< part3d_q::particles >;
 
 } // namespace em3d

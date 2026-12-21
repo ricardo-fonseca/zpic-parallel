@@ -1,4 +1,5 @@
 #include "part3d/particles.hpp"
+#include "part3d_q/particles.hpp"
 #include "udist.hpp"
 #include "util/random.cuh"
 
@@ -10,8 +11,9 @@ namespace kernel {
 
 constexpr uint32_t udist_rnd_tag = "udist rnd tag"_hash;
 
+template< class V >
 __global__
-void none( part3d::particles_view const part ) {
+void none( V const part ) {
 
     const uint3 tile_idx = { blockIdx.x, blockIdx.y, blockIdx.z };
     const int   tile_id  = ( tile_idx.z * part.local_ntiles.y + tile_idx.y ) * part.local_ntiles.x + tile_idx.x;
@@ -32,7 +34,8 @@ void none( part3d::particles_view const part ) {
  * 
  * @param part  Particle data
  */
-void udist::none::set( part3d::particles & part, unsigned int seed ) const {
+template< class P >
+void udist_none_set( udist::none const & d, P & part, unsigned int seed ) {
 
     auto ntiles = part.get_local_ntiles();
     dim3 grid( ntiles.x, ntiles.y, ntiles.z );
@@ -43,8 +46,9 @@ void udist::none::set( part3d::particles & part, unsigned int seed ) const {
 
 namespace kernel {
 
+template< class V >
 __global__
-void cold( part3d::particles_view const part, const float3 ufl ) {
+void cold( V const part, const float3 ufl ) {
 
     const uint3 tile_idx = { blockIdx.x, blockIdx.y, blockIdx.z };
     const int   tile_id  = ( tile_idx.z * part.local_ntiles.y + tile_idx.y ) * part.local_ntiles.x + tile_idx.x;
@@ -65,19 +69,21 @@ void cold( part3d::particles_view const part, const float3 ufl ) {
  * 
  * @param part  Particle data
  */
-void udist::cold::set( part3d::particles & part, unsigned int seed ) const {
+template< class P >
+void udist_cold_set( udist::cold const & d, P & part, unsigned int seed ) {
 
     auto ntiles = part.get_local_ntiles();
     dim3 grid( ntiles.x, ntiles.y, ntiles.z );
     dim3 block( 64 );
 
-    kernel::cold <<< grid, block >>> ( part.view(), ufl );
+    kernel::cold <<< grid, block >>> ( part.view(), d.ufl );
 }
 
 namespace kernel {
 
+template< class V >
 __global__
-void thermal( part3d::particles_view const part, uint2 rnd_key, const float3 uth, const float3 ufl ) {
+void thermal( V const part, uint2 rnd_key, const float3 uth, const float3 ufl ) {
 
     const uint3 tile_idx = { blockIdx.x, blockIdx.y, blockIdx.z };
     const int   tile_id  = ( tile_idx.z * part.local_ntiles.y + tile_idx.y ) * part.local_ntiles.x + tile_idx.x;
@@ -114,20 +120,22 @@ void thermal( part3d::particles_view const part, uint2 rnd_key, const float3 uth
  * @brief Sets momentum of all particles in object using uth / ufl
  * 
  */
-void udist::thermal::set( part3d::particles & part, unsigned int seed ) const {
+template< class P >
+void udist_thermal_set( udist::thermal const & d, P & part, unsigned int seed ) {
 
     uint2 rnd_key = make_uint2( 12345 + seed, 67890 );
 
     auto ntiles = part.get_local_ntiles();
     dim3 grid( ntiles.x, ntiles.y, ntiles.z );
     dim3 block( 64 );
-    kernel::thermal <<< grid, block >>> ( part.view(), rnd_key, uth, ufl );
+    kernel::thermal <<< grid, block >>> ( part.view(), rnd_key, d.uth, d.ufl );
 }
 
 namespace kernel {
 
+template< class V >
 __global__
-void thermal_corr( part3d::particles_view const part, uint2 rnd_key, const float3 uth, const float3 ufl, int const npmin )
+void thermal_corr( V const part, uint2 rnd_key, const float3 uth, const float3 ufl, int const npmin )
 {
     const uint3 tile_idx = { blockIdx.x, blockIdx.y, blockIdx.z };
     const int   tile_id  = ( tile_idx.z * part.local_ntiles.y + tile_idx.y ) * part.local_ntiles.x + tile_idx.x;
@@ -223,7 +231,8 @@ void thermal_corr( part3d::particles_view const part, uint2 rnd_key, const float
  *       sqrt( n / (n-1) ), so that the cell has fluid momentum exactly ufl and
  *       the particle momenta keep the requested uth.
  */
-void udist::thermal_corr::set( part3d::particles & part, unsigned int seed ) const {
+template< class P >
+void udist_thermal_corr_set( udist::thermal_corr const & d, P & part, unsigned int seed ) {
 
     uint2 rnd_key = make_uint2( 12345 + seed, 67890 );
 
@@ -233,8 +242,23 @@ void udist::thermal_corr::set( part3d::particles & part, unsigned int seed ) con
 
     const auto bsize = part.get_tile_dims().x * part.get_tile_dims().y * part.get_tile_dims().z;
     const size_t shm_size = bsize * ( sizeof( float3 ) + sizeof( int ) );
-    gpu::block::set_shmem_size( kernel::thermal_corr, shm_size );
-    kernel::thermal_corr <<< grid, block, shm_size >>> ( part.view(), rnd_key, uth, ufl, npmin );
+    gpu::block::set_shmem_size( kernel::thermal_corr< decltype( part.view() ) >, shm_size );
+    kernel::thermal_corr <<< grid, block, shm_size >>> ( part.view(), rnd_key, d.uth, d.ufl, d.npmin );
 }
+
+/*
+ * Particle type specific entry points (part3d / part3d_q)
+ */
+void udist::none::set( part3d::particles & part, unsigned int seed ) const { udist_none_set( *this, part, seed ); }
+void udist::none::set( part3d_q::particles & part, unsigned int seed ) const { udist_none_set( *this, part, seed ); }
+
+void udist::cold::set( part3d::particles & part, unsigned int seed ) const { udist_cold_set( *this, part, seed ); }
+void udist::cold::set( part3d_q::particles & part, unsigned int seed ) const { udist_cold_set( *this, part, seed ); }
+
+void udist::thermal::set( part3d::particles & part, unsigned int seed ) const { udist_thermal_set( *this, part, seed ); }
+void udist::thermal::set( part3d_q::particles & part, unsigned int seed ) const { udist_thermal_set( *this, part, seed ); }
+
+void udist::thermal_corr::set( part3d::particles & part, unsigned int seed ) const { udist_thermal_corr_set( *this, part, seed ); }
+void udist::thermal_corr::set( part3d_q::particles & part, unsigned int seed ) const { udist_thermal_corr_set( *this, part, seed ); }
 
 } // namespace em3d
