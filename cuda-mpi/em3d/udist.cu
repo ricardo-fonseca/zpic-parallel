@@ -1,5 +1,5 @@
 #include "part3d/particles.hpp"
-#include "part3d_q/particles.hpp"
+#include "part3d/particles_q.hpp"
 #include "udist.hpp"
 #include "util/random.cuh"
 

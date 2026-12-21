@@ -13,7 +13,7 @@
 #include "current.hpp"
 #include "charge.hpp"
 
-#include "density.hpp"
+#include "density/density.hpp"
 #include "udist.hpp"
 
 namespace part3d {

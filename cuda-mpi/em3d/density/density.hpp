@@ -5,7 +5,7 @@
 
 #include "util/memory.cuh"
 #include "part3d/particles.hpp"
-#include "part3d_q/particles.hpp"
+#include "part3d/particles_q.hpp"
 
 namespace em3d {
 

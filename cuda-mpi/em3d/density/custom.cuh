@@ -1,14 +1,14 @@
 #pragma once
 
 /**
- * @file density_custom.cuh
+ * @file custom.cuh
  * @brief Arbitrary density profiles, for species with an individual particle
  *        charge (species_q)
  */
 
 #include <string>
 
-#include "density_inject.cuh"
+#include "inject.cuh"
 #include "util/memory.cuh"
 #include "util/error.hpp"
 

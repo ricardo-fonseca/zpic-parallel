@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * @file particles.hpp
+ * @file particles_q.hpp
  * @brief Particles (3D cartesian) with an individual particle charge
  * 
  * @note See common/part/particles3d_common.hpp for details. The cell index (int3 ix) is

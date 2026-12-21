@@ -78,7 +78,7 @@ CFLAGS   += $(INCLUDES)
 # Physics classes
 SOURCE = charge.cu current.cu emf.cu laser.cu
 
-SOURCE += density.cu
+SOURCE += density/density.cu
 SOURCE += udist.cu
 SOURCE += species.cu
 

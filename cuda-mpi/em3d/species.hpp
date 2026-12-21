@@ -7,13 +7,13 @@
 
 #include "parallel/partition.hpp"
 #include "part3d/particles.hpp"
-#include "part3d_q/particles.hpp"
+#include "part3d/particles_q.hpp"
 #include "part/deposit_acc.cuh"
 
 #include "emf.hpp"
 #include "current.hpp"
 
-#include "density.hpp"
+#include "density/density.hpp"
 #include "udist.hpp"
 #include "moving_window.hpp"
 

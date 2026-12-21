@@ -1,6 +1,6 @@
 #include "core/gpu.cuh"
 #include "density.hpp"
-#include "density_inject.cuh"
+#include "inject.cuh"
 #include "util/math.hpp"
 #include <cmath>
 #include <iostream>

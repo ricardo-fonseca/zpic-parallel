@@ -1,11 +1,11 @@
 #pragma once
 
 /**
- * @file density_inject.cuh
+ * @file inject.cuh
  * @brief Particle injection kernels shared by all density profiles
  *
  * @details Moved from density.cu so that profiles defined as templates on
- *          user types (see density::custom in density_custom.cuh) can use
+ *          user types (see density::custom in custom.cuh) can use
  *          them. All kernels are templated on the particle data (view) type,
  *          and work with both part3d and part3d_q particles; for particles
  *          with an individual charge (see has_charge) injected particles get

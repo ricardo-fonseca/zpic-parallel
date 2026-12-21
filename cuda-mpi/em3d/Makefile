@@ -74,13 +74,13 @@ SOURCE = emf.cu
 
 SOURCE += laser.cu
 SOURCE += current.cu
-SOURCE += density.cu
+SOURCE += density/density.cu
 SOURCE += udist.cu
 SOURCE += species.cu
 SOURCE += cathode.cu
 
 SOURCE += part3d/particles.cu
-SOURCE += part3d_q/particles.cu
+SOURCE += part3d/particles_q.cu
 
 # Simulation driver (tests / benchmarks such as the Weibel instability)
 MAIN = main.cu
