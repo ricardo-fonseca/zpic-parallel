@@ -246,6 +246,11 @@ void pec_walls(
  * update. The guard cells are set afterwards by copy_to_gc() /
  * process_bc().
  *
+ * @note The second B half advance does not use the extra x cell: B on x
+ *       cell nx + 1 would need the new E on x cell nx + 2, which is not
+ *       computed, and after the shift it lands on a guard cell, overwritten
+ *       by the guard cell update.
+ *
  * @note The new E on x cell nx + 1 uses the current on the first upper x
  *       guard cell, so the current guard cells must hold the values of the
  *       neighbouring tile, as set by current::advance() (without the shift
@@ -360,8 +365,8 @@ void yee(
     pec_walls( E, tile_idx, E_grid.local_ntiles, tile_dims, ystride, zstride, local_bc );
     gpu::block::sync();
 
-    // Half B advance
-    yee_b( E, B, tile_dims, ystride, zstride, dt_dx_2, ext );
+    // Half B advance (the extra x cell is not needed here, see yee_store())
+    yee_b( E, B, tile_dims, ystride, zstride, dt_dx_2 );
     gpu::block::sync();
 
     // Copy data to global memory (shifted if the window moves)

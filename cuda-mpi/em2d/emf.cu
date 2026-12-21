@@ -142,13 +142,18 @@ void pec_walls(
  *
  * Folds the moving window shift (grid::tiled2d::x_shift_left( 1 )) into the
  * Yee kernels: column i takes the new value of column i + 1. This requires
- * 3 upper x guard cells (set by emf() with a moving window) and the B
- * advance on one extra column (ext = 1): after the Yee step E is then
+ * 3 upper x guard cells (set by emf() with a moving window) and the first B
+ * half advance on one extra column (ext = 1): after the Yee step E is then
  * correct on columns 0 .. nx + 1 and B on columns 0 .. nx, so the new
  * interior values (columns 1 .. nx) are the same, bit for bit, as the ones
  * x_shift_left() takes from the neighbouring tile after the guard cell
  * update. The guard cells are set afterwards by copy_to_gc() /
  * process_bc().
+ *
+ * @note The second B half advance does not use the extra column: B on
+ *       column nx + 1 would need the new E on column nx + 2, which is not
+ *       computed, and after the shift it lands on a guard cell, overwritten
+ *       by the guard cell update.
  *
  * @note The new E on column nx + 1 uses the current on the first upper
  *       guard column, so the current guard cells must hold the values of
@@ -244,8 +249,8 @@ void yee(
     pec_walls( E, tile_idx, E_grid.local_ntiles, tile_dims, ystride, local_bc );
     gpu::block::sync();
 
-    // Half B advance
-    yee_b( E, B, tile_dims, ystride, dt_dx_2, ext );
+    // Half B advance (the extra x column is not needed here, see yee_store())
+    yee_b( E, B, tile_dims, ystride, dt_dx_2 );
     gpu::block::sync();
 
     // Copy data to global memory (shifted if the window moves)
@@ -711,8 +716,8 @@ __global__ __launch_bounds__(opt_yee_block) void yeeJ(
     pec_walls( E, tile_idx, E_grid.local_ntiles, tile_dims, ystride, local_bc );
     gpu::block::sync();
 
-    // Half B advance
-    yee_b( E, B, tile_dims, ystride, dt_dx_2, ext );
+    // Half B advance (the extra x column is not needed here, see yee_store())
+    yee_b( E, B, tile_dims, ystride, dt_dx_2 );
     gpu::block::sync();
 
     // Copy data to global memory (shifted if the window moves)
