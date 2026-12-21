@@ -59,6 +59,8 @@ struct run_options {
     bool count_seg = false;
     /// @brief Current accumulation in the move / deposit kernel
     em3d::species::deposit deposit = em3d::species::deposit::fixed64;
+    /// @brief Moving window shift in the Yee kernel (true) or with x_shift_left() (false)
+    bool yee_shift = true;
 
     /// @brief Global number of tiles, using `def` if not set
     uint3 get_ntiles( uint3 const def ) const { return ( ntiles.x > 0 ) ? ntiles : def; }
@@ -244,7 +246,9 @@ void test_lwfa( run_options const & opt ) {
     laser.cos_pol = 0;
     laser.add( sim.emf );
 
-    // Moving window
+    // Moving window shift implementation
+    sim.emf.yee_shift = opt.yee_shift;
+
     sim.validate_bc();
 
     if ( sim.parallel.root() ) {
@@ -261,6 +265,7 @@ void test_lwfa( run_options const & opt ) {
         std::cout << "Diagnostics      : ";
         if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
         else std::cout << "none\n";
+        std::cout << "Window shift     : " << ( opt.yee_shift ? "in the Yee kernel\n" : "x_shift_left()\n" );
         std::cout << "Laser            : " << laser << '\n';
     }
 
@@ -372,7 +377,7 @@ void test_gc( run_options const & opt ) {
  */
 void cli_help( char * argv0 ) {
     std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-p px,py,pz] [-g nx,ny,nz] [-n iter]\n";
-    std::cerr << "       [-d ndump] [-c] [-m mode]\n";
+    std::cerr << "       [-d ndump] [-c] [-m mode] [-w mode]\n";
     std::cerr << '\n';
     std::cerr << "Options:\n";
     std::cerr << "  -h              Display this message and exit\n";
@@ -392,6 +397,9 @@ void cli_help( char * argv0 ) {
     std::cerr << "                  'fixed64' (default, 64 bit fixed point with 2 x 32 bit atomics\n";
     std::cerr << "                  and carry, contributions >= 1.5e-8 |q| are summed exactly) or\n";
     std::cerr << "                  'float' (float atomics), see species::deposit\n";
+    std::cerr << "  -w <mode>       Moving window shift of E and B (lwfa): 'yee' (default, in\n";
+    std::cerr << "                  the Yee kernel) or 'shift' (x_shift_left() and guard\n";
+    std::cerr << "                  cell update), see emf::yee_shift\n";
     std::cerr << '\n';
     std::cerr << "Available tests: weibel, lwfa, gc\n";
 }
@@ -423,7 +431,7 @@ int main( int argc, char *argv[] ) {
     std::string test = "weibel";
     int silent = 0;
     int c;
-    while ( ( c = getopt( argc, argv, "hst:p:g:n:d:cm:" ) ) != -1 ) {
+    while ( ( c = getopt( argc, argv, "hst:p:g:n:d:cm:w:" ) ) != -1 ) {
         bool ok = true;
         switch ( c ) {
         case 't':
@@ -450,6 +458,11 @@ int main( int argc, char *argv[] ) {
             break;
         case 'c':
             opt.count_seg = true;
+            break;
+        case 'w':
+            if ( std::string( optarg ) == "yee" ) opt.yee_shift = true;
+            else if ( std::string( optarg ) == "shift" ) opt.yee_shift = false;
+            else ok = false;
             break;
         case 's':
             silent = 1;

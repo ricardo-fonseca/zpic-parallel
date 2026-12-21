@@ -1045,7 +1045,8 @@ struct no_tile_exit {
  * @note Launch with grid( local tiles, blocks_per_tile ), see move_deposit().
  *       Requires 2 * E_grid.tile_vol * sizeof(float3) +
  *       3 * current.tile_vol * A::planes * 4 bytes of dynamic shared memory.
- *       E, B and current must use the same tiling (guard cells).
+ *       E and B must use the same tiling (guard cells), the current may
+ *       have different guard cells (same tiles).
  * @note The current is accumulated in shared memory using the accumulator
  *       type A, in sets of at most `max_np` particles (A::sets), see
  *       move_deposit(). The E and B tiles are copied to shared memory once.
@@ -1502,11 +1503,14 @@ inline void dispatch_pusher( species::pusher p, F && f ) {
 bool species::push_move( grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3<float> const & B,
     grid::tiled3d_vec3<float> & J, int3 const shift )
 {
-    // The shared memory buffers assume the same tiling for all grids
-    if ( E.tile_vol != B.tile_vol || E.tile_vol != J.tile_vol ||
-         E.inner_offset != J.inner_offset || B.inner_offset != J.inner_offset ||
+    // E and B share the field strides / offsets in the kernel; the current
+    // may have different guard cells (e.g. the 3 upper x guard cells of E / B
+    // with a moving window), but must have the same tiles
+    if ( E.tile_vol != B.tile_vol || E.inner_offset != B.inner_offset ||
+         E.tile_ext_dims != B.tile_ext_dims ||
+         E.tile_dims != J.tile_dims ||
          E.get_local_ntiles() != J.get_local_ntiles() || B.get_local_ntiles() != J.get_local_ntiles() ) {
-        util::fatal( "species::push_move(): field and current grids must have the same tiling" );
+        util::fatal( "species::push_move(): field and current grids must have the same tiles" );
     }
 
     if ( deposit_type == species::deposit::fixed64 &&

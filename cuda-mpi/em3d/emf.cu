@@ -14,7 +14,8 @@ namespace kernel {
  *
  * @details Updates B on cells [-1, tile_dims] along each direction, so that
  *          a full B/2 - E - B/2 step can be done on each tile with a single
- *          guard cell exchange (requires 1 lower and 2 upper guard cells)
+ *          guard cell exchange (requires 1 lower and 2 upper guard cells),
+ *          plus `ext` extra upper x cells (see yee_store())
  *
  * @param E         Pointer to 0,0,0 coordinate of E field
  * @param B         Pointer to 0,0,0 coordinate of B field
@@ -22,15 +23,16 @@ namespace kernel {
  * @param ystride   Stride for y coordinate
  * @param zstride   Stride for z coordinate
  * @param dt_dx     \Delta t / \Delta x (per direction)
+ * @param ext       Extra upper x cell (0 or 1, see yee_store())
  */
 __device__
 void yee_b(
     float3 const * const __restrict__ E,
     float3 * const __restrict__ B,
     uint3 const tile_dims, int const ystride, int const zstride,
-    float3 const dt_dx )
+    float3 const dt_dx, int const ext = 0 )
 {
-    int const range_x = tile_dims.x + 2;
+    int const range_x = tile_dims.x + 2 + ext;
     int const range_y = tile_dims.y + 2;
     int const range_z = tile_dims.z + 2;
 
@@ -231,6 +233,64 @@ void pec_walls(
 }
 
 /**
+ * @brief Store a field tile from shared memory, shifted left by one cell
+ *        along x when the moving window moves (shift = 1)
+ *
+ * Folds the moving window shift (grid::tiled3d::x_shift_left( 1 )) into the
+ * Yee kernel: cell i takes the new value of cell i + 1 (along x). This
+ * requires 3 upper x guard cells (set by emf() with a moving window) and the
+ * first B half advance on one extra x cell (ext = 1): after the Yee step E
+ * is then correct on x cells 0 .. nx + 1 and B on x cells 0 .. nx, so the
+ * new interior values (x cells 1 .. nx) are the same, bit for bit, as the
+ * ones x_shift_left() takes from the neighbouring tile after the guard cell
+ * update. The guard cells are set afterwards by copy_to_gc() /
+ * process_bc().
+ *
+ * @note The new E on x cell nx + 1 uses the current on the first upper x
+ *       guard cell, so the current guard cells must hold the values of the
+ *       neighbouring tile, as set by current::advance() (without the shift
+ *       these E values are overwritten by the guard cell update).
+ *
+ * The last x guard cell (nx + 2) is zeroed, as x_shift_left() does. On the
+ * last tile of the upper x edge of the global domain (open, moving window)
+ * the Yee step is done as without the shift (ext = 0), so that x cell
+ * nx - 1 takes the value evolved on the first upper guard cell, as with
+ * x_shift_left().
+ *
+ * @warning Must be called by all threads in the block
+ *
+ * @param fld_grid  Field grid
+ * @param tile_id   Tile id
+ * @param local     Field tile (shared memory, full tile buffer)
+ * @param shift     0 - no shift (plain copy), 1 - shift left 1 cell
+ */
+__device__
+void yee_store( grid::tiled3d_vec3_view<float> const & fld_grid, int const tile_id,
+    float3 const * const __restrict__ local, int const shift )
+{
+    float3 * const __restrict__ buffer = fld_grid.tile_buffer( tile_id );
+
+    if ( shift == 0 ) {
+        gpu::block::memcpy( buffer, local, fld_grid.tile_vol );
+        return;
+    }
+
+    const int ext_x   = fld_grid.tile_ext_dims.x;
+    const int ext_y   = fld_grid.tile_ext_dims.y;
+    const int ext_z   = fld_grid.tile_ext_dims.z;
+    const int ystride = fld_grid.tile_ystride();
+    const int zstride = fld_grid.tile_zstride();
+
+    for( int idx = gpu::block::thread_rank(); idx < ext_x * ext_y * ext_z; idx += gpu::block::num_threads() ) {
+        const int i = idx % ext_x;
+        const int j = ( idx / ext_x ) % ext_y;
+        const int k = idx / ( ext_x * ext_y );
+        const int n = i + j * ystride + k * zstride;
+        buffer[ n ] = ( i < ext_x - 1 ) ? local[ n + 1 ] : float3{0,0,0};
+    }
+}
+
+/**
  * @brief Complete Yee step (no current)
  *
  * @note Launch with grid( local_ntiles.x, local_ntiles.y, local_ntiles.z ),
@@ -244,6 +304,9 @@ void pec_walls(
  * @param dt_dx     time step over cell size ratio
  * @param dt        time step
  * @param local_bc  Local rank boundary conditions
+ * @param shift     Moving window shift (0 or 1, see yee_store())
+ * @param upper_edge    The local rank is on the upper x edge of the global
+ *                      domain
  */
 template< bool with_current >
 __global__ __launch_bounds__(opt_yee_block)
@@ -251,7 +314,8 @@ void yee(
     grid::tiled3d_vec3_view<float> E_grid,
     grid::tiled3d_vec3_view<float> B_grid,
     grid::tiled3d_view<const float3> J_grid,
-    float3 const dt_dx, float const dt, emf::bc_type const local_bc ) {
+    float3 const dt_dx, float const dt, emf::bc_type const local_bc,
+    int const shift, bool const upper_edge ) {
 
     const uint3 tile_idx  = make_uint3( blockIdx.x, blockIdx.y, blockIdx.z );
     const int tile_id     = E_grid.tile_id( tile_idx.x, tile_idx.y, tile_idx.z );
@@ -274,8 +338,12 @@ void yee(
     const int zstride = E_grid.tile_zstride();
     const float3 dt_dx_2 = make_float3( dt_dx.x / 2, dt_dx.y / 2, dt_dx.z / 2 );
 
+    // Moving window shift (see yee_store()), last tile at the upper x edge
+    const bool edge = upper_edge && ( tile_idx.x == E_grid.local_ntiles.x - 1 );
+    const int  ext  = ( shift && ! edge ) ? 1 : 0;
+
     // Half B advance
-    yee_b( E, B, tile_dims, ystride, zstride, dt_dx_2 );
+    yee_b( E, B, tile_dims, ystride, zstride, dt_dx_2, ext );
     gpu::block::sync();
 
     // Full E advance
@@ -293,12 +361,12 @@ void yee(
     gpu::block::sync();
 
     // Half B advance
-    yee_b( E, B, tile_dims, ystride, zstride, dt_dx_2 );
+    yee_b( E, B, tile_dims, ystride, zstride, dt_dx_2, ext );
     gpu::block::sync();
 
-    // Copy data to global memory
-    gpu::block::memcpy(E_grid.tile_buffer(tile_id), E_local, E_grid.tile_vol);
-    gpu::block::memcpy(B_grid.tile_buffer(tile_id), B_local, B_grid.tile_vol);
+    // Copy data to global memory (shifted if the window moves)
+    yee_store( E_grid, tile_id, E_local, shift );
+    yee_store( B_grid, tile_id, B_local, shift );
 }
 
 } // namespace kernel
@@ -339,9 +407,14 @@ void emf::advance() {
     auto block = opt_yee_block;
     size_t shm_size = 2 * E -> tile_vol * sizeof(float3);
 
+    // Moving window shift in the Yee kernel
+    const int  shift      = yee_shift_due() ? 1 : 0;
+    const bool upper_edge = E -> get_part().on_edge( coord::cart3d::x, edge::upper );
+
     gpu::block::set_shmem_size( kernel::yee<false>, shm_size );
     kernel::yee<false> <<< grid, block, shm_size >>> (
-        E -> view(), B -> view(), grid::tiled3d_view<const float3>{}, dt_dx, dt, local_bc
+        E -> view(), B -> view(), grid::tiled3d_view<const float3>{}, dt_dx, dt, local_bc,
+        shift, upper_edge
     );
 
     // Update guard cells with new values
@@ -355,7 +428,8 @@ void emf::advance() {
     iter += 1;
 
     // Move simulation window if needed
-    if ( mov_window.active() ) move_window();
+    if ( shift ) mov_window.advance();
+    else if ( mov_window.active() ) move_window();
 }
 
 /**
@@ -373,9 +447,14 @@ void emf::advance( current & current ) {
     auto block = opt_yee_block;
     size_t shm_size = 2 * E -> tile_vol * sizeof(float3);
 
+    // Moving window shift in the Yee kernel
+    const int  shift      = yee_shift_due() ? 1 : 0;
+    const bool upper_edge = E -> get_part().on_edge( coord::cart3d::x, edge::upper );
+
     gpu::block::set_shmem_size( kernel::yee<true>, shm_size );
     kernel::yee<true> <<< grid, block, shm_size >>> (
-        E -> view(), B -> view(), current.J -> cview(), dt_dx, dt, local_bc
+        E -> view(), B -> view(), current.J -> cview(), dt_dx, dt, local_bc,
+        shift, upper_edge
     );
 
     // Update guard cells with new values
@@ -389,7 +468,8 @@ void emf::advance( current & current ) {
     iter += 1;
 
     // Move simulation window if needed
-    if ( mov_window.active() ) move_window();
+    if ( shift ) mov_window.advance();
+    else if ( mov_window.active() ) move_window();
 }
 
 namespace kernel {

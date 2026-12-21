@@ -115,6 +115,14 @@ class emf {
      */
     void move_window( );
 
+    /**
+     * @brief True if the window moves at the end of the next time step and
+     *        the shift is done in the Yee kernel (see yee_shift)
+     */
+    bool yee_shift_due() const {
+        return yee_shift && mov_window.needs_move( ( iter + 1 ) * dt );
+    }
+
     /// @brief Check if a boundary type is a conducting wall (pec or pmc)
     static bool is_conducting( emf::bc::type t ) noexcept {
         return t == emf::bc::pec || t == emf::bc::pmc;
@@ -190,7 +198,8 @@ class emf {
      * @param parallel          Parallel partition
      * @param moving_window     (optional) Use a moving window along x,
      *                          defaults to false. Requires non periodic x
-     *                          boundaries (emf::bc::none, the default)
+     *                          boundaries (emf::bc::none, the default), and
+     *                          uses 3 upper x guard cells (see yee_shift)
      */
     emf( uint3 const global_ntiles, uint3 const tile_dims, float3 const box,
         double const dt, const mpi::cart3d & parallel, bool const moving_window = false ) :
@@ -211,8 +220,10 @@ class emf {
 
         // Guard cells (1 below, 2 above)
         // These are required for the Yee solver AND for field interpolation
+        // The moving window shift in the Yee kernel requires 3 upper x guard
+        // cells (see kernel::yee_store())
         bounds_3d<unsigned int> gc;
-        gc.x = {1,2};
+        gc.x = { 1, moving_window ? 3u : 2u };
         gc.y = {1,2};
         gc.z = {1,2};
 
@@ -334,6 +345,17 @@ class emf {
      * @return moving_window const& 
      */
     moving_window const & get_moving_window() const noexcept { return mov_window; }
+
+    /**
+     * @brief Do the moving window shift in the Yee kernel (default)
+     *
+     * Each tile writes its new values shifted left by one cell when the
+     * window moves (see kernel::yee_store()), instead of a separate
+     * grid::tiled3d::x_shift_left() and x guard cell update (false). The
+     * result is the same, bit for bit. Both use the 3 upper x guard cells of
+     * a moving window simulation.
+     */
+    bool yee_shift = true;
 
     /**
      * @brief Updates all guard cells after the field values have been
