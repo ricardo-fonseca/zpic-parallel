@@ -263,7 +263,7 @@ void current::advance() {
     // Apply filtering. Every filter pass ends with copy_to_gc(), which leaves
     // physical edge guard cells untouched, so the image currents at walls
     // are refreshed after each pass
-    filter -> apply( *J, true, [this]{ process_bc( false ); } );
+    filter.apply( *J, true, [this]{ process_bc( false ); } );
 
     // Advance iteration count
     iter++;

@@ -95,12 +95,8 @@ class current {
     /// @brief Moving window information
     moving_window mov_window;
 
-    /**
-     * @brief Digital filter
-     *
-     * @note Owned by this object, use set_filter() to replace it
-     */
-    std::unique_ptr<filter::digital> filter;
+    /// @brief Digital filter (default none)
+    filter::digital filter;
 
     /**
      * @brief Check if boundary condition is a conducting wall
@@ -225,9 +221,6 @@ class current {
         if ( ! parallel.periodic.y ) default_bc.y.lower = default_bc.y.upper = current::bc::none;
         if ( ! parallel.periodic.z ) default_bc.z.lower = default_bc.z.upper = current::bc::none;
         set_bc( default_bc );
-
-        // Disable filtering by default
-        filter = std::make_unique<filter::none>( );
     };
 
     current( const current& ) = delete;
@@ -301,13 +294,12 @@ class current {
     /**
      * @brief Replace the digital filter
      *
-     * @note Stores a copy (via clone()); the caller keeps ownership of
-     *       `new_filter`
+     * @note Stores a copy of `new_filter`
      *
      * @param new_filter    New filter object
      */
     void set_filter( const filter::digital & new_filter ) {
-        filter = new_filter.clone();
+        filter = new_filter;
     }
 
     /**
@@ -315,7 +307,7 @@ class current {
      *
      * @return const filter::digital&
      */
-    const filter::digital & get_filter() const noexcept { return *filter; }
+    const filter::digital & get_filter() const noexcept { return filter; }
 
     /**
      * @brief Get the iteration number

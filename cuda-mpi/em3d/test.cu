@@ -1979,9 +1979,9 @@ struct filter_config {
     em3d::filter::axis dirs;
     unsigned order;
 
-    std::unique_ptr<em3d::filter::digital> make() const {
-        if ( compensated ) return std::make_unique<em3d::filter::compensated>( dirs, order );
-        return std::make_unique<em3d::filter::binomial>( dirs, order );
+    em3d::filter::digital make() const {
+        if ( compensated ) return em3d::filter::compensated( dirs, order );
+        return em3d::filter::binomial( dirs, order );
     }
 
     /// @brief Transfer function for a mode with phase advance θ = k Δ along `axis`
@@ -2037,8 +2037,8 @@ uint64_t test_filter_config( uint3 const pdims, uint3 const tile_dims, uint3 con
     if ( walls ) post_pass = [ &emf ]() { emf.update_gc(); };
 
     auto filter = fc.make();
-    filter -> apply( * emf.E, true, post_pass );
-    filter -> apply( * emf.B, true, post_pass );
+    filter.apply( * emf.E, true, post_pass );
+    filter.apply( * emf.B, true, post_pass );
 
     double factor = 1;
     for( int a = 0; a < 3; a++ ) factor *= fc.transfer( a, mode.k[a] * mode.dx[a] );
