@@ -25,6 +25,7 @@
 #include <functional>
 #include <map>
 #include <filesystem>
+#include <random>
 
 #include "core/gpu.cuh"
 #include "parallel/mpi.hpp"
@@ -6036,6 +6037,197 @@ int test_energy() {
     return test_result( __func__, nconfig );
 }
 
+/**
+ * @brief Tests the moving window shift of E and B in the Yee kernels
+ *        (emf::yee_shift)
+ *
+ * @details Pairs of identical simulations with a moving window (3 upper x
+ *          guard cells), one with the shift in the Yee kernels and one with
+ *          x_shift_left(), are advanced until the window moved ~4 cells,
+ *          starting from random E and B (all values, including guard
+ *          cells). The E and B values (all tile values) are compared:
+ *          1. Fields only: emf::advance( current ) with a fixed random
+ *             current (guard cells updated), and emf::advance() (no
+ *             current). Deterministic, the values must be identical.
+ *          2. Electrons with random velocities (fixed64 deposit), full
+ *             simulation advance: the values must agree to roundoff, since
+ *             the current deposit is not deterministic on the GPU (float
+ *             atomics when several blocks process a tile, particle order).
+ *             With and without the current filter.
+ *          Periodic, pec and pmc y boundaries.
+ */
+int test_window_shift() {
+    test_header( __func__ );
+
+    uint2 const tile_dims = make_uint2( 16, 8 );
+    uint2 const ntiles    = make_uint2( 4, 2 );
+    uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const dx       = make_float2( 0.25f, 0.2f );
+    float2 const box      = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+    float const dt        = 0.95f * em2d::emf::courant( dx );
+    int const niter       = std::ceil( 4.5 * dx.x / dt );
+
+    using ebc = em2d::emf::bc;
+    using cbc = em2d::current::bc;
+    struct y_config { ebc::type e; cbc::type c; char const * name; };
+    y_config const ybcs[] = {
+        { ebc::periodic, cbc::periodic, "periodic y" },
+        { ebc::pec , cbc::pec , "pec y" },
+        { ebc::pmc , cbc::pmc , "pmc y" },
+    };
+
+    // All local tile values (including guard cells) of a grid
+    auto values = []( grid::tiled2d_vec3<float> const & g, std::vector<float> & out ) {
+        uint2 const nt = g.get_local_ntiles();
+        size_t const n = g.tile_vol * nt.x * nt.y;
+        std::vector<float3> h( n );
+        gpu::device::memcpy_tohost( h.data(), g.buffer(), n );
+        for( auto const & v : h ) { out.push_back( v.x ); out.push_back( v.y ); out.push_back( v.z ); }
+    };
+    auto all_values = [&]( em2d::simulation & sim ) {
+        std::vector<float> out;
+        values( * sim.emf.E, out );
+        values( * sim.emf.B, out );
+        return out;
+    };
+    // Random values on all local tile values (including guard cells)
+    auto fill_random = []( grid::tiled2d_vec3<float> & g, std::mt19937 & gen, float const a ) {
+        std::uniform_real_distribution<float> dist( -a, a );
+        uint2 const nt = g.get_local_ntiles();
+        size_t const n = g.tile_vol * nt.x * nt.y;
+        std::vector<float3> h( n );
+        for( auto & v : h ) v = make_float3( dist( gen ), dist( gen ), dist( gen ) );
+        gpu::device::memcpy_todevice( g.buffer(), h.data(), n );
+    };
+
+    // Simulation with a moving window, y boundaries and random fields
+    auto make_sim = [&]( uint2 const partition, y_config const & yb ) {
+        bool const periodic = ( yb.e == ebc::periodic );
+        auto sim = std::make_unique<em2d::simulation>( ntiles, tile_dims, box, dt, partition,
+            axes2{ .x = axis_type::moving_window, .y = periodic ? axis_type::periodic : axis_type::bounded } );
+        if ( ! periodic ) {
+            auto eb = sim -> emf.get_bc(); eb.y.lower = eb.y.upper = yb.e; sim -> emf.set_bc( eb );
+            auto cb = sim -> current.get_bc(); cb.y.lower = cb.y.upper = yb.c; sim -> current.set_bc( cb );
+        }
+        std::mt19937 gen( 4321 + mpi::rank() );
+        fill_random( * sim -> emf.E, gen, 0.5f );
+        fill_random( * sim -> emf.B, gen, 0.5f );
+        sim -> emf.update_gc();
+        return sim;
+    };
+
+    int nconfig = 0;
+
+    // 1. Fields only, identical results
+    for( auto const & yb : ybcs ) {
+        for( int with_j = 0; with_j < 2; with_j++ ) {
+            for_all_partitions( [&]( uint2 const partition ) {
+                if ( ntiles.x < partition.x || ntiles.y < partition.y ) return;
+
+                unsigned gcu[2];
+                std::vector<float> res[2];
+                for( int k = 0; k < 2; k++ ) {
+                    auto sim = make_sim( partition, yb );
+                    sim -> emf.yee_shift = ( k == 0 );
+                    gcu[k] = sim -> emf.E -> gc.x.upper;
+
+                    if ( with_j ) {
+                        // Fixed random current (same in both runs)
+                        std::mt19937 gen( 999 + mpi::rank() );
+                        fill_random( * sim -> current.J, gen, 0.5f );
+                        // Valid guard cells, as after current::advance() (see kernel::yee_store())
+                        sim -> current.J -> copy_to_gc();
+                        for( int i = 0; i < niter; i++ ) sim -> emf.advance( sim -> current );
+                    } else {
+                        for( int i = 0; i < niter; i++ ) sim -> emf.advance();
+                    }
+                    res[k] = all_values( * sim );
+                }
+
+                // == comparison, +0 and -0 are equal (see kernel::yee_store())
+                bool same = ( res[0].size() == res[1].size() );
+                for( size_t i = 0; same && i < res[0].size(); i++ ) same = ( res[0][i] == res[1][i] );
+                int ok = same;
+                MPI_Allreduce( MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD );
+
+                if ( mpi::root() && partition.x == 1 && partition.y == 1 )
+                    printf( "  fields only, %s, %s: %d iterations, upper x gc %u / %u, %s\n",
+                        with_j ? "current" : "no current", yb.name, niter, gcu[0], gcu[1],
+                        ok ? "identical" : "different" );
+
+                CHECK( gcu[0] == 3 && gcu[1] == 3, "upper x guard cells %u / %u (expected 3 / 3)", gcu[0], gcu[1] );
+                CHECK( same, "fields only, %s, %s, partition %u,%u: results differ",
+                    with_j ? "current" : "no current", yb.name, partition.x, partition.y );
+                nconfig++;
+            });
+        }
+    }
+
+    // 2. With particles, results agree to roundoff
+    double const tol = 1e-5;
+    for( auto const & yb : ybcs ) {
+        for( int filter = 0; filter < 2; filter++ ) {
+            for_all_partitions( [&]( uint2 const partition ) {
+                if ( ntiles.x < partition.x || ntiles.y < partition.y ) return;
+
+                uint64_t np[2];
+                std::vector<float> res[2];
+                for( int k = 0; k < 2; k++ ) {
+                    auto sim = make_sim( partition, yb );
+                    sim -> emf.yee_shift = ( k == 0 );
+                    if ( filter ) sim -> current.set_filter( em2d::filter::compensated( em2d::filter::axis::x, 2 ) );
+
+                    em2d::species sp( "electrons", -1.0f, make_uint2( 2, 2 ) );
+                    sp.deposit_type = em2d::species::deposit::fixed64;
+                    if ( yb.e != ebc::periodic ) {
+                        auto sbc = sp.get_bc();
+                        sbc.y.lower = sbc.y.upper = em2d::species::bc::reflecting;
+                        sp.set_bc( sbc );
+                    }
+                    sim -> add_species( sp );
+
+                    set_u( sp.get_particles(), [&]( host_part const & p ) {
+                        uint64_t const h = part_hash( p );
+                        auto U = [&]( int const i ) {
+                            return float( 0.5 * ( 2 * ( ( hash64( h + i ) >> 11 ) * 0x1.0p-53 ) - 1 ) );
+                        };
+                        return make_float3( U(0), U(1), U(2) );
+                    });
+
+                    for( int i = 0; i < niter; i++ ) sim -> advance();
+
+                    res[k] = all_values( * sim );
+                    np[k] = sp.global_np( true );
+                }
+
+                double fmax = 0, dmax = 0;
+                bool const sizes = ( res[0].size() == res[1].size() );
+                for( size_t i = 0; sizes && i < res[0].size(); i++ ) {
+                    fmax = std::max( fmax, (double) std::abs( res[0][i] ) );
+                    dmax = std::max( dmax, (double) std::abs( res[0][i] - res[1][i] ) );
+                }
+                MPI_Allreduce( MPI_IN_PLACE, &fmax, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+                MPI_Allreduce( MPI_IN_PLACE, &dmax, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+                double const rel = ( fmax > 0 ) ? dmax / fmax : dmax;
+
+                if ( mpi::root() && partition.x == 1 && partition.y == 1 )
+                    printf( "  particles, %s, %s: %d iterations, particles %lu / %lu, max. rel. difference %.1e\n",
+                        filter ? "filter" : "no filter", yb.name, niter,
+                        (unsigned long) np[0], (unsigned long) np[1], rel );
+
+                CHECK( sizes && rel < tol, "particles, %s, %s, partition %u,%u: max. rel. difference %g",
+                    filter ? "filter" : "no filter", yb.name, partition.x, partition.y, rel );
+                CHECK( np[0] == np[1], "particles, %s, %s, partition %u,%u: particles %lu / %lu",
+                    filter ? "filter" : "no filter", yb.name, partition.x, partition.y,
+                    (unsigned long) np[0], (unsigned long) np[1] );
+                nconfig++;
+            });
+        }
+    }
+
+    return test_result( __func__, nconfig );
+}
+
 int main( int argc, char *argv[] ) {
 
     // Initialize the MPI environment
@@ -6069,6 +6261,7 @@ int main( int argc, char *argv[] ) {
     errors += test_plasma_osc();
     errors += test_energy();
     errors += test_mov_window_emf();
+    errors += test_window_shift();
     errors += test_mov_window_inj();
     errors += test_cathode_inj();
     errors += test_cathode_push();

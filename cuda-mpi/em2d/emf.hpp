@@ -162,6 +162,14 @@ class emf {
      */
     void move_window( );
 
+    /**
+     * @brief True if the window moves at the end of the next time step and
+     *        the shift is done in the Yee kernels (see yee_shift)
+     */
+    bool yee_shift_due() const {
+        return yee_shift && mov_window.needs_move( ( iter + 1 ) * dt );
+    }
+
     public:
 
     /// @brief Electric field
@@ -181,7 +189,8 @@ class emf {
      * @param parallel          Parallel partition 
      * @param moving_window     (optional) Use a moving window along x,
      *                          defaults to false. Requires non periodic x
-     *                          boundaries (emf::bc::none, the default)
+     *                          boundaries (emf::bc::none, the default), and
+     *                          uses 3 upper x guard cells (see yee_shift)
      */
     emf( uint2 const global_ntiles, uint2 const tile_dims, float2 const box,
         double const dt, mpi::cart2d & parallel, bool const moving_window = false ) : 
@@ -200,8 +209,10 @@ class emf {
 
         // Guard cells (1 below, 2 above)
         // These are required for the Yee solver AND for field interpolation
+        // The moving window shift in the Yee kernels requires 3 upper x
+        // guard cells (see kernel::yee_store())
         bounds_2d<unsigned int> gc;
-        gc.x = {1,2};
+        gc.x = { 1, moving_window ? 3u : 2u };
         gc.y = {1,2};
 
         E = new grid::tiled2d_vec3<float> ( global_ntiles, tile_dims, gc, parallel );
@@ -306,6 +317,17 @@ class emf {
      *
      * @return moving_window const&
      */
+    /**
+     * @brief Do the moving window shift in the Yee kernels (default)
+     *
+     * Each tile writes its new values shifted left by one cell when the
+     * window moves (see kernel::yee_store()), instead of a separate
+     * grid::tiled2d::x_shift_left() and x guard cell update (false). The
+     * result is the same, bit for bit. Both use the 3 upper x guard cells of
+     * a moving window simulation.
+     */
+    bool yee_shift = true;
+
     moving_window const & get_moving_window() const noexcept { return mov_window; }
 
     /**

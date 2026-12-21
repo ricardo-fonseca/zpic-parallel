@@ -95,6 +95,8 @@ struct run_options {
     int min_blocks = -1;
     /// @brief Block size of the fused push / move / deposit kernel (0 - species default)
     int push_block = 0;
+    /// @brief Moving window shift in the Yee kernels (true) or with x_shift_left() (false)
+    bool yee_shift = true;
 
     /// @brief Sets the current deposit options of a species
     void set_deposit( em2d::species & sp ) const {
@@ -290,6 +292,9 @@ void test_lwfa( run_options const & opt ) {
     em2d::simulation sim( ntiles, tile_dims, box, dt, opt.partition,
         { .x = axis_type::moving_window, .y = axis_type::periodic } );
 
+    // Moving window shift implementation
+    sim.emf.yee_shift = opt.yee_shift;
+
     // Current filtering (same as the q3d LWFA test)
     sim.current.set_filter( em2d::filter::compensated( em2d::filter::axis::x, 4 ) );
 
@@ -333,6 +338,7 @@ void test_lwfa( run_options const & opt ) {
         if ( ndump > 0 ) std::cout << "every " << ndump << " iterations\n";
         else std::cout << "none\n";
         std::cout << "Current filter   : x, compensated binomial (4 passes + compensator)\n";
+        std::cout << "Window shift     : " << ( opt.yee_shift ? "in the Yee kernels\n" : "x_shift_left()\n" );
         std::cout << "Laser            : " << laser << '\n';
     }
 
@@ -446,7 +452,7 @@ void test_gc( run_options const & opt ) {
 void cli_help( char * argv0 ) {
     std::cerr << "Usage: " << argv0 << " [-h] [-s] [-t name] [-p px,py] [-g nx,ny] [-T tx,ty]\n";
     std::cerr << "       [-n iter] [-d ndump] [-x splitter] [-m mode] [-c] [-b blocks]\n";
-    std::cerr << "       [-k threads]\n";
+    std::cerr << "       [-k threads] [-w mode]\n";
     std::cerr << '\n';
     std::cerr << "Options:\n";
     std::cerr << "  -h              Display this message and exit\n";
@@ -479,6 +485,9 @@ void cli_help( char * argv0 ) {
     std::cerr << "  -k <threads>    Block size of the fused push / move / deposit kernel:\n";
     std::cerr << "                  256, 384 or 512. Defaults to 512 (fixed64) or 384\n";
     std::cerr << "                  (float), see species::opt_push_block()\n";
+    std::cerr << "  -w <mode>       Moving window shift of E and B (lwfa): 'yee' (default, in\n";
+    std::cerr << "                  the Yee kernels) or 'shift' (x_shift_left() and guard\n";
+    std::cerr << "                  cell update), see emf::yee_shift\n";
     std::cerr << '\n';
     std::cerr << "Available tests: weibel, lwfa, gc\n";
 }
@@ -510,7 +519,7 @@ int main( int argc, char *argv[] ) {
     std::string test = "weibel";
     int silent = 0;
     int c;
-    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:x:m:cb:k:" ) ) != -1 ) {
+    while ( ( c = getopt( argc, argv, "hst:p:g:T:n:d:x:m:cb:k:w:" ) ) != -1 ) {
         bool ok = true;
         switch ( c ) {
         case 't':
@@ -553,6 +562,11 @@ int main( int argc, char *argv[] ) {
         case 'k':
             opt.push_block = std::atoi( optarg );
             ok = opt.push_block == 256 || opt.push_block == 384 || opt.push_block == 512;
+            break;
+        case 'w':
+            if ( std::string( optarg ) == "yee" ) opt.yee_shift = true;
+            else if ( std::string( optarg ) == "shift" ) opt.yee_shift = false;
+            else ok = false;
             break;
         case 's':
             silent = 1;
