@@ -3,6 +3,7 @@
 #include <string>
 #include <memory>
 #include <cmath>
+#include <utility>
 
 #include "parallel/partition.hpp"
 #include "part3d/particles.hpp"
@@ -68,11 +69,18 @@ namespace phasespace {
 }
 
 /**
- * @brief Charged particles class
+ * @brief Charged particles, base class
+ *
+ * @details Holds everything that does not depend on the particle data type:
+ *          the parameters (name, m_q, ppc, density profile, velocity
+ *          distribution, boundary conditions, pusher and deposit types), the
+ *          moving window and the diagnostic counters, together with the
+ *          interface used by the simulation class. The implementation is
+ *          given by species_t<P>, P being the particle data class.
  *
  * @note Port of the em2d species class.
  */
-class species {
+class species_base {
 
 public:
 
@@ -172,15 +180,6 @@ protected:
     /// @brief Iteration
     int iter;
 
-     /// @brief Particle data buffer
-    part3d::particles *particles;
-
-    /// @brief Secondary data buffer to speed up some calculations
-    part3d::particles *tmp;
-
-    /// @brief Particle tile sort aux. data
-    part3d::particle_sort *sort;
-
     /// @brief Initial density profile
     std::unique_ptr<density::profile> density;
 
@@ -193,19 +192,11 @@ protected:
     /// @brief Moving window information
     moving_window mov_window;
 
-    /**
-     * @brief Process (physical) boundary conditions
-     *
-     */
-    void process_bc();
-
-private:
-
     /// @brief Boundary condition (global values)
-    species::bc_type global_bc;
+    species_base::bc_type global_bc;
 
     /// @brief Boundary condition (local rank values)
-    species::bc_type local_bc;
+    species_base::bc_type local_bc;
 
     /// @brief Total species energy on device
     double * d_energy;
@@ -223,9 +214,9 @@ private:
      */
     int3 global_periodic() const {
         return make_int3(
-            global_bc.x.lower == species::bc::periodic,
-            global_bc.y.lower == species::bc::periodic,
-            global_bc.z.lower == species::bc::periodic
+            global_bc.x.lower == species_base::bc::periodic,
+            global_bc.y.lower == species_base::bc::periodic,
+            global_bc.z.lower == species_base::bc::periodic
         );
     }
 
@@ -236,20 +227,20 @@ private:
      *
      * @param test_bc   Global boundary conditions to validate
      */
-    void validate_bc( const species::bc_type & test_bc, const mpi::cart3d & parallel ) const {
+    void validate_bc( const species_base::bc_type & test_bc, const mpi::cart3d & parallel ) const {
 
         bounds<bc::type> const axis_bc[3] = { test_bc.x, test_bc.y, test_bc.z };
         int const par_periodic[3] = { parallel.periodic.x, parallel.periodic.y, parallel.periodic.z };
         char const axis[3] = { 'x', 'y', 'z' };
 
         for( int i = 0; i < 3; i++ ) {
-            if ( axis_bc[i].lower == species::bc::comm || axis_bc[i].upper == species::bc::comm ) {
+            if ( axis_bc[i].lower == species_base::bc::comm || axis_bc[i].upper == species_base::bc::comm ) {
                 util::fatal( "invalid species boundary type, bc::comm is for internal use only");
             }
         }
 
         for( int i = 0; i < 3; i++ ) {
-            if ( (axis_bc[i].lower == species::bc::periodic) || (axis_bc[i].upper == species::bc::periodic) ) {
+            if ( (axis_bc[i].lower == species_base::bc::periodic) || (axis_bc[i].upper == species_base::bc::periodic) ) {
                 if ( axis_bc[i].lower != axis_bc[i].upper ) {
                     util::fatal( std::string("species boundary type mismatch along ") + axis[i] + "."
                                 " When choosing periodic boundaries both lower and upper types"
@@ -258,12 +249,12 @@ private:
             }
 
             // Test against parallel partition (both ways)
-            if ( ! par_periodic[i] && axis_bc[i].lower == species::bc::periodic ) {
+            if ( ! par_periodic[i] && axis_bc[i].lower == species_base::bc::periodic ) {
                 util::fatal( std::string("Periodic ") + axis[i] + " boundaries require a periodic " +
                              axis[i] + " parallel partition." );
             }
 
-            if ( par_periodic[i] && axis_bc[i].lower != species::bc::periodic ) {
+            if ( par_periodic[i] && axis_bc[i].lower != species_base::bc::periodic ) {
                 util::fatal( std::string("Only periodic ") + axis[i] + " boundaries are supported with periodic " +
                              axis[i] + " parallel partitions." );
             }
@@ -271,32 +262,10 @@ private:
 
         // The moving window requires open x boundaries
         if ( mov_window.active() &&
-             ( test_bc.x.lower != species::bc::open || test_bc.x.upper != species::bc::open ) ) {
+             ( test_bc.x.lower != species_base::bc::open || test_bc.x.upper != species_base::bc::open ) ) {
             util::fatal( "With a moving window both x boundaries must be species::bc::open." );
         }
     }
-
-    /**
-     * @brief Update values of local_bc and other objects from global_bc
-     *
-     * @note Assumes global_bc have been validated
-     */
-    void update_bc( const mpi::cart3d & parallel ) {
-        // update local rank boundary conditions
-        local_bc = global_bc;
-        if ( ! parallel.on_edge( coord::cart3d::x, edge::lower ) ) local_bc.x.lower = species::bc::comm;
-        if ( ! parallel.on_edge( coord::cart3d::x, edge::upper ) ) local_bc.x.upper = species::bc::comm;
-        if ( ! parallel.on_edge( coord::cart3d::y, edge::lower ) ) local_bc.y.lower = species::bc::comm;
-        if ( ! parallel.on_edge( coord::cart3d::y, edge::upper ) ) local_bc.y.upper = species::bc::comm;
-        if ( ! parallel.on_edge( coord::cart3d::z, edge::lower ) ) local_bc.z.lower = species::bc::comm;
-        if ( ! parallel.on_edge( coord::cart3d::z, edge::upper ) ) local_bc.z.upper = species::bc::comm;
-
-        // Update particles, tmp and sort objects, if initialized
-        int3 periodic = global_periodic();
-        if ( particles ) particles -> set_periodic( periodic );
-        if ( tmp )  tmp -> set_periodic( periodic );
-        if ( sort ) sort -> update_neighbors( parallel, periodic );
-    };
 
 public:
 
@@ -307,14 +276,14 @@ public:
     const float m_q;
 
     /// @brief Type of particle pusher to use
-    species::pusher push_type;
+    species_base::pusher push_type;
 
     /// @brief Count the number of trajectory segments deposited (see get_nseg())
     bool count_seg;
 
     /// @brief Current accumulation in the move / deposit kernel (defaults to
     /// deposit::fixed64)
-    species::deposit deposit_type;
+    species_base::deposit deposit_type;
 
     /**
      * @brief Maximum number of particles accumulated in shared memory before
@@ -333,7 +302,7 @@ public:
      * @param m_q   Mass over charge ratio
      * @param ppc   Number of particles per cell
      */
-    species( std::string const name, float const m_q, uint3 const ppc ):
+    species_base( std::string const name, float const m_q, uint3 const ppc ):
     ppc(ppc), name(name), m_q(m_q)
     {
 
@@ -351,17 +320,14 @@ public:
         density   = std::make_unique<density::uniform>( 1.0 );
         udist     = std::make_unique<udist::none>();
         // Upon initialization, open boundaries on periodic domains will be replaced
-        global_bc = species::bc_type (species::bc::open);
+        global_bc = species_base::bc_type (species_base::bc::open);
         local_bc  = global_bc;
-        push_type = species::pusher::boris;
-        deposit_type = species::deposit::fixed64;
+        push_type = species_base::pusher::boris;
+        deposit_type = species_base::deposit::fixed64;
         deposit_max_np = deposit_fixed_max_np;
         count_seg  = false;
 
         // Nullify pointers to data structures
-        particles = nullptr;
-        tmp = nullptr;
-        sort = nullptr;
         np_inj = nullptr;
 
         // Invalidate parameters that will be set on initialize
@@ -377,10 +343,10 @@ public:
         d_nseg = nullptr;
     }
 
-    species( const species & ) = delete;
-    species( species && ) = delete;
-    species & operator=( const species & ) = delete;
-    species & operator=( species && ) = delete;
+    species_base( const species_base & ) = delete;
+    species_base( species_base && ) = delete;
+    species_base & operator=( const species_base & ) = delete;
+    species_base & operator=( species_base && ) = delete;
 
     /**
      * @brief Initialize data structures and inject initial particle distribution
@@ -392,25 +358,21 @@ public:
      * @param id                Species unique identifier
      * @param parallel          Parallel configuration
      * @param moving_window     Use a moving window along x (requires
-     *                          species::bc::open x boundaries, the default
+     *                          species_base::bc::open x boundaries, the default
      *                          for non periodic x)
      */
     virtual void initialize( float3 const box_, uint3 const global_ntiles, uint3 const tile_dims,
-    double const dt_, int const id_, mpi::cart3d & parallel, bool const moving_window );
+    double const dt_, int const id_, mpi::cart3d & parallel, bool const moving_window ) = 0;
 
     /**
      * @brief Destroy the Species object
      *
      */
-    virtual ~species() {
+    virtual ~species_base() {
         gpu::device::free( np_inj );
         gpu::device::free( d_energy );
         gpu::device::free( d_nmove );
         gpu::device::free( d_nseg );
-
-        delete( tmp );
-        delete( sort );
-        delete( particles );
     };
 
     /**
@@ -455,7 +417,286 @@ public:
      *
      * @param new_bc
      */
-    virtual void set_bc( species::bc_type new_bc ) {
+    virtual void set_bc( species_base::bc_type new_bc ) = 0;
+
+    /**
+     * @brief Get the current boundary condition types
+     *
+     * @return species_base::bc_type
+     */
+    species_base::bc_type get_bc( ) const noexcept { return global_bc; }
+
+    /**
+     * @brief Get the moving window object
+     *
+     * @return moving_window const&
+     */
+    moving_window const & get_moving_window() const noexcept { return mov_window; }
+
+    /**
+     * @brief Checks if push_move() can track the particles leaving their
+     *        tiles (part3d::tile_exit), so that tile_sort() can skip
+     *        bnd_check()
+     *
+     * @note Not possible with reflecting boundaries: process_bc() changes the
+     *       cell of the reflected particles after the kernel. Uses the global
+     *       boundary conditions, so the result is the same on all nodes.
+     *
+     * @return  `true` if no boundary is species_base::bc::reflecting
+     */
+    bool track_exit() const {
+        auto const refl = []( bc::type const t ) { return t == bc::reflecting; };
+        return ! ( refl( global_bc.x.lower ) || refl( global_bc.x.upper ) ||
+                   refl( global_bc.y.lower ) || refl( global_bc.y.upper ) ||
+                   refl( global_bc.z.lower ) || refl( global_bc.z.upper ) );
+    }
+
+    /**
+     * @brief Free stream particles 1 timestep
+     *
+     * @note Particles are free-streamed (no momentum update), no current is
+     *       deposited. Used mostly for debug purposes.
+     */
+    virtual void advance() = 0;
+
+    /**
+     * @brief Advance particle positions 1 timestep (no momentum update) and
+     *        deposit current
+     *
+     * @param current   Electric current density
+     */
+    virtual void advance( current &current ) = 0;
+
+    /**
+     * @brief Advance particles 1 iteration (including the moving window, if
+     *        used)
+     *
+     * @param emf       EM fields
+     * @param current   Electric current density
+     */
+    virtual void advance( emf const &emf, current &current ) = 0;
+
+    /**
+     * @brief Deposit species charge
+     *
+     * @param charge    Charge density grid
+     */
+    virtual void deposit_charge( grid::tiled3d<float> &charge ) const = 0;
+
+    /**
+     * @brief Save particle data to file
+     *
+     * @warning Collective operation, must be called by all parallel nodes.
+     */
+    virtual void save() const = 0;
+
+    /**
+     * @brief Save charge density for species to file
+     *
+     * @warning Collective operation, must be called by all parallel nodes.
+     */
+    virtual void save_charge() const = 0;
+
+    /**
+     * @brief Save 1D phasespace density to file
+     *
+     * @warning Collective operation, must be called by all parallel nodes.
+     *
+     * @param quant     Phasespace quantity
+     * @param range     Value range
+     * @param size      Number of grid points
+     */
+    virtual void save_phasespace (
+        phasespace::quantity quant, float2 const range, int const size ) const = 0;
+
+    /**
+     * @brief Save 2D phasespace density to file
+     *
+     * @warning Collective operation, must be called by all parallel nodes.
+     *
+     * @param quant0    axis 0 quantity
+     * @param range0    axis 0 value range
+     * @param size0     axis 0 number of points
+     * @param quant1    axis 1 quantity
+     * @param range1    axis 1 value range
+     * @param size1     axis 1 number of points
+     */
+    virtual void save_phasespace (
+        phasespace::quantity quant0, float2 const range0, int const size0,
+        phasespace::quantity quant1, float2 const range1, int const size1 ) const = 0;
+
+    /**
+     * @brief Returns total time centered kinetic energy
+     *
+     * @note The energy is computed during push_move(); the value refers to
+     *       the last push and is not updated by advance( current & )
+     *
+     * @return double
+     */
+    double get_energy() const {
+        double energy;
+        gpu::device::memcpy_tohost( &energy, d_energy, 1 );
+
+        // Normalize and return
+        return energy * q * m_q * dx.x * dx.y * dx.z;
+    }
+
+    /**
+     * @brief Returns total number of particles moved on local node
+     *
+     * @return uint64_t
+     */
+    unsigned long long get_nmove() const {
+        unsigned long long nmove;
+        gpu::device::memcpy_tohost( &nmove, d_nmove, 1 );
+        return nmove;
+    }
+
+    /**
+     * @brief Returns total number of trajectory segments deposited on local node
+     * 
+     * @note Only counted while count_seg is set
+     * 
+     * @return uint64_t
+     */
+    unsigned long long get_nseg() const {
+        unsigned long long nseg;
+        gpu::device::memcpy_tohost( &nseg, d_nseg, 1 );
+        return nseg;
+    }
+
+    /// @brief Gets the number of iterations
+    auto get_iter() const { return iter; }
+
+    /// @brief Reference particle charge
+    float get_q() const { return q; }
+
+    /// @brief Returns the maximum number of particles per tile
+    virtual uint32_t tile_np_max() const = 0;
+
+    /// @brief Returns the (node) local number of particles
+    virtual uint64_t local_np() const = 0;
+
+    /**
+     * @brief Gets global number of particles
+     * @note By default, the correct result is only returned on root node
+     *
+     * @param all           Return result on all parallel nodes (defaults to false)
+     * @return uint64_t     Global number of particles
+     */
+    virtual uint64_t global_np( bool all = false ) = 0;
+};
+
+/**
+ * @brief Charged particles class, templated on the particle data class
+ *
+ * @note All the particle data structures and kernels are templated on the
+ *       particle class P (e.g. part3d::particles), so that species with
+ *       additional particle quantities share the same implementation.
+ *       Instantiated explicitly in species.cu.
+ *
+ * @tparam P    Particle data class
+ */
+template< class P >
+class species_t : public species_base {
+
+protected:
+
+    /// @brief Particle data buffer
+    P *particles;
+
+    /// @brief Secondary data buffer to speed up some calculations
+    P *tmp;
+
+    /// @brief Particle tile sort aux. data
+    part3d::particle_sort *sort;
+
+    /**
+     * @brief Process (physical) boundary conditions
+     *
+     */
+    void process_bc();
+
+private:
+
+    /**
+     * @brief Update values of local_bc and other objects from global_bc
+     *
+     * @note Assumes global_bc have been validated
+     */
+    void update_bc( const mpi::cart3d & parallel ) {
+        // update local rank boundary conditions
+        local_bc = global_bc;
+        if ( ! parallel.on_edge( coord::cart3d::x, edge::lower ) ) local_bc.x.lower = species_base::bc::comm;
+        if ( ! parallel.on_edge( coord::cart3d::x, edge::upper ) ) local_bc.x.upper = species_base::bc::comm;
+        if ( ! parallel.on_edge( coord::cart3d::y, edge::lower ) ) local_bc.y.lower = species_base::bc::comm;
+        if ( ! parallel.on_edge( coord::cart3d::y, edge::upper ) ) local_bc.y.upper = species_base::bc::comm;
+        if ( ! parallel.on_edge( coord::cart3d::z, edge::lower ) ) local_bc.z.lower = species_base::bc::comm;
+        if ( ! parallel.on_edge( coord::cart3d::z, edge::upper ) ) local_bc.z.upper = species_base::bc::comm;
+
+        // Update particles, tmp and sort objects, if initialized
+        int3 periodic = global_periodic();
+        if ( particles ) particles -> set_periodic( periodic );
+        if ( tmp )  tmp -> set_periodic( periodic );
+        if ( sort ) sort -> update_neighbors( parallel, periodic );
+    };
+
+public:
+
+    /// @brief Particle data view type (kernel arguments)
+    using view_type = decltype( std::declval< P & >().view() );
+
+    /**
+     * @brief Construct a new Species object
+     *
+     * @param name  Name for the species object (used for diagnostics)
+     * @param m_q   Mass over charge ratio
+     * @param ppc   Number of particles per cell
+     */
+    species_t( std::string const name, float const m_q, uint3 const ppc ):
+        species_base( name, m_q, ppc ),
+        particles( nullptr ), tmp( nullptr ), sort( nullptr ) {}
+
+    species_t( const species_t & ) = delete;
+    species_t( species_t && ) = delete;
+    species_t & operator=( const species_t & ) = delete;
+    species_t & operator=( species_t && ) = delete;
+
+    /**
+     * @brief Initialize data structures and inject initial particle distribution
+     *
+     * @param box               Global simulation box size
+     * @param global_ntiles     Global number of tiles
+     * @param tile_dims         Individual tile grid size
+     * @param dt                Time step
+     * @param id                Species unique identifier
+     * @param parallel          Parallel configuration
+     * @param moving_window     Use a moving window along x (requires
+     *                          species_base::bc::open x boundaries, the default
+     *                          for non periodic x)
+     */
+    void initialize( float3 const box_, uint3 const global_ntiles, uint3 const tile_dims,
+    double const dt_, int const id_, mpi::cart3d & parallel, bool const moving_window ) override;
+
+    /**
+     * @brief Destroy the Species object
+     *
+     */
+    ~species_t() override {
+        delete( tmp );
+        delete( sort );
+        delete( particles );
+    };
+
+    /**
+     * @brief Sets the boundary condition type
+     *
+     * @note Virtual so that derived classes (e.g. cathode) can restrict the
+     *       allowed boundary conditions
+     *
+     * @param new_bc
+     */
+    void set_bc( species_base::bc_type new_bc ) override {
 
         // Store new values
         global_bc = new_bc;
@@ -467,20 +708,6 @@ public:
             update_bc( parallel );
         }
     }
-
-    /**
-     * @brief Get the current boundary condition types
-     *
-     * @return species::bc_type
-     */
-    species::bc_type get_bc( ) const noexcept { return global_bc; }
-
-    /**
-     * @brief Get the moving window object
-     *
-     * @return moving_window const&
-     */
-    moving_window const & get_moving_window() const noexcept { return mov_window; }
 
     /**
      * @brief Inject particles in the specified range of the simulation
@@ -542,24 +769,6 @@ public:
         grid::tiled3d_vec3<float> & current, int3 const shift = make_int3(0,0,0) );
 
     /**
-     * @brief Checks if push_move() can track the particles leaving their
-     *        tiles (part3d::tile_exit), so that tile_sort() can skip
-     *        bnd_check()
-     *
-     * @note Not possible with reflecting boundaries: process_bc() changes the
-     *       cell of the reflected particles after the kernel. Uses the global
-     *       boundary conditions, so the result is the same on all nodes.
-     *
-     * @return  `true` if no boundary is species::bc::reflecting
-     */
-    bool track_exit() const {
-        auto const refl = []( bc::type const t ) { return t == bc::reflecting; };
-        return ! ( refl( global_bc.x.lower ) || refl( global_bc.x.upper ) ||
-                   refl( global_bc.y.lower ) || refl( global_bc.y.upper ) ||
-                   refl( global_bc.z.lower ) || refl( global_bc.z.upper ) );
-    }
-
-    /**
      * @brief Move particles (advance positions) and deposit current
      *
      * @param current   Electric current density
@@ -580,7 +789,7 @@ public:
      *       Used mostly for debug purposes.
      *
      */
-    virtual void advance() {
+    void advance() override {
 
         // Advance positions
         move();
@@ -605,7 +814,7 @@ public:
      *
      * @param current   Electric current density
      */
-    virtual void advance( current &current ) {
+    void advance( current &current ) override {
 
         // Advance positions and deposit current
         move( * current.J );
@@ -640,7 +849,7 @@ public:
     * @param emf       EM fields
     * @param current   Electric current density
     */
-    virtual void advance( emf const &emf, current &current ){
+    void advance( emf const &emf, current &current ) override {
 
         if ( mov_window.needs_move( (iter+1) * dt ) ) {
             // Advance momenta, advance positions, deposit current and shift
@@ -695,7 +904,7 @@ public:
      *
      * @param charge    Charge density grid
      */
-    void deposit_charge( grid::tiled3d<float> &charge ) const;
+    void deposit_charge( grid::tiled3d<float> &charge ) const override;
 
     /**
      * @brief Deposit 1D phasespace density (local particles only)
@@ -760,7 +969,7 @@ public:
      *
      * @warning Collective operation, must be called by all parallel nodes.
      */
-    void save() const;
+    void save() const override;
 
     /**
      * @brief Save charge density for species to file
@@ -769,7 +978,7 @@ public:
      *
      * @warning Collective operation, must be called by all parallel nodes.
      */
-    void save_charge() const;
+    void save_charge() const override;
 
     /**
      * @brief Save 1D phasespace density to file
@@ -785,7 +994,7 @@ public:
      * @param size      Number of grid points
      */
     void save_phasespace (
-        phasespace::quantity quant, float2 const range, int const size ) const;
+        phasespace::quantity quant, float2 const range, int const size ) const override;
 
     /**
      * @brief Save 2D phasespace density to file
@@ -806,59 +1015,13 @@ public:
      */
     void save_phasespace (
         phasespace::quantity quant0, float2 const range0, int const size0,
-        phasespace::quantity quant1, float2 const range1, int const size1 ) const;
-
-    /**
-     * @brief Returns total time centered kinetic energy
-     *
-     * @note The energy is computed during push_move(); the value refers to
-     *       the last push and is not updated by advance( current & )
-     *
-     * @return double
-     */
-    double get_energy() const {
-        double energy;
-        gpu::device::memcpy_tohost( &energy, d_energy, 1 );
-
-        // Normalize and return
-        return energy * q * m_q * dx.x * dx.y * dx.z;
-    }
-
-    /**
-     * @brief Returns total number of particles moved on local node
-     *
-     * @return uint64_t
-     */
-    unsigned long long get_nmove() const {
-        unsigned long long nmove;
-        gpu::device::memcpy_tohost( &nmove, d_nmove, 1 );
-        return nmove;
-    }
-
-    /**
-     * @brief Returns total number of trajectory segments deposited on local node
-     * 
-     * @note Only counted while count_seg is set
-     * 
-     * @return uint64_t
-     */
-    unsigned long long get_nseg() const {
-        unsigned long long nseg;
-        gpu::device::memcpy_tohost( &nseg, d_nseg, 1 );
-        return nseg;
-    }
-
-    /// @brief Gets the number of iterations
-    auto get_iter() const { return iter; }
-
-    /// @brief Reference particle charge
-    float get_q() const { return q; }
+        phasespace::quantity quant1, float2 const range1, int const size1 ) const override;
 
     /// @brief Returns the maximum number of particles per tile
-    uint32_t tile_np_max() const { return particles -> tile_np_max(); }
+    uint32_t tile_np_max() const override { return particles -> tile_np_max(); }
 
     /// @brief Returns the (node) local number of particles
-    uint64_t local_np() const { return particles -> local_np(); }
+    uint64_t local_np() const override { return particles -> local_np(); }
 
     /**
      * @brief Gets global number of particles
@@ -867,14 +1030,19 @@ public:
      * @param all           Return result on all parallel nodes (defaults to false)
      * @return uint64_t     Global number of particles
      */
-    uint64_t global_np( bool all = false ) {
+    uint64_t global_np( bool all = false ) override {
         return particles -> global_np( all );
     }
 
     /**
      * @brief Access to the particle data (e.g. for tests)
      */
-    part3d::particles & get_particles() const { return * particles; }
+    P & get_particles() const { return * particles; }
 };
+
+/**
+ * @brief Charged particles class (uniform reference particle charge)
+ */
+using species = species_t< part3d::particles >;
 
 } // namespace em3d

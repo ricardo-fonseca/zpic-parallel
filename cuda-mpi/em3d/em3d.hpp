@@ -141,8 +141,8 @@ class simulation {
     /// @brief Electric current density
     em3d::current current;
 
-    /// @brief Vector of particle species
-    std::vector <em3d::species*> species;
+    /// @brief Vector of particle species (any particle data type)
+    std::vector <em3d::species_base*> species;
 
     /**
      * @brief Construct a new simulation object
@@ -187,7 +187,7 @@ class simulation {
      *
      * @param s     Particle species
      */
-    void add_species( em3d::species & s ) {
+    void add_species( em3d::species_base & s ) {
         species.push_back( &s );
         s.initialize( box, global_ntiles, tile_dims, dt, species.size(), parallel,
             axes.x == axis_type::moving_window );
@@ -197,15 +197,15 @@ class simulation {
      * @brief Gets a pointer to a specific species object
      *
      * @param name                species name
-     * @return species* (nullptr if not found)
+     * @return species_base* (nullptr if not found)
      */
-    em3d::species * get_species( const std::string & name ) {
+    em3d::species_base * get_species( const std::string & name ) {
         auto it = std::find_if( species.begin(), species.end(),
             [&name]( const auto & s ) { return s->name == name; } );
         return ( it != species.end() ) ? *it : nullptr;
     }
 
-    const em3d::species * get_species( const std::string & name ) const {
+    const em3d::species_base * get_species( const std::string & name ) const {
         auto it = std::find_if( species.begin(), species.end(),
             [&name]( const auto & s ) { return s->name == name; } );
         return ( it != species.end() ) ? *it : nullptr;
@@ -265,14 +265,14 @@ class simulation {
                 }
 
                 // Get required species bc
-                em3d::species::bc::type sp_req;
+                em3d::species_base::bc::type sp_req;
                 switch( j ) {
                 case em3d::current::bc::none:
                 case em3d::current::bc::pec_absorbing:
-                    sp_req = em3d::species::bc::open; break;
+                    sp_req = em3d::species_base::bc::open; break;
                 case em3d::current::bc::pec:
                 case em3d::current::bc::pmc:
-                    sp_req = em3d::species::bc::reflecting; break;
+                    sp_req = em3d::species_base::bc::reflecting; break;
                 default:
                     continue;   // periodic
                 }
@@ -281,8 +281,8 @@ class simulation {
                     auto const s = sp -> get_bc()[ dir ][ pos ];
                     if ( s != sp_req ) {
                         util::fatal( "species " + sp -> name + ": the " + loc + " edge is " +
-                            em3d::species::bc::name( s ) + ", but the current boundary (" +
-                            em3d::current::bc::name( j ) + ") requires " + em3d::species::bc::name( sp_req ) );
+                            em3d::species_base::bc::name( s ) + ", but the current boundary (" +
+                            em3d::current::bc::name( j ) + ") requires " + em3d::species_base::bc::name( sp_req ) );
                     }
                 }
             }
