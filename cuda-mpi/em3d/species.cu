@@ -136,6 +136,14 @@ void species_t<P>::initialize( float3 const box_, uint3 const global_ntiles, uin
     // Moving window along x (before validating the boundary conditions)
     if ( moving_window ) {
         if ( parallel.periodic.x ) util::fatal( "species: the moving window requires non periodic x boundaries" );
+
+        // Particles injected by the moving window are always at rest. Setting
+        // their momentum is not enough: plasma flowing in through the upper x
+        // edge between window moves would be missing
+        if ( ! udist -> at_rest() ) {
+            util::fatal( "species " + name + ": a temperature or fluid velocity cannot be used with a moving window,"
+                " particles must be initially at rest (udist::none)" );
+        }
         mov_window.init( dx.x );
     }
 

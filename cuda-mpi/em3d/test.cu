@@ -3686,6 +3686,12 @@ struct host_profile {
     }
 };
 
+/// @brief Constant parameters function for udist::relmax_custom
+struct test_relmax_const {
+    double T, beta;
+    __host__ __device__ em3d::udist::relmax_param operator()( double3 const ) const { return { T, beta }; }
+};
+
 /**
  * @brief Tests density profile injection (counts, positions and particle
  *        order), the udist distributions, and the partition independence of
@@ -3823,6 +3829,18 @@ int test_inject() {
         });
     }
 
+    // Only distributions with all particles at rest can be used with a moving window
+    {
+        float3 const u0 = make_float3( 0, 0, 0 ), u1 = make_float3( 0.1, 0.1, 0.1 );
+        using namespace em3d::udist;
+        CHECK( none().at_rest() && cold( u0 ).at_rest(), "udist::none / udist::cold( 0 ) must be at rest" );
+        CHECK( none().clone() -> at_rest(), "clone of udist::none must be at rest" );
+        CHECK( ! cold( make_float3( 0.1, 0, 0 ) ).at_rest() && ! cold( make_float3( 0, 0.1, 0 ) ).at_rest() &&
+               ! cold( make_float3( 0, 0, 0.1 ) ).at_rest(), "udist::cold with a fluid velocity is not at rest" );
+        CHECK( ! thermal( u1 ).at_rest() && ! thermal_corr( u1, u0 ).at_rest() && ! relmax( 0.1 ).at_rest() &&
+               ! relmax_custom( test_relmax_const{ 0.1, 0 } ).at_rest(), "thermal distributions are not at rest" );
+    }
+
     // Velocity distributions (full uniform injection)
     {
         uint64_t ref_th = 0;
@@ -3929,6 +3947,27 @@ int test_inject() {
 }
 
 /**
+ * @brief Initializes a species with the given momentum distribution
+ *
+ * @note  Species only allow particles initially at rest with a moving window.
+ *        Some tests use a thermal plasma to exercise the moving window code
+ *        (the particles injected by the window are at rest), so in this case
+ *        the momenta are set after the initialization. The momenta are the
+ *        same as when using set_udist().
+ */
+template< class S >
+void initialize_udist( S & s, em3d::udist::type const & d, float3 const box, uint3 const ntiles, uint3 const tile_dims,
+    double const dt, int const id, mpi::cart3d & parallel, bool const mov_window )
+{
+    if ( ! mov_window ) s.set_udist( d );
+    s.initialize( box, ntiles, tile_dims, dt, id, parallel, mov_window );
+    if ( mov_window ) {
+        uint3 const gdims = ntiles * tile_dims;
+        d.set( s.get_particles(), make_float3( box.x / gdims.x, box.y / gdims.y, box.z / gdims.z ), make_float3( 0, 0, 0 ), id );
+    }
+}
+
+/**
  * @brief Test parameters function for udist::relmax_custom, T in [0.01,1] and
  *        |beta| <= 0.9, both changing along all directions
  */
@@ -3937,12 +3976,6 @@ struct test_relmax_profile {
         double const s = 0.5 + 0.5 * sin( 0.7 * x.x + 1.1 * x.y - 0.9 * x.z );
         return { 0.01 + 0.99 * s * s, 0.9 * cos( 1.3 * x.x - 0.8 * x.y + 0.6 * x.z ) };
     }
-};
-
-/// @brief Constant parameters function for udist::relmax_custom
-struct test_relmax_const {
-    double T, beta;
-    __host__ __device__ em3d::udist::relmax_param operator()( double3 const ) const { return { T, beta }; }
 };
 
 /**
@@ -4606,23 +4639,21 @@ void test_species_config( uint3 const pdims, uint3 const tile_dims, uint3 const 
 
     S elec( "electrons", -1.0, make_uint3( 1, 2, 1 ) );
     if constexpr ( has_q ) elec.set_density( em3d::density::custom( 1.0f, test_lin_profile{ box.x, box.y } ) );
-    if ( c.mov_window ) {
-        elec.set_udist( em3d::udist::thermal( make_float3( 0.05, 0.05, 0.05 ), make_float3( -0.1, 0.05, 0.05 ) ) );
-    } else {
-        elec.set_udist( em3d::udist::thermal( make_float3( 0.3, 0.25, 0.35 ), make_float3( 0.1, -0.05, 0.08 ) ) );
-    }
+    em3d::udist::thermal const elec_u = c.mov_window ?
+        em3d::udist::thermal( make_float3( 0.05, 0.05, 0.05 ), make_float3( -0.1, 0.05, 0.05 ) ) :
+        em3d::udist::thermal( make_float3( 0.3, 0.25, 0.35 ), make_float3( 0.1, -0.05, 0.08 ) );
     elec.set_bc( sb );
     elec.deposit_type = c.deposit;
     if ( c.deposit_max_np > 0 ) elec.deposit_max_np = c.deposit_max_np;
-    elec.initialize( box, ntiles, tile_dims, dt, 0, parallel, c.mov_window );
+    initialize_udist( elec, elec_u, box, ntiles, tile_dims, dt, 0, parallel, c.mov_window );
 
     S ions( "ions", 4.0, make_uint3( 1, 2, 1 ) );
     if constexpr ( has_q ) ions.set_density( em3d::density::custom( 1.0f, test_lin_profile{ box.x, box.y } ) );
-    ions.set_udist( em3d::udist::thermal( make_float3( 0.1, 0.1, 0.1 ) ) );
     ions.set_bc( sb );
     ions.deposit_type = c.deposit;
     if ( c.deposit_max_np > 0 ) ions.deposit_max_np = c.deposit_max_np;
-    ions.initialize( box, ntiles, tile_dims, dt, 1, parallel, c.mov_window );
+    initialize_udist( ions, em3d::udist::thermal( make_float3( 0.1, 0.1, 0.1 ) ),
+        box, ntiles, tile_dims, dt, 1, parallel, c.mov_window );
 
     // Charge grid
     bounds_3d<unsigned int> const gc( bounds<unsigned int>( 0, 1 ), bounds<unsigned int>( 0, 1 ), bounds<unsigned int>( 0, 1 ) );
@@ -4933,20 +4964,20 @@ equiv_result run_equiv( uint3 const pdims, uint3 const tile_dims, uint3 const gd
 
     // Electrons drift with respect to the ions, so that fields grow
     S elec( "electrons", -1.0, make_uint3( 1, 1, 1 ) );
-    elec.set_udist( em3d::udist::thermal( make_float3( 0.05, 0.05, 0.05 ), make_float3( -0.1, 0.05, 0.05 ) ) );
     elec.set_bc( sb );
     elec.push_type = push;
     elec.deposit_type = c.deposit;
     if ( c.deposit_max_np > 0 ) elec.deposit_max_np = c.deposit_max_np;
-    elec.initialize( box, ntiles, tile_dims, dt, 0, parallel, c.mov_window );
+    initialize_udist( elec, em3d::udist::thermal( make_float3( 0.05, 0.05, 0.05 ), make_float3( -0.1, 0.05, 0.05 ) ),
+        box, ntiles, tile_dims, dt, 0, parallel, c.mov_window );
 
     S ions( "ions", 4.0, make_uint3( 1, 1, 1 ) );
-    ions.set_udist( em3d::udist::thermal( make_float3( 0.1, 0.1, 0.1 ) ) );
     ions.set_bc( sb );
     ions.push_type = push;
     ions.deposit_type = c.deposit;
     if ( c.deposit_max_np > 0 ) ions.deposit_max_np = c.deposit_max_np;
-    ions.initialize( box, ntiles, tile_dims, dt, 1, parallel, c.mov_window );
+    initialize_udist( ions, em3d::udist::thermal( make_float3( 0.1, 0.1, 0.1 ) ),
+        box, ntiles, tile_dims, dt, 1, parallel, c.mov_window );
 
     double energy = 0;
     int const niter = c.mov_window ? 24 : 10;
@@ -6265,8 +6296,8 @@ struct diag_setup {
         s( has_q ? "electrons_q" : "electrons", -1.0f, make_uint3( 2, 1, 2 ) )
     {
         if constexpr ( has_q ) s.set_density( em3d::density::custom( 1.0f, test_lin_profile{ box.x, box.y } ) );
-        s.set_udist( em3d::udist::thermal( make_float3( 0.1, 0.2, 0.15 ), make_float3( -0.05, 0.1, 0.02 ) ) );
-        s.initialize( box, ntiles, tile_dims, dt, 0, parallel, true );
+        initialize_udist( s, em3d::udist::thermal( make_float3( 0.1, 0.2, 0.15 ), make_float3( -0.05, 0.1, 0.02 ) ),
+            box, ntiles, tile_dims, dt, 0, parallel, true );
         for( int i = 0; i < niter; i++ ) {
             cur.zero();
             s.advance( emf, cur );

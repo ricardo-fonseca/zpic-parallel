@@ -362,7 +362,8 @@ public:
      * @param parallel          Parallel configuration
      * @param moving_window     Use a moving window along x (requires
      *                          species_base::bc::open x boundaries, the default
-     *                          for non periodic x)
+     *                          for non periodic x, and particles initially at
+     *                          rest, i.e. no temperature or fluid velocity)
      */
     virtual void initialize( float3 const box_, uint3 const global_ntiles, uint3 const tile_dims,
     double const dt_, int const id_, mpi::cart3d & parallel, bool const moving_window ) = 0;
@@ -676,7 +677,8 @@ public:
      * @param parallel          Parallel configuration
      * @param moving_window     Use a moving window along x (requires
      *                          species_base::bc::open x boundaries, the default
-     *                          for non periodic x)
+     *                          for non periodic x, and particles initially at
+     *                          rest, i.e. no temperature or fluid velocity)
      */
     void initialize( float3 const box_, uint3 const global_ntiles, uint3 const tile_dims,
     double const dt_, int const id_, mpi::cart3d & parallel, bool const moving_window ) override;

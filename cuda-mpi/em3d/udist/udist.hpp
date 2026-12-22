@@ -28,6 +28,15 @@ namespace udist {
          */
         virtual void set( part3d::particles & part, float3 const dx, float3 const ref, unsigned int seed ) const = 0;
         virtual void set( part3d_q::particles & part, float3 const dx, float3 const ref, unsigned int seed ) const = 0;
+
+        /**
+         * @brief Checks if the distribution sets all particles at rest (u = 0)
+         *
+         * @note Used to prevent other distributions with a moving window, see
+         *       species_t::initialize()
+         */
+        virtual bool at_rest() const { return false; }
+
         virtual ~type() = default;
     };
     
@@ -40,6 +49,7 @@ namespace udist {
         std::unique_ptr<type> clone() const override { 
             return std::make_unique<none>();
         };
+        bool at_rest() const override { return true; }
         void set( part3d::particles & part, float3 const dx, float3 const ref, unsigned int seed ) const override ;
         void set( part3d_q::particles & part, float3 const dx, float3 const ref, unsigned int seed ) const override ;
     };
@@ -55,6 +65,7 @@ namespace udist {
         std::unique_ptr<type> clone() const override { 
             return std::make_unique<cold>(ufl);
         };
+        bool at_rest() const override { return ufl.x == 0 && ufl.y == 0 && ufl.z == 0; }
         void set( part3d::particles & part, float3 const dx, float3 const ref, unsigned int seed ) const override ;
         void set( part3d_q::particles & part, float3 const dx, float3 const ref, unsigned int seed ) const override ;
     };
