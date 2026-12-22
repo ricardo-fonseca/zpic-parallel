@@ -2742,6 +2742,326 @@ int test_gaussian() {
 }
 
 /**
+ * @brief Test function for field::electric / field::magnetic, with a
+ *        different dependence on x, y and z for each component
+ */
+struct test_field_func {
+    double amp, phase;
+
+    __host__ __device__ double3 operator()( double3 const p ) const {
+        return make_double3(
+            amp * ( 0.3 + sin( 1.1 * p.x + 0.7 * p.y - 0.4 * p.z + phase ) ),
+            amp * ( 0.1 - sin( 0.6 * p.x - 1.3 * p.y + 0.9 * p.z + phase ) ),
+            amp * ( 0.2 + cos( 0.8 * p.x + 0.5 * p.y + 1.4 * p.z + phase ) )
+        );
+    }
+};
+
+/**
+ * @brief E or B field of a cavity mode (see yee_standing) at a given time, as
+ *        a function of the position
+ */
+struct test_field_mode {
+    double3 amp, k, phi;
+    bool electric;
+
+    test_field_mode( yee_standing const & m, bool const electric, double const t ) :
+        k( make_double3( m.k[0], m.k[1], m.k[2] ) ), phi( make_double3( m.phi[0], m.phi[1], m.phi[2] ) ),
+        electric( electric )
+    {
+        double const * const a = electric ? m.E0 : m.B0;
+        double const f = electric ? std::cos( m.w * t ) : std::sin( m.w * t );
+        amp = make_double3( a[0] * f, a[1] * f, a[2] * f );
+    }
+
+    __host__ __device__ double3 operator()( double3 const p ) const {
+        double const ax = k.x * p.x + phi.x, ay = k.y * p.y + phi.y, az = k.z * p.z + phi.z;
+        double const cx = cos( ax ), cy = cos( ay ), cz = cos( az );
+        double const sx = sin( ax ), sy = sin( ay ), sz = sin( az );
+        if ( electric ) return make_double3( amp.x * cx * sy * sz, amp.y * sx * cy * sz, amp.z * sx * sy * cz );
+        return make_double3( amp.x * sx * cy * cz, amp.y * cx * sy * cz, amp.z * cx * cy * sz );
+    }
+};
+
+/**
+ * @brief Function that is only finite inside a box (NaN outside)
+ */
+struct test_field_inside {
+    double3 box;
+
+    __host__ __device__ double3 operator()( double3 const p ) const {
+        double const v = sqrt( p.x ) + sqrt( box.x - p.x ) + sqrt( p.y ) + sqrt( box.y - p.y ) +
+                         sqrt( p.z ) + sqrt( box.z - p.z );
+        return make_double3( v, v, v );
+    }
+};
+
+/**
+ * @brief Tests field::electric and field::magnetic
+ *
+ * @details For several boundary conditions, tile sizes, and all partitions:
+ *          - Values: starting from non zero fields, adds E and then B, and
+ *            compares all values, including all guard cells, with a host
+ *            calculation. Adding E must not change B and vice versa, and the
+ *            fields must be bit-identical for all partitions and tile sizes.
+ *          - Cavity mode: E and B are set from the exact mode at t > 0 (both
+ *            non zero), and compared with the exact solution after 20
+ *            iterations.
+ *          Also checks that:
+ *          - uniform E and B fields with open boundaries do not change when
+ *            advancing the fields (this requires the guard cells);
+ *          - with a moving window the position includes the window motion;
+ *          - the function is not evaluated outside periodic and conducting
+ *            boundaries (a function that is not finite there can be used).
+ */
+int test_field() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    using bc = em3d::emf::bc;
+    uint3   const gdims = make_uint3( 36, 24, 24 );
+    double3 const box   = double3{ 3.6, 2.0, 1.8 };
+    float3  const fbox  = make_float3( box.x, box.y, box.z );
+    float3  const dx    = make_float3( fbox.x / gdims.x, fbox.y / gdims.y, fbox.z / gdims.z );
+    double  const dt    = 0.95 * em3d::emf::courant( dx );
+    uint3   const tiles[] = { make_uint3( 4, 4, 3 ), make_uint3( 6, 3, 4 ) };
+
+    auto make_bc = []( bc::type xl, bc::type xu, bc::type yl, bc::type yu, bc::type zl, bc::type zu ) {
+        em3d::emf::bc_type b;
+        b.x.lower = xl; b.x.upper = xu;
+        b.y.lower = yl; b.y.upper = yu;
+        b.z.lower = zl; b.z.upper = zu;
+        return b;
+    };
+
+    struct { char const * name; em3d::emf::bc_type bc; } const configs[] = {
+        { "periodic",                     make_bc( bc::periodic, bc::periodic, bc::periodic, bc::periodic, bc::periodic, bc::periodic ) },
+        { "open",                         make_bc( bc::none, bc::none, bc::none, bc::none, bc::none, bc::none ) },
+        { "pec",                          make_bc( bc::pec, bc::pec, bc::pec, bc::pec, bc::pec, bc::pec ) },
+        { "pmc",                          make_bc( bc::pmc, bc::pmc, bc::pmc, bc::pmc, bc::pmc, bc::pmc ) },
+        { "x pec/pmc, y pmc/pec, z per",  make_bc( bc::pec, bc::pmc, bc::pmc, bc::pec, bc::periodic, bc::periodic ) },
+        { "x open, y pec/pmc, z per",     make_bc( bc::none, bc::none, bc::pec, bc::pmc, bc::periodic, bc::periodic ) },
+        { "x per, y open/pmc, z pec/open", make_bc( bc::periodic, bc::periodic, bc::none, bc::pmc, bc::pec, bc::none ) },
+    };
+
+    // Host value of component c of f at the Yee position of cell (i,j,k)
+    auto host_value = [&]( auto const & f, bool const electric, int const c, int const i, int const j, int const k, double const x0 = 0 ) {
+        double const own = electric ? 0.5 : 0.0, other = electric ? 0.0 : 0.5;
+        double3 const v = f( make_double3(
+            x0 + ( i + ( c == 0 ? own : other ) ) * dx.x,
+                 ( j + ( c == 1 ? own : other ) ) * dx.y,
+                 ( k + ( c == 2 ? own : other ) ) * dx.z ) );
+        return ( c == 0 ) ? v.x : ( ( c == 1 ) ? v.y : v.z );
+    };
+
+    // All values, including guard cells
+    auto get_all = []( grid::tiled3d_vec3<float> & g ) {
+        std::vector<float3> v;
+        visit_all( g, [&]( float3 const & val, int, int, int, bool ) { v.push_back( val ); } );
+        return v;
+    };
+    auto same = []( std::vector<float3> const & a, std::vector<float3> const & b ) {
+        return a.size() == b.size() && std::memcmp( a.data(), b.data(), a.size() * sizeof( float3 ) ) == 0;
+    };
+
+    // Checksum of the values inside the tiles, does not depend on the partition
+    auto checksum = [&]( em3d::emf & emf, MPI_Comm comm ) {
+        uint64_t cs = 0;
+        for( int q = 0; q < 2; q++ ) {
+            visit_all( q == 0 ? * emf.E : * emf.B, [&]( float3 const & val, int gi, int gj, int gk, bool inner ) {
+                if ( ! inner ) return;
+                uint64_t const gidx = ( static_cast<uint64_t>( gk ) * gdims.y + gj ) * gdims.x + gi;
+                uint32_t bits[3]; std::memcpy( bits, &val, sizeof( bits ) );
+                for( int c = 0; c < 3; c++ ) cs ^= hash64( hash64( gidx * 8 + 3 * q + c ) ^ bits[c] );
+            });
+        }
+        MPI_Allreduce( MPI_IN_PLACE, &cs, 1, MPI_UINT64_T, MPI_BXOR, comm );
+        return cs;
+    };
+
+    auto comm_max = []( double v, MPI_Comm comm ) {
+        MPI_Allreduce( MPI_IN_PLACE, &v, 1, MPI_DOUBLE, MPI_MAX, comm );
+        return v;
+    };
+
+    test_field_func const E0{ 0.5, 0.3 }, B0{ 0.7, 1.9 }, fE{ 1.3, -0.8 }, fB{ 0.9, 2.6 };
+
+    // Values and cavity modes
+    for( auto const & c : configs ) {
+        em3d::emf::bc::type const lo[3] = { c.bc.x.lower, c.bc.y.lower, c.bc.z.lower };
+        em3d::emf::bc::type const up[3] = { c.bc.x.upper, c.bc.y.upper, c.bc.z.upper };
+        int const gd[3] = { (int) gdims.x, (int) gdims.y, (int) gdims.z };
+        int3 const periodic = make_int3( lo[0] == bc::periodic, lo[1] == bc::periodic, lo[2] == bc::periodic );
+        bool const open = lo[0] == bc::none || lo[1] == bc::none || lo[2] == bc::none ||
+                          up[0] == bc::none || up[1] == bc::none || up[2] == bc::none;
+
+        // Checks if the value on a cell is set directly (inside the box, open
+        // boundary guard cells and upper pmc wall nodes). All other guard cells
+        // are images / copies.
+        auto direct = [&]( int const i, int const j, int const k ) {
+            int const g[3] = { i, j, k };
+            for( int a = 0; a < 3; a++ ) {
+                if ( g[a] < 0 && lo[a] != bc::none ) return false;
+                if ( g[a] >= gd[a] && up[a] != bc::none && ! ( g[a] == gd[a] && up[a] == bc::pmc ) ) return false;
+            }
+            return true;
+        };
+
+        uint64_t ref = 0;
+        bool have_ref = false;
+        double max_err = 0, max_mode = 0;
+        int n = 0;
+
+        for_all_partitions( [&]( uint3 const dims ) {
+            for( auto const & td : tiles ) {
+                if ( gdims.x / td.x < dims.x || gdims.y / td.y < dims.y || gdims.z / td.z < dims.z ) continue;
+                mpi::cart3d parallel( dims, periodic );
+                uint3 const ntiles = gdims / td;
+
+                // Values
+                {
+                    em3d::emf emf( ntiles, td, fbox, dt, parallel ), expected( ntiles, td, fbox, dt, parallel );
+                    emf.set_bc( c.bc );
+                    expected.set_bc( c.bc );
+
+                    auto fill = [&]( em3d::emf & e, bool const added ) {
+                        fill_all( * e.E, [&]( int q, int i, int j, int k, bool ) -> float {
+                            if ( ! direct( i, j, k ) ) return 1e30f;
+                            float const v = host_value( E0, true, q, i, j, k );
+                            return added ? v + host_value( fE, true, q, i, j, k ) : v;
+                        } );
+                        fill_all( * e.B, [&]( int q, int i, int j, int k, bool ) -> float {
+                            if ( ! direct( i, j, k ) ) return 1e30f;
+                            float const v = host_value( B0, false, q, i, j, k );
+                            return added ? v + host_value( fB, false, q, i, j, k ) : v;
+                        } );
+                        e.update_gc();
+                    };
+                    fill( emf, false );
+                    fill( expected, true );
+
+                    auto const B_before = get_all( * emf.B );
+                    em3d::field::electric( fE ).add( emf );
+                    CHECK( same( B_before, get_all( * emf.B ) ), "%s: field::electric changed B", c.name );
+
+                    auto const E_before = get_all( * emf.E );
+                    em3d::field::magnetic( fB ).add( emf );
+                    CHECK( same( E_before, get_all( * emf.E ) ), "%s: field::magnetic changed E", c.name );
+
+                    // The function is evaluated in double precision, so (almost)
+                    // all values must be identical
+                    double err[2] = { 0, 0 };
+                    long ndiff = 0, ntotal = 0;
+                    for( int q = 0; q < 2; q++ ) {
+                        auto const a = get_all( q == 0 ? * emf.E      : * emf.B      );
+                        auto const b = get_all( q == 0 ? * expected.E : * expected.B );
+                        for( size_t i = 0; i < a.size(); i++ ) {
+                            double const e = std::max( { std::abs( double( a[i].x ) - b[i].x ),
+                                std::abs( double( a[i].y ) - b[i].y ), std::abs( double( a[i].z ) - b[i].z ) } );
+                            if ( ! ( e <= err[q] ) ) err[q] = std::isfinite( e ) ? e : 1e30;
+                            if ( e != 0 ) ndiff++;
+                            ntotal++;
+                        }
+                        err[q] = comm_max( err[q], parallel.get_comm() );
+                        CHECK( err[q] < 5e-7, "%s: %s max. error %g (pdims %u,%u,%u tile %u,%u,%u)", c.name,
+                            q == 0 ? "E" : "B", err[q], dims.x, dims.y, dims.z, td.x, td.y, td.z );
+                        max_err = std::max( max_err, err[q] );
+                    }
+
+                    CHECK( ndiff <= ntotal / 1000, "%s: %ld of %ld values are not identical", c.name, ndiff, ntotal );
+
+                    uint64_t const cs = checksum( emf, parallel.get_comm() );
+                    if ( ! have_ref ) { ref = cs; have_ref = true; }
+                    CHECK( cs == ref, "%s: fields not bit-identical to the first configuration (pdims %u,%u,%u tile %u,%u,%u)",
+                        c.name, dims.x, dims.y, dims.z, td.x, td.y, td.z );
+                }
+
+                // Cavity mode
+                if ( ! open ) {
+                    em3d::emf emf( ntiles, td, fbox, dt, parallel );
+                    emf.set_bc( c.bc );
+
+                    yee_standing const mode( make_int3( 1, 2, 1 ), c.bc, box, gdims, dt, double3{ 0.3, -1.0, 0.7 } );
+                    double const t0 = 0.6 / mode.w;
+                    em3d::field::electric( test_field_mode( mode, true,  t0 ) ).add( emf );
+                    em3d::field::magnetic( test_field_mode( mode, false, t0 ) ).add( emf );
+
+                    int const niter = 20;
+                    for( int i = 0; i < niter; i++ ) emf.advance();
+
+                    double const t = t0 + niter * dt;
+                    double err = 0;
+                    for( int q = 0; q < 2; q++ ) {
+                        visit_all( q == 0 ? * emf.E : * emf.B, [&]( float3 const & val, int i, int j, int k, bool ) {
+                            float const v[3] = { val.x, val.y, val.z };
+                            for( int d = 0; d < 3; d++ )
+                                err = std::max( err, std::abs( v[d] - ( q == 0 ? mode.E( d, i, j, k, t ) : mode.B( d, i, j, k, t ) ) ) );
+                        });
+                    }
+                    err = comm_max( err, parallel.get_comm() );
+                    CHECK( err < 1e-5, "%s: cavity mode max. error %g (pdims %u,%u,%u)", c.name, err, dims.x, dims.y, dims.z );
+                    max_mode = std::max( max_mode, err );
+
+                    // Not finite outside the box, stops the code if evaluated
+                    // there. The box is slightly larger because of the round
+                    // off in dx, and to include the upper wall nodes.
+                    double3 const fin = make_double3( box.x + 1e-6, box.y + 1e-6, box.z + 1e-6 );
+                    em3d::field::electric( test_field_inside{ fin } ).add( emf );
+                }
+                n++;
+            }
+        });
+        if ( mpi::root() ) {
+            printf( "  %-30s %3d configurations, max. error %.1e", c.name, n, max_err );
+            if ( ! open ) printf( ", cavity mode %.1e", max_mode );
+            printf( "\n" );
+        }
+        nconfig += n;
+    }
+
+    // Uniform fields and moving window, open boundaries along x, y and z
+    for_all_partitions( [&]( uint3 const dims ) {
+        uint3 const td = tiles[0];
+        uint3 const ntiles = gdims / td;
+        if ( ntiles.x < dims.x || ntiles.y < dims.y || ntiles.z < dims.z ) return;
+        mpi::cart3d parallel( dims, make_int3( 0, 0, 0 ) );
+
+        {
+            em3d::emf emf( ntiles, td, fbox, dt, parallel );
+            em3d::field::electric( em3d::field::uniform{ 0.4, -0.5, 0.6 } ).add( emf );
+            em3d::field::magnetic( em3d::field::uniform{ 0.1, 0.2, -0.3 } ).add( emf );
+            for( int i = 0; i < 40; i++ ) emf.advance();
+
+            size_t bad = 0;
+            visit_all( * emf.E, [&]( float3 const & v, int, int, int, bool ) { if ( v.x != 0.4f || v.y != -0.5f || v.z != 0.6f ) bad++; } );
+            visit_all( * emf.B, [&]( float3 const & v, int, int, int, bool ) { if ( v.x != 0.1f || v.y != 0.2f || v.z != -0.3f ) bad++; } );
+            CHECK( bad == 0, "uniform fields with open boundaries: %zu values changed (pdims %u,%u,%u)", bad, dims.x, dims.y, dims.z );
+        }
+
+        {
+            em3d::emf emf( ntiles, td, fbox, dt, parallel, true );
+            while( emf.get_moving_window().n_move() < 5 ) emf.advance();
+            em3d::field::electric( fE ).add( emf );
+            em3d::field::magnetic( fB ).add( emf );
+
+            double const x0 = emf.get_moving_window().motion();
+            double err = 0;
+            for( int q = 0; q < 2; q++ ) {
+                visit_all( q == 0 ? * emf.E : * emf.B, [&]( float3 const & val, int i, int j, int k, bool ) {
+                    float const v[3] = { val.x, val.y, val.z };
+                    for( int d = 0; d < 3; d++ )
+                        err = std::max( err, std::abs( v[d] - ( q == 0 ? host_value( fE, true, d, i, j, k, x0 ) : host_value( fB, false, d, i, j, k, x0 ) ) ) );
+                });
+            }
+            CHECK( err < 5e-7, "moving window: max. error %g (pdims %u,%u,%u)", err, dims.x, dims.y, dims.z );
+        }
+        nconfig++;
+    });
+
+    return test_result( __func__, nconfig );
+}
+
+/**
  * @brief Host reference trajectory split (port of the OSIRIS vsplit3D
  *        routine, x first, then y, then z), in double precision
  *
@@ -6961,6 +7281,7 @@ int main( int argc, char *argv[] ) {
     errors += test_filter_x();
     errors += test_laser();
     errors += test_gaussian();
+    errors += test_field();
     errors += test_dep_current();
     errors += test_current();
     errors += test_inject();

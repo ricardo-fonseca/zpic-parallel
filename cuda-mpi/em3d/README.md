@@ -199,6 +199,39 @@ sim.add_species( electrons );
 - The code also stops if `density::custom` is used with `em3d::species`. The
   other density profiles work with both types.
 
+### Setting the EM fields
+
+`em3d::field::electric` and `em3d::field::magnetic` (`field.cuh`) add arbitrary
+values to the E or B field, usually for setting the initial fields. The values
+are defined by a functor taking the position and returning the 3 field
+components, both in double precision and in simulation units:
+
+```cpp
+struct harris {
+    double B0, y0, L;
+    __device__ double3 operator()( double3 x ) const {
+        return { B0 * tanh( ( x.y - y0 ) / L ), 0, 0 };
+    }
+};
+
+em3d::field::magnetic( harris{ 0.5, 12.8, 1.0 } ).add( sim.emf );
+em3d::field::electric( em3d::field::uniform{ 0, 0, 0.1 } ).add( sim.emf );
+```
+
+- Each component is evaluated at its own position in the Yee cell. E and B are
+  defined at the same time.
+- The functor is evaluated inside the simulation box, and in the guard cells of
+  open boundaries (so a uniform field does not change at an open boundary). The
+  code stops if any value is not finite.
+- The boundary conditions must be set before adding the fields.
+- The values are not modified: div E must match the charge density, and div B is
+  only 0 to second order in the cell size, unless each B component does not
+  depend on the position along its own direction. The solver preserves any
+  difference. The fields must also satisfy the boundary conditions.
+- With a moving window the position includes the window motion, and the field is
+  only added to the cells inside the window at the time of the call, not to the
+  ones that enter it later.
+
 ### Moving window
 
 The window moves along x at the speed of light. It is chosen when creating the
@@ -502,6 +535,14 @@ The laser fields are obtained from the transverse vector potential A of the
 pulse, E⊥ = ∂A/∂x and B = ∇ × A (discrete derivatives on the Yee grid), so
 that div B = 0 by construction and the transverse E fields have no DC
 component along x: the longitudinal E (`lon_x()`) is 0 behind the pulse.
+
+`test_field()` adds E and B fields defined by functors to existing fields
+(`field::electric`, `field::magnetic`), and compares all values, guard cells
+included, with a host calculation, for periodic, open, PEC and PMC boundaries.
+Adding E must not change B (and vice versa), and the results must be
+bit-identical for all partitions and tile sizes. It also checks that a cavity
+mode set in this way follows the exact solution, that uniform fields do not
+change with open boundaries, and the positions with a moving window.
 
 `test_tiled_grid()` (3D version of em2ds `test_tiled_grid()`) sets every tile
 to its global index, exchanges guard cells, shifts the grid left by 10 cells
