@@ -26,7 +26,7 @@
     momentum distributions
 - [x] Step 5: moving window, focused Gaussian laser, cathode
   - [x] Gaussian laser (`em3d::laser::gaussian`)
-  - [x] Moving window (`set_moving_window()`, `advance_mov_window()`)
+  - [x] Moving window along x (`axis_type::moving_window`)
   - [x] Cathode (`em3d::cathode`)
 - [x] Step 6: diagnostics (species charge density, particle data, 1D / 2D
   phasespaces)
@@ -55,7 +55,8 @@ depend on the test). `-d` sets the diagnostic output interval (`lwfa`, 0
 disables diagnostics). `-c` prints the average number of trajectory segments
 per particle push (1 + number of cell crossings). `-m` sets the current
 accumulation in the move / deposit kernel (`fixed64`, default, or `float`, see
-below).
+below). `-w` sets how E and B are shifted when the window moves (`lwfa`, `yee`,
+default, or `shift`, see "Moving window").
 
 Current deposition (`em3d::dep::dep_current()` in `species.cu`): the
 trajectory is split at the cell crossing times, in increasing order, and
@@ -68,9 +69,9 @@ splitting into a segment buffer first, or testing for no crossings first,
 did not help.
 
 Particles are advanced with a single push / move / deposit kernel
-(`species::push_move()`, used by `advance( emf, current )`,
-`advance_mov_window()` and `cathode::advance( emf, current )`), reading /
-writing the particle data only once. It keeps the E / B tiles and the current
+(`species::push_move()`, used by `advance( emf, current )` and
+`cathode::advance( emf, current )`), reading / writing the particle data only
+once. It keeps the E / B tiles and the current
 accumulator in shared memory (63.9 kB per block for fixed64 and 8^3 tiles),
 so only 2 blocks fit in an SM; it uses 384 thread blocks (`opt_fused_block`,
 ~80 registers, no register spills), slightly faster than 512 thread blocks
@@ -93,8 +94,7 @@ flag.
 Energy diagnostic: the particle energy is computed in the push, time centered
 at t^n (from u^- = u^(n-1/2) + q E^n dt / 2m), so the field energy must be
 computed from E^n, B^n, i.e. before the field advance. `simulation::advance(
-true )` (and `advance_mov_window( true )`) computes the field energy before
-the particle advance; `simulation::get_energy()` / `energy_info()` then report
+true )` computes the field energy before the particle advance; `simulation::get_energy()` / `energy_info()` then report
 both energies at n = iter - 1 (they require the last iteration to be advanced
 with the energy flag). The field energy kernel (`emf::get_energy()`) adds up
 the values inside each block before the global atomics.
@@ -148,8 +148,8 @@ Fields and current: `emf::save( quantity, fcomp )` and
 `current::save( fcomp )`. Species (ports of the em2d diagnostics):
 
 - `save_charge()`: charge density (`CHARGE/<name>/`)
-- `save()`: particle positions and generalized velocities
-  (`PARTICLES/<name>/`)
+- `save()`: particle positions and generalized velocities, and the individual
+  particle charges for `species_q` (`PARTICLES/<name>/`)
 - `save_phasespace( q, range, size )` / `save_phasespace( q0, range0, size0,
   q1, range1, size1 )`: 1D / 2D phasespace densities of x, y, z, ux, uy, uz
   (`PHASESPACE/<name>/`); for 2D phasespaces q1 must be indexed higher than
@@ -159,23 +159,73 @@ All x axes (and particle x positions) are in the lab frame, i.e. they include
 the moving window motion; phasespace spatial ranges are given relative to the
 window ([0, box]).
 
+### Individual particle charges and custom density profiles
+
+There are two species types, that only differ in the particle data:
+
+- `em3d::species`: all particles have the same charge
+- `em3d::species_q`: each particle has its own charge, q_i = q f with f in
+  [0,1], q being the reference particle charge (n0 / number of particles per
+  cell, with the sign of `m_q`)
+
+Both can be used in the same simulation. With `species_q` the current and
+charge deposits, the phasespaces and the particle energy are weighted by
+q_i / q.
+
+`species_q` allows arbitrary density profiles, n(x) = n0 f(x), using
+`density::custom`. The profile is a functor taking the particle position in
+simulation units:
+
+```cpp
+struct ramp {
+    float x0, len;
+    __device__ float operator()( float3 x ) const {
+        float const s = ( x.x - x0 ) / len;
+        return ( s < 0 ) ? 0 : (( s < 1 ) ? s : 1 );
+    }
+};
+
+em3d::species_q electrons( "electrons", -1.0f, make_uint3( 2, 2, 2 ) );
+electrons.set_density( em3d::density::custom( 1.0f, ramp{ 10, 20 } ) );
+sim.add_species( electrons );
+```
+
+- Particles are injected at the same positions as for the `uniform` profile,
+  and no particles are injected where f is below a threshold (third parameter,
+  a fraction of n0, default 1e-3).
+- f must be in [0,1]: this is checked after each injection, and the code stops
+  if any value is outside this range.
+- With a moving window the position includes the window motion.
+- The code also stops if `density::custom` is used with `em3d::species`. The
+  other density profiles work with both types.
+
 ### Moving window
 
-The moving window follows em2d. `simulation::set_moving_window()` (after
-adding all species, before the first iteration) sets the x boundaries to
-`emf::bc::none`, `current::bc::none` and `species::bc::open`, and the
-simulation is advanced with `advance_mov_window()`. The window moves 1 cell
-when t > dx (n_move + 1), checked independently (with the same result) by
-each object:
+The window moves along x at the speed of light. It is chosen when creating the
+simulation, using the axis types (the default is periodic along all axes):
 
-- `species::advance_mov_window()` checks at (iter+1) dt, before its
+```cpp
+em3d::simulation sim( ntiles, tile_dims, box, dt, partition,
+    { .x = axis_type::moving_window, .y = axis_type::periodic, .z = axis_type::periodic } );
+```
+
+The x boundaries are then `emf::bc::none`, `current::bc::none` and
+`species::bc::open`, and cannot be changed. The simulation is advanced with
+`simulation::advance()`, as without a moving window. The window moves 1 cell
+when t > dx (n_move + 1), checked independently (with the same result) by each
+object:
+
+- `species::advance( emf, current )` checks at (iter+1) dt, before its
   iteration counter is incremented. On a move the particles are shifted 1
   cell left after the push (the current is deposited with the unshifted
   indices), and the upper x edge ranks inject the new rightmost cell layer
   (`np_inject()`, `tile_sort()` with room for the new particles, `inject()`).
-  Density profiles are injected using the window position (`global_ref`).
-- `emf::advance()` checks at iter dt, after incrementing the iteration
-  counter, and shifts E and B 1 cell left (`x_shift_left(1)`).
+  Density profiles are injected using the window position.
+- `emf::advance( current )` shifts E and B 1 cell left, by default in the Yee
+  kernel, which writes the new values already shifted. With `emf::yee_shift`
+  set to `false` (`-w shift`) this is done separately, after the field
+  advance (`x_shift_left(1)`); the results are identical. Both need 3 upper
+  guard cells along x (instead of 2).
 - `current::advance()` only updates the window position (the current is
   zeroed every iteration).
 
@@ -219,6 +269,9 @@ python3 check_save.py     # checks the files written by test_save()
 The tests in `test.cu` run on every 3D partition of the number of processes
 (e.g. with 8 processes: 8x1x1, 2x2x2, 1x4x2, ...), for all combinations of
 periodic boundaries and several tile / guard cell layouts.
+
+`test_cart3d()` checks the parallel partition: rank coordinates, the 26
+neighbors, edges, and how the grid is split between ranks.
 
 `test_part_counts()` fills a particle buffer with deterministic test data
 (particles leaving their tile in all 27 directions) and checks the first
@@ -267,6 +320,11 @@ are compared with the mode times the exact transfer function, and the
 results must be bit-identical for all partitions and tile sizes.
 `test_tiled3d()` also checks the separable kernels against 1D passes (exact
 integer arithmetic, asymmetric kernel).
+
+`test_filter_x()` compares the current filter along x (a single fused kernel,
+or one kernel per pass when this is not possible) with applying one pass at a
+time and updating all guard cells after each one: the results must be
+identical, guard cells included.
 
 `test_laser()` adds a plane wave laser (propagating along x) and compares all
 E and B values, guard cells included, with a host model in double precision
@@ -337,6 +395,13 @@ float accumulation or fixed point accumulation in sets of 7 particles
 inside their tile (the tile sort uses the particles leaving their tiles
 tracked by the advance kernel, except with reflecting boundaries).
 
+The individual particle charges have 3 tests. `test_species_q()` runs the
+`test_species()` checks with `species_q` and a non uniform `density::custom`
+profile. `test_species_q_equiv()` checks that `species_q` with a uniform
+density gives the same results as `species`. `test_species_q_inject()` compares
+the injected particles and their charges with a host model, also with a moving
+window, and checks the charge deposit and the particle energy.
+
 `test_mov_window_emf()` launches a Gaussian laser in a moving window box and
 in a static box extending past the final window position (open x
 boundaries, y PEC, z periodic), and compares all field values at several
@@ -387,6 +452,10 @@ inside the profile (lab frame), in the correct tile, no duplicates, and the
 total number of particles (lattice positions inside the profile and the
 window); particles leaving through the lower x edge are removed, new
 particles are injected in the rightmost cell layer.
+
+`test_window_shift()` compares simulations with the window shift of E and B in
+the Yee kernel and with `x_shift_left()`: the results must be identical with
+fields only, and agree to roundoff with particles.
 
 `test_seg_count()` checks the trajectory segment counter (`-c`) with a
 lattice of particles moving so that exactly half cross a cell face along x
@@ -452,25 +521,26 @@ set explicitly. These are starting points, not rules.
 
 ### Tile size
 
-The field solver and the particle push load the E and B fields of a tile
-(guard cells included) into shared memory, and the current deposition does
-the same for J. In 3D, guard cells take up a much larger fraction of a tile
-than in 2D, which limits the useful tile sizes. With 1 lower and 2 upper
-guard cells per direction (as in em2d), on an A100 (163 KB of shared memory
-per block, 164 KB per SM):
+The field solver loads the E and B fields of a tile (guard cells included)
+into shared memory. The fused push / move / deposit kernel also needs the
+current accumulator, which takes as much memory as E and B together with
+fixed64 (half with float). In 3D, guard cells take up a much larger fraction of
+a tile than in 2D, which limits the useful tile sizes. With 1 lower and 2 upper
+guard cells per direction, on an A100 (163 KB of shared memory per block, 164
+KB per SM):
 
-| Tile     | Stored / useful cells | E + B (push, Yee) | J (deposit) |
-|----------|----------------------:|------------------:|------------:|
-| 8³       | 2.60                  | 31 KB             | 16 KB       |
-| 16×8×8   | 2.25                  | 54 KB             | 27 KB       |
-| 16×16×8  | 1.94                  | 93 KB             | 47 KB       |
-| 16³      | 1.67                  | 161 KB            | 80 KB       |
+| Tile     | Stored / useful cells | E + B (Yee) | Particles, fixed64 | Particles, float |
+|----------|----------------------:|------------:|-------------------:|-----------------:|
+| 8³       | 2.60                  | 31 KB       | 62 KB              | 47 KB            |
+| 16×8×8   | 2.25                  | 54 KB       | 108 KB             | 81 KB            |
+| 16×16×8  | 1.94                  | 93 KB       | 186 KB (too large) | 140 KB           |
+| 16³      | 1.67                  | 161 KB      | 322 KB (too large) | 241 KB (too large) |
 
-- 8³ is a good starting point; benchmark 16×8×8 and 8×8×16, which cost the
-  same shared memory.
-- The push uses 1024 threads per block, so at most 2 blocks run per SM
-  anyway: up to ~80 KB for E + B does not reduce occupancy.
-- 16³ only just fits, with 1 block per SM.
+- 8³ is a good starting point: 2 blocks of the particle kernel fit in an SM.
+- 16×8×8 and 8×8×16 cost the same shared memory, with 1 block per SM.
+- Larger tiles do not fit in the particle kernel with fixed64, the default.
+- A moving window needs 1 more guard cell along x (e.g. 68 KB for 8³ and
+  113 KB for 16×8×8, with fixed64).
 - The total number of guard cells (lower + upper) must not exceed the tile
   size along each direction.
 
