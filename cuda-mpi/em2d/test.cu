@@ -3965,7 +3965,39 @@ int test_inject() {
             max_mean, max_std, (unsigned long long) ref_th, max_cell, max_tc );
     }
 
+    // Only particles at rest or cold beams moving forward can be used with a
+    // moving window
+    {
+        float3 const u0 = make_float3( 0, 0, 0 ), u1 = make_float3( 0.1, 0.1, 0.1 );
+        using namespace em2d::udist;
+        CHECK( none().moving_window() && cold( u0 ).moving_window(), "particles at rest must be allowed with a moving window" );
+        CHECK( none().clone() -> moving_window() && cold( u1 ).clone() -> moving_window(), "wrong moving_window() in clones" );
+        CHECK( cold( make_float3( 10, 0, 0 ) ).moving_window(), "forward beams must be allowed with a moving window" );
+        CHECK( ! cold( make_float3( -0.1, 0, 0 ) ).moving_window(), "backward drifts must not be allowed with a moving window" );
+        for( auto const u : { make_float3( 0, 0.1, 0 ), make_float3( 0, 0, 0.1 ) } )
+            CHECK( ! cold( u ).moving_window(), "transverse drifts must not be allowed with a moving window" );
+        CHECK( ! thermal( u1 ).moving_window() && ! thermal( u1, u1 ).moving_window() && ! thermal_corr( u1, u1 ).moving_window(),
+            "thermal distributions must not be allowed with a moving window" );
+    }
+
     return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Initializes a species with the given momentum distribution
+ *
+ * @note  Species do not allow a temperature with a moving window. Some tests
+ *        use a thermal plasma to exercise the moving window code (the
+ *        particles injected by the window are at rest), so in this case the
+ *        momenta are set after the initialization. The momenta are the same as
+ *        when using set_udist().
+ */
+void initialize_udist( em2d::species & s, em2d::udist::type const & d, float2 const box, uint2 const ntiles, uint2 const tile_dims,
+    double const dt, int const id, mpi::cart2d & parallel, bool const mov_window )
+{
+    if ( ! mov_window ) s.set_udist( d );
+    s.initialize( box, ntiles, tile_dims, dt, id, parallel, mov_window );
+    if ( mov_window ) d.set( s.get_particles(), id );
 }
 
 /**
@@ -4227,22 +4259,20 @@ void test_species_config( uint2 const pdims, uint2 const tile_dims, uint2 const 
     cur.set_bc( cb );
 
     em2d::species elec( "electrons", -1.0, make_uint2( 1, 2 ) );
-    if ( c.mov_window ) {
-        elec.set_udist( em2d::udist::thermal( make_float3( 0.05, 0.05, 0.05 ), make_float3( -0.1, 0.05, 0.05 ) ) );
-    } else {
-        elec.set_udist( em2d::udist::thermal( make_float3( 0.3, 0.25, 0.35 ), make_float3( 0.1, -0.05, 0.08 ) ) );
-    }
+    em2d::udist::thermal const elec_u = c.mov_window ?
+        em2d::udist::thermal( make_float3( 0.05, 0.05, 0.05 ), make_float3( -0.1, 0.05, 0.05 ) ) :
+        em2d::udist::thermal( make_float3( 0.3, 0.25, 0.35 ), make_float3( 0.1, -0.05, 0.08 ) );
     elec.set_bc( sb );
     elec.deposit_type = c.deposit;
     if ( c.deposit_max_np > 0 ) elec.deposit_max_np = c.deposit_max_np;
-    elec.initialize( box, ntiles, tile_dims, dt, 0, parallel, c.mov_window );
+    initialize_udist( elec, elec_u, box, ntiles, tile_dims, dt, 0, parallel, c.mov_window );
 
     em2d::species ions( "ions", 4.0, make_uint2( 1, 2 ) );
-    ions.set_udist( em2d::udist::thermal( make_float3( 0.1, 0.1, 0.1 ) ) );
     ions.set_bc( sb );
     ions.deposit_type = c.deposit;
     if ( c.deposit_max_np > 0 ) ions.deposit_max_np = c.deposit_max_np;
-    ions.initialize( box, ntiles, tile_dims, dt, 1, parallel, c.mov_window );
+    initialize_udist( ions, em2d::udist::thermal( make_float3( 0.1, 0.1, 0.1 ) ),
+        box, ntiles, tile_dims, dt, 1, parallel, c.mov_window );
 
     // Charge grid
     bounds_2d<unsigned int> gc;
@@ -5267,8 +5297,8 @@ struct diag_setup {
         cur( ntiles, tile_dims, box, dt, parallel, true ),
         s( "electrons", -1.0f, make_uint2( 2, 2 ) )
     {
-        s.set_udist( em2d::udist::thermal( make_float3( 0.1, 0.2, 0.15 ), make_float3( -0.05, 0.1, 0.02 ) ) );
-        s.initialize( box, ntiles, tile_dims, dt, 0, parallel, true );
+        initialize_udist( s, em2d::udist::thermal( make_float3( 0.1, 0.2, 0.15 ), make_float3( -0.05, 0.1, 0.02 ) ),
+            box, ntiles, tile_dims, dt, 0, parallel, true );
         for( int i = 0; i < niter; i++ ) {
             cur.zero();
             s.advance( emf, cur );

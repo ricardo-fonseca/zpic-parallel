@@ -1617,6 +1617,21 @@ int test_moving_window() {
         });
     }
 
+    // Only particles at rest or cold beams moving forward can be used with a
+    // moving window
+    {
+        float3 const u0 = make_float3( 0, 0, 0 ), u1 = make_float3( 0.1, 0.1, 0.1 );
+        using namespace q3d::udist;
+        CHECK( none().moving_window() && cold( u0 ).moving_window(), "particles at rest must be allowed with a moving window" );
+        CHECK( none().clone() -> moving_window() && cold( u1 ).clone() -> moving_window(), "wrong moving_window() in clones" );
+        CHECK( cold( make_float3( 0, 0, 1e6 ) ).moving_window(), "forward beams must be allowed with a moving window" );
+        CHECK( ! cold( make_float3( 0, 0, -0.1 ) ).moving_window(), "backward drifts must not be allowed with a moving window" );
+        for( auto const u : { make_float3( 0.1, 0, 0 ), make_float3( 0, 0.1, 0 ) } )
+            CHECK( ! cold( u ).moving_window(), "transverse drifts must not be allowed with a moving window" );
+        CHECK( ! thermal( u1 ).moving_window() && ! thermal( u1, u1 ).moving_window() && ! thermal_corr( u1, u1 ).moving_window(),
+            "thermal distributions must not be allowed with a moving window" );
+    }
+
     return test_result( __func__, nconfig );
 }
 

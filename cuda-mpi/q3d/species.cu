@@ -112,6 +112,15 @@ void species::initialize( const int nmodes_, float2 const box_, uint2 const glob
     // Moving window along z (before validating the boundary conditions)
     if ( moving_window ) {
         if ( parallel.periodic.x ) util::fatal( "species: the moving window requires non periodic z boundaries" );
+
+        // Particles injected by the moving window are always at rest. Setting
+        // their momentum is not enough: plasma flowing in through the upper z
+        // edge between window moves would be missing. Beams moving forward are
+        // allowed, there should be no beam particles ahead of the window.
+        if ( ! udist -> moving_window() ) {
+            util::fatal( "species " + name + ": a temperature or a backward / transverse fluid velocity cannot be used"
+                " with a moving window, particles must be initially at rest or a cold beam moving forward (udist::none, udist::cold)" );
+        }
         mov_window.init( dx.x );
     }
 

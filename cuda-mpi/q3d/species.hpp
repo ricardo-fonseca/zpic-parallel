@@ -440,7 +440,11 @@ public:
      * @param parallel          Parallel configuration
      * @param moving_window     Use a moving window along z (requires
      *                          species::bc::open z boundaries, the default
-     *                          for non periodic z)
+     *                          for non periodic z, and particles initially at
+     *                          rest or a cold beam moving forward, i.e. no
+     *                          temperature). Particles injected by the window
+     *                          are at rest, so the density of a beam must be 0
+     *                          ahead of the window.
      */
     virtual void initialize( const int nmodes, float2 const box_, uint2 const global_ntiles, uint2 const tile_dims,
     double const dt_, int const id_, mpi::cart2d & parallel, bool const moving_window );

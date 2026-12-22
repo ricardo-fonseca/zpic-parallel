@@ -12,6 +12,16 @@ namespace udist {
         public:
         virtual std::unique_ptr<type> clone() const = 0;
         virtual void set( cyl_part::particles & part, unsigned int seed ) const = 0;
+
+        /**
+         * @brief Checks if the distribution can be used with a moving window
+         *        (along z), see species::initialize()
+         *
+         * @note Only possible for particles at rest, or for a cold beam moving
+         *       forward
+         */
+        virtual bool moving_window() const { return false; }
+
         virtual ~type() = default;
     };
     
@@ -24,6 +34,7 @@ namespace udist {
         std::unique_ptr<type> clone() const override { 
             return std::make_unique<none>();
         };
+        bool moving_window() const override { return true; }
         void set( cyl_part::particles & part, unsigned int seed ) const override ;
     };
 
@@ -38,6 +49,9 @@ namespace udist {
         std::unique_ptr<type> clone() const override { 
             return std::make_unique<cold>(ufl);
         };
+        bool moving_window() const override {
+            return ufl.z > 0 || ( ufl.x == 0 && ufl.y == 0 && ufl.z == 0 );
+        }
         void set( cyl_part::particles & part, unsigned int seed ) const override ;
     };
 
