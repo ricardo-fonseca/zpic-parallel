@@ -14,6 +14,7 @@
  */
 
 #include <iostream>
+#include <sstream>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -1133,6 +1134,298 @@ int test_emf_gauss() {
 
         nconfig++;
     }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Sum of a uniform field and several modes, a cos( k.x + phi ), for
+ *        test_field()
+ */
+struct test_field_func {
+    struct mode { double3 k, a; double phi; };
+
+    double3 u;
+    int n;
+    mode m[4];
+
+    __host__ __device__ double3 operator()( double3 const x ) const {
+        double3 f = u;
+        for( int i = 0; i < n; i++ ) {
+            double const c = cos( m[i].k.x * x.x + m[i].k.y * x.y + m[i].k.z * x.z + m[i].phi );
+            f.x += m[i].a.x * c;
+            f.y += m[i].a.y * c;
+            f.z += m[i].a.z * c;
+        }
+        return f;
+    }
+
+    /// @brief Adds a mode
+    void add( dvec3 const k, dvec3 const a, double const phi ) {
+        m[ n++ ] = { make_double3( k.x, k.y, k.z ), make_double3( a.x, a.y, a.z ), phi };
+    }
+
+    /// @brief Mean value of |f|^2 (all modes must be different)
+    double power() const {
+        double p = u.x * u.x + u.y * u.y + u.z * u.z;
+        for( int i = 0; i < n; i++ ) p += 0.5 * ( m[i].a.x * m[i].a.x + m[i].a.y * m[i].a.y + m[i].a.z * m[i].a.z );
+        return p;
+    }
+};
+
+/// @brief Periodic double Harris sheet along direction dir, for test_field()
+struct test_field_harris {
+    int dir, comp;
+    double k, w;
+
+    __host__ __device__ double3 operator()( double3 const x ) const {
+        double const p = ( dir == 0 ) ? x.x : ( ( dir == 1 ) ? x.y : x.z );
+        double const b = tanh( sin( k * p ) / ( k * w ) );
+        return make_double3( comp == 0 ? b : 0, comp == 1 ? b : 0, comp == 2 ? b : 0 );
+    }
+};
+
+/**
+ * @brief Tests field::electric and field::magnetic
+ *
+ * @details
+ * 1. Starting from existing fields, adds E and then B, both the sum of a
+ *    uniform field, EM waves and longitudinal modes. Everything except the
+ *    longitudinal modes must be added to the real space fields (including
+ *    guard cells) and to the k-space fields. Adding E must not change B and
+ *    vice versa. The warnings must have the correct fraction for the
+ *    longitudinal part. The fields are then advanced and compared with the
+ *    analytic solution.
+ * 2. Modes at the Nyquist wave number must be removed, with a warning.
+ * 3. Transverse fields: a double Harris sheet for all directions and
+ *    components, and uniform fields, must be kept, without any warnings.
+ */
+int test_field() {
+    test_header( __func__ );
+    int nconfig = 0;
+    unsigned const P = mpi::size();
+
+    // Runs f() and returns the text sent to std::cout
+    auto capture = []( auto f ) {
+        std::ostringstream out;
+        auto * const old = std::cout.rdbuf( out.rdbuf() );
+        f();
+        std::cout.rdbuf( old );
+        return out.str();
+    };
+
+    // Percentage in the (single) warning message with the given text, -1 if
+    // not found (root only)
+    auto percentage = []( std::string const & msg, std::string const & name, std::string const & text ) {
+        std::string const start = "(*warning*) " + name + ": removed ";
+        if ( std::count( msg.begin(), msg.end(), '\n' ) != 1 || msg.rfind( start, 0 ) != 0 ||
+             msg.find( text ) == std::string::npos ) return -1.0;
+        return std::atof( msg.c_str() + start.size() );
+    };
+
+    // All local values, including guard cells
+    auto values = []( grid::tiled3d_vec3<float> & g ) {
+        auto v = g.view();
+        std::vector<float3> h( v.buffer_size() );
+        gpu::device::memcpy_tohost( h.data(), v.d_buffer, h.size() );
+        return h;
+    };
+
+    // All local values of a k-space grid
+    auto kvalues = []( grid::flat3d_xyz<complex_t> & g ) {
+        auto h = to_host( g.x(), g.buffer_size() );
+        for( auto * p : { g.y(), g.z() } ) {
+            auto const c = to_host( p, g.buffer_size() );
+            h.insert( h.end(), c.begin(), c.end() );
+        }
+        return h;
+    };
+
+    auto identical = []( auto const & a, auto const & b ) {
+        return a.size() == b.size() && std::memcmp( a.data(), b.data(), a.size() * sizeof( a[0] ) ) == 0;
+    };
+
+    // Max. difference to analytic values, including guard cells (all ranks)
+    auto max_error = [&]( grid::tiled3d_vec3<float> & g, float3 const box, auto const & f ) {
+        grid::tiled3d_vec3<float> expected( g.global_ntiles, g.tile_dims, g.gc, g.get_part() );
+        uint3 const n = g.get_global_dims();
+        fill_all( expected, [&]( int i, int j, int k, bool ) {
+            double3 const v = f( make_double3( i * double( box.x ) / n.x, j * double( box.y ) / n.y, k * double( box.z ) / n.z ) );
+            return make_float3( v.x, v.y, v.z );
+        });
+        auto const a = values( g ), b = values( expected );
+
+        // The size of each tile in memory is rounded up, skip unused values
+        size_t const vol = g.view().tile_vol;
+        size_t const used = size_t( g.tile_ext_dims.x ) * g.tile_ext_dims.y * g.tile_ext_dims.z;
+
+        double err = 0;
+        for( size_t i = 0; i < a.size(); i++ ) {
+            if ( i % vol >= used ) continue;
+            double const e = maxdiff( a[i], { b[i].x, b[i].y, b[i].z } );
+            if ( ! ( e <= err ) ) err = std::isfinite( e ) ? e : 1e30;
+        }
+        MPI_Allreduce( MPI_IN_PLACE, &err, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+        return err;
+    };
+
+    double max_add = 0, max_adv = 0, max_nyq = 0, max_sheet = 0;
+
+    for( auto const & cfg : fft_configs ) {
+        if ( ! cfg.valid( P ) ) continue;
+        mpi::cart3d part( make_uint3( 1, 1, P ) );
+        emf_setup const s( cfg );
+        double const tmax = 10 * s.dt;
+
+        // Checks the real and k-space fields
+        auto check = [&]( em3ds::emf & emf, auto const & fE, auto const & fB, double const tol, char const * const msg ) {
+            grid::tiled3d_vec3<float> kE( cfg.ntiles, cfg.tile_dims, emf.E -> gc, part ), kB( cfg.ntiles, cfg.tile_dims, emf.B -> gc, part );
+            emf.fft_backward -> transform( kE, * emf.fEt );
+            emf.fft_backward -> transform( kB, * emf.fB );
+            double const err[4] = { max_error( * emf.E, s.box, fE ), max_error( kE, s.box, fE ),
+                                    max_error( * emf.B, s.box, fB ), max_error( kB, s.box, fB ) };
+            char const * const name[4] = { "E", "fEt", "B", "fB" };
+            double max = 0;
+            for( int i = 0; i < 4; i++ ) {
+                CHECK( err[i] < tol, "%s: %s max. error %g, dims %u,%u,%u", msg, name[i], err[i], s.g.x, s.g.y, s.g.z );
+                max = std::max( max, err[i] );
+            }
+            return max;
+        };
+
+        // 1. Values and advance
+        {
+            // Waves: 0,1 initial fields, 2,3 added fields (3 has kx = 0)
+            auto waves = test_waves( s );
+            dvec3 const k2 = s.kvec( make_int3( 3, 1, 2 ) ), k3 = s.kvec( make_int3( 0, 2, 1 ) );
+            dvec3 const e2 = k2.cross( { 0.2, 1, 0 } ), e3 = k3.cross( { 1, 0.3, 0 } );
+            waves.push_back( { k2, e2 * ( 0.7 / e2.norm() ), 0.9 } );
+            waves.push_back( { k3, e3 * ( 0.4 / e3.norm() ), 2.0 } );
+
+            // Uniform fields: 0 initial, 1 added
+            dvec3 const uE[2] = { { 0.1, 0.05, -0.2 }, {  0.3, -0.2, 0.1 } };
+            dvec3 const uB[2] = { { 0.2, -0.1, 0.15 }, { -0.1, 0.25, 0.2 } };
+
+            // Waves [ i0, i1 [ and uniform fields [ u0, u1 [
+            auto func = [&]( bool const electric, int const i0, int const i1, int const u0, int const u1, double const t ) {
+                test_field_func f{};
+                for( int i = u0; i < u1; i++ ) {
+                    dvec3 const u = electric ? uE[i] : uB[i];
+                    f.u = make_double3( f.u.x + u.x, f.u.y + u.y, f.u.z + u.z );
+                }
+                for( int i = i0; i < i1; i++ ) {
+                    auto const & w = waves[i];
+                    f.add( w.k, electric ? w.e0 : w.k.cross( w.e0 ) * ( 1 / w.k.norm() ), w.phi - w.k.norm() * t );
+                }
+                return f;
+            };
+
+            em3ds::emf emf( cfg.ntiles, cfg.tile_dims, s.box, s.dt, part );
+
+            // Initial fields
+            auto init = [&]( grid::tiled3d_vec3<float> & g, grid::flat3d_xyz<complex_t> & fg, test_field_func const & f ) {
+                fill_all( g, [&]( int i, int j, int k, bool ) {
+                    dvec3 const x = s.pos( i, j, k );
+                    double3 const v = f( make_double3( x.x, x.y, x.z ) );
+                    return make_float3( v.x, v.y, v.z );
+                });
+                grid::fft::r2c_plan3d fwd( g );
+                fwd.transform( fg, g );
+            };
+            init( * emf.E, * emf.fEt, func( true,  0, 2, 0, 1, 0 ) );
+            init( * emf.B, * emf.fB,  func( false, 0, 2, 0, 1, 0 ) );
+
+            // Added fields, including longitudinal modes (with kx = 0 and kx > 0)
+            auto const tE = func( true,  2, 4, 1, 2, 0 );
+            auto const tB = func( false, 2, 4, 1, 2, 0 );
+            auto fE = tE, fB = tB;
+            dvec3 const kl0 = s.kvec( make_int3( 0, 1, -2 ) ), kl1 = s.kvec( make_int3( 2, 1, 1 ) );
+            fE.add( kl0, kl0 * ( 0.5 / kl0.norm() ), 0.4 );
+            fE.add( kl1, kl1 * ( 0.2 / kl1.norm() ), -0.6 );
+            fB.add( kl1, kl1 * ( 0.6 / kl1.norm() ), 1.7 );
+
+            auto const B0 = values( * emf.B );
+            auto const kB0 = kvalues( * emf.fB );
+            auto const msgE = capture( [&]() { em3ds::field::electric( fE ).add( emf ); } );
+            CHECK( identical( B0, values( * emf.B ) ) && identical( kB0, kvalues( * emf.fB ) ), "field::electric changed B" );
+
+            auto const E0 = values( * emf.E );
+            auto const kE0 = kvalues( * emf.fEt );
+            auto const msgB = capture( [&]() { em3ds::field::magnetic( fB ).add( emf ); } );
+            CHECK( identical( E0, values( * emf.E ) ) && identical( kE0, kvalues( * emf.fEt ) ), "field::magnetic changed E" );
+
+            if ( mpi::root() ) {
+                double const pE = 100 * std::sqrt( 1 - tE.power() / fE.power() );
+                double const pB = 100 * std::sqrt( 1 - tB.power() / fB.power() );
+                CHECK( std::abs( percentage( msgE, "field::electric", "longitudinal" ) - pE ) < 1e-3, "wrong warning, expected %g%%: %s", pE, msgE.c_str() );
+                CHECK( std::abs( percentage( msgB, "field::magnetic", "longitudinal" ) - pB ) < 1e-3, "wrong warning, expected %g%%: %s", pB, msgB.c_str() );
+            } else {
+                CHECK( msgE.empty() && msgB.empty(), "warning not printed by the root node" );
+            }
+
+            max_add = std::max( max_add, check( emf, func( true, 0, 4, 0, 2, 0 ), func( false, 0, 4, 0, 2, 0 ), 3e-6, "added fields" ) );
+
+            for( int n = 0; n < 10; n++ ) emf.advance();
+            max_adv = std::max( max_adv, check( emf, func( true, 0, 4, 0, 2, tmax ), func( false, 0, 4, 0, 2, tmax ), 3e-5, "advanced fields" ) );
+        }
+
+        // 2. Nyquist modes, polarization perpendicular to k
+        for( int dir = 0; dir < 3; dir++ ) {
+            unsigned const n[3] = { s.g.x, s.g.y, s.g.z };
+            if ( n[dir] % 2 ) continue;
+
+            dvec3 const k = s.kvec( make_int3( dir == 0 ? n[0]/2 : 0, dir == 1 ? n[1]/2 : 0, dir == 2 ? n[2]/2 : 0 ) );
+            dvec3 const kt = s.kvec( make_int3( dir != 0, dir != 1, 0 ) );
+            dvec3 const at = kt.cross( { 0, 0, 1 } );
+
+            test_field_func t{};
+            t.add( kt, at * ( 1 / at.norm() ), 0.5 );
+            auto f = t;
+            f.add( k, { 0.1 * ( dir == 2 ), 0.1 * ( dir == 0 ), 0.1 * ( dir == 1 ) }, 0 );
+
+            em3ds::emf emf( cfg.ntiles, cfg.tile_dims, s.box, s.dt, part );
+            auto const msgE = capture( [&]() { em3ds::field::electric( f ).add( emf ); } );
+            auto const msgB = capture( [&]() { em3ds::field::magnetic( f ).add( emf ); } );
+
+            // The mean of cos^2 is 1 for the Nyquist mode
+            double const p = 100 * std::sqrt( 0.01 / ( 0.01 + 0.5 ) );
+            if ( mpi::root() ) {
+                CHECK( std::abs( percentage( msgE, "field::electric", "Nyquist" ) - p ) < 1e-3, "wrong warning, expected %g%%: %s", p, msgE.c_str() );
+                CHECK( std::abs( percentage( msgB, "field::magnetic", "Nyquist" ) - p ) < 1e-3, "wrong warning, expected %g%%: %s", p, msgB.c_str() );
+            }
+            max_nyq = std::max( max_nyq, check( emf, t, t, 1e-6, "nyquist mode" ) );
+        }
+
+        nconfig++;
+    }
+
+    // 3. Transverse fields
+    if ( 12 % P == 0 ) {
+        mpi::cart3d part( make_uint3( 1, 1, P ) );
+        float3 const box = make_float3( 4.8, 6.0, 7.2 );
+        double const L[3] = { box.x, box.y, box.z };
+        em3ds::field::uniform const u{ 0.1, -0.2, 0.3 };
+
+        for( int dir = 0; dir < 3; dir++ ) for( int c = 1; c < 3; c++ ) {
+            em3ds::emf emf( make_uint3( 12, 12, 12 ), make_uint3( 4, 4, 4 ), box, 0.05, part );
+            test_field_harris const sheet{ dir, ( dir + c ) % 3, 2 * M_PI / L[dir], 0.06 * L[dir] };
+            auto const msg = capture( [&]() {
+                em3ds::field::magnetic( sheet ).add( emf );
+                em3ds::field::electric( u ).add( emf );
+            } );
+            CHECK( msg.empty(), "unexpected warning: %s", msg.c_str() );
+
+            double const errB = max_error( * emf.B, box, sheet );
+            double const errE = max_error( * emf.E, box, u );
+            CHECK( errB < 2e-6, "current sheet (direction %d, component %d): max. error %g", dir, sheet.comp, errB );
+            CHECK( errE < 1e-7, "uniform field: max. error %g", errE );
+            max_sheet = std::max( { max_sheet, errB, errE } );
+        }
+        nconfig++;
+    }
+
+    if ( mpi::root() )
+        printf( "  max. error: added %.1e, advanced %.1e, nyquist %.1e, current sheets %.1e\n", max_add, max_adv, max_nyq, max_sheet );
 
     return test_result( __func__, nconfig );
 }
@@ -3708,6 +4001,7 @@ int main( int argc, char *argv[] ) {
     errors += test_emf_vacuum();
     errors += test_emf_current();
     errors += test_emf_gauss();
+    errors += test_field();
     errors += test_laser_plane();
     errors += test_laser_gaussian();
     errors += test_species_drift();

@@ -110,6 +110,39 @@ The `[kz][ky_local][kx]` layout is checked by `test_fft_modes()` in `test.cu`
 against analytic values; if it fails it prints where the peak of each test
 mode was found.
 
+## Setting the EM fields
+
+`em3ds::field::electric` and `em3ds::field::magnetic` (`field.cuh`) add
+arbitrary values to the E or B field, usually for setting the initial fields.
+The field is defined by a functor taking the position and returning the 3 field
+components, both in double precision, as in em3d. The functor and the calls must
+be in a file compiled with `nvcc`:
+
+```cpp
+// Double Harris sheet
+struct harris {
+    double B0, L, w;
+    __device__ double3 operator()( double3 x ) const {
+        return { B0 * ( tanh( ( x.y - 0.25 * L ) / w ) - tanh( ( x.y - 0.75 * L ) / w ) - 1 ), 0, 0 };
+    }
+};
+
+em3ds::field::magnetic( harris{ 0.5, 12.8, 0.4 } ).add( sim.emf );
+em3ds::field::magnetic( em3ds::field::uniform{ 0, 0, 0.1 } ).add( sim.emf );
+```
+
+- All field components are defined at the cell nodes, and the functor is
+  evaluated once per cell. E and B are defined at the same time.
+- The field must be periodic.
+- Only the transverse and the uniform parts of the field are added. The
+  longitudinal part of E is always calculated from the charge density, so an
+  electrostatic field cannot be set this way. For B this ensures that div B = 0,
+  so `em3d::field::vector_potential` has no equivalent here.
+- Modes at the Nyquist wave number are also removed, since the solver cannot
+  advance them properly.
+- A warning is printed if more than 0.1% (rms) of the field is removed.
+- All values must be finite, the code stops with an error message otherwise.
+
 ## Running simulations / benchmarks
 
 `main.cu` is the simulation driver (`make` builds `zpic`), with the em3ds
@@ -149,6 +182,13 @@ momentum distributions `udist::relmax` (uniform temperature and boost) and
 `udist::relmax_custom` (spatially resolved, using a functor). These are the same
 as in em3d, and the algorithm is described in `../em3d/udist/relmax.ipynb`. The
 hash printed by the test must be the same as in the em3d test.
+
+`test_field()` adds E and B fields defined by functors to existing fields
+(`field::electric`, `field::magnetic`), and compares the real space (guard cells
+included) and k-space fields with analytic values, right after adding them and
+after advancing the fields. It also checks that the longitudinal part and the
+modes at the Nyquist wave number are removed, with the correct warnings, and
+that current sheets and uniform fields are kept.
 
 `test_save()` writes charge, current, field (real and k-space) and species
 diagnostic files; check them with (requires numpy):
