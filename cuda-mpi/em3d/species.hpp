@@ -211,6 +211,22 @@ protected:
     unsigned long long * d_nseg;
 
     /**
+     * @brief Checks that the species was initialized (i.e. that it has
+     *        particle data), before using the particles
+     *
+     * @note Calls util::fatal() otherwise
+     *
+     * @param func      Name of the calling method, for the error message
+     */
+    void check_init( char const * const func ) const {
+        // iter is set to -1 on construction, and to 0 by initialize()
+        if ( iter < 0 ) {
+            util::fatal( "species " + name + ": " + func + "() called before the species was initialized,"
+                " call simulation::init() first" );
+        }
+    }
+
+    /**
      * @brief Periodic flags (x,y,z) corresponding to the current global_bc
      *
      * @return int3
@@ -541,6 +557,7 @@ public:
      * @return double
      */
     double get_energy() const {
+        check_init( "get_energy" );
         double energy;
         gpu::device::memcpy_tohost( &energy, d_energy, 1 );
 
@@ -554,6 +571,7 @@ public:
      * @return uint64_t
      */
     unsigned long long get_nmove() const {
+        check_init( "get_nmove" );
         unsigned long long nmove;
         gpu::device::memcpy_tohost( &nmove, d_nmove, 1 );
         return nmove;
@@ -567,6 +585,7 @@ public:
      * @return uint64_t
      */
     unsigned long long get_nseg() const {
+        check_init( "get_nseg" );
         unsigned long long nseg;
         gpu::device::memcpy_tohost( &nseg, d_nseg, 1 );
         return nseg;
@@ -1039,10 +1058,10 @@ public:
         phasespace::quantity quant1, float2 const range1, int const size1 ) const override;
 
     /// @brief Returns the maximum number of particles per tile
-    uint32_t tile_np_max() const override { return particles -> tile_np_max(); }
+    uint32_t tile_np_max() const override { check_init( "tile_np_max" ); return particles -> tile_np_max(); }
 
     /// @brief Returns the (node) local number of particles
-    uint64_t local_np() const override { return particles -> local_np(); }
+    uint64_t local_np() const override { check_init( "local_np" ); return particles -> local_np(); }
 
     /**
      * @brief Gets global number of particles
@@ -1052,13 +1071,14 @@ public:
      * @return uint64_t     Global number of particles
      */
     uint64_t global_np( bool all = false ) override {
+        check_init( "global_np" );
         return particles -> global_np( all );
     }
 
     /**
      * @brief Access to the particle data (e.g. for tests)
      */
-    P & get_particles() const { return * particles; }
+    P & get_particles() const { check_init( "get_particles" ); return * particles; }
 };
 
 /**

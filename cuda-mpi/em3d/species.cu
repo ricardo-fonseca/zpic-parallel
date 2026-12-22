@@ -1685,6 +1685,8 @@ bool species_t<P>::push_move( grid::tiled3d_vec3<float> const & E, grid::tiled3d
 template< class P >
 void species_t<P>::deposit_charge( grid::tiled3d<float> &charge ) const {
 
+    check_init( "deposit_charge" );
+
     dim3 grid( part3d::local_tiles( particles -> get_local_ntiles() ) );
     auto block = 64;
     size_t shm_size = charge.tile_vol * sizeof(float);
@@ -1703,6 +1705,8 @@ void species_t<P>::deposit_charge( grid::tiled3d<float> &charge ) const {
  */
 template< class P >
 void species_t<P>::save_charge() const {
+
+    check_init( "save_charge" );
 
     // For linear interpolation we only require 1 guard cell at the upper boundary
     bounds_3d<unsigned int> gc;
@@ -1838,6 +1842,8 @@ template< class P >
 void species_t<P>::gather( part3d::quantity quant, float * const __restrict__ d_data, 
     const float2 scale ) const
 {
+    check_init( "gather" );
+
     const dim3 grid( part3d::local_tiles( particles -> get_local_ntiles() ) );
     const dim3 block( 1024 );
 
@@ -1875,6 +1881,8 @@ void species_t<P>::gather( part3d::quantity quant, float * const __restrict__ d_
  */
 template< class P >
 void species_t<P>::save() const {
+
+    check_init( "save" );
 
     const std::string path = "PARTICLES";
 
@@ -2243,6 +2251,8 @@ template< class P >
 void species_t<P>::dep_phasespace( float * const d_data, const phasespace::quantity quant, 
     float2 range, const int size ) const
 {
+    check_init( "dep_phasespace" );
+
     // Zero device memory
     gpu::device::zero( d_data, size );
     
@@ -2285,6 +2295,8 @@ void species_t<P>::dep_phasespace(
     const phasespace::quantity quant0, float2 range0, const int size0,
     const phasespace::quantity quant1, float2 range1, const int size1 ) const
 {
+    check_init( "dep_phasespace" );
+
     // Zero device memory
     gpu::device::zero( d_data, size0 * size1 );
 
@@ -2331,6 +2343,8 @@ template< class P >
 void species_t<P>::save_phasespace( phasespace::quantity quant, float2 const range, 
     int const size ) const
 {
+    check_init( "save_phasespace" );
+
     // Get metadata for quantity
     std::string qname, qlabel, qunits;
     phasespace::qinfo( quant, qname, qlabel, qunits );
@@ -2405,6 +2419,7 @@ void species_t<P>::save_phasespace(
     phasespace::quantity quant1, float2 const range1, int const size1 )
     const
 {
+    check_init( "save_phasespace" );
 
     if ( quant0 >= quant1 ) {
         mpi::cout << "(*error*) for 2D phasespaces, the 2nd quantity must be indexed higher"

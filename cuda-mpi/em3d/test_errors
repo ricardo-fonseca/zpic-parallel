@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+#
+# test_errors - checks the fatal errors for calls in the wrong order
+#
+# Each case aborts the code, so it needs a separate run (./zpic_test -e name).
+# The run must fail, and print the expected message.
+#
+# Usage:  ./test_errors
+#
+# Optional environment overrides:
+#   LAUNCH="mpirun -np 2"   launcher (default: none, 1 process)
+
+set -uo pipefail
+cd "$(dirname "$0")"
+
+LAUNCH=${LAUNCH:-}
+cases=$(./zpic_test -l) || { echo "Unable to run ./zpic_test, use 'make test'" >&2; exit 1; }
+
+n=0
+failed=0
+while IFS='|' read -r name msg <&3; do
+    n=$(( n + 1 ))
+    if out=$($LAUNCH ./zpic_test -e "$name" 2>&1 | tr -d "\0"); then
+        echo "FAIL $name: the code did not stop with an error"
+        failed=$(( failed + 1 ))
+    elif ! grep -F "(* fatal *)" <<< "$out" | grep -qF -- "$msg"; then
+        echo "FAIL $name: expected message '$msg' not found, output:"
+        echo "$out"
+        failed=$(( failed + 1 ))
+    fi
+done 3<<< "$cases"
+
+echo "test_errors: $n cases, $failed failed"
+(( n > 0 && failed == 0 ))

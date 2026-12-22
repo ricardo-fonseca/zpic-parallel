@@ -156,7 +156,7 @@ void test_weibel( run_options const & opt ) {
 
     sim.add_species( positrons );
 
-    sim.validate_bc();
+    sim.init();
 
     uint64_t const np = electrons.global_np() + positrons.global_np();
 
@@ -274,7 +274,7 @@ void test_lwfa( run_options const & opt ) {
     // Moving window shift implementation
     sim.emf.yee_shift = opt.yee_shift;
 
-    sim.validate_bc();
+    sim.init();
 
     if ( sim.parallel.root() ) {
         std::cout << ansi::bold << "Running 3D LWFA test" << ansi::reset << '\n';

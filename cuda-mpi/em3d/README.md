@@ -250,6 +250,25 @@ struct flux_rope {
 em3d::field::vector_potential( flux_rope{ 1.0, 12.8, 12.8, 2.0 } ).add( sim.emf );
 ```
 
+### Initialization
+
+`simulation::init()` must be called once, after setting all the parameters and
+adding all species, and before the first `advance()`:
+
+```cpp
+em3d::simulation sim( ntiles, tile_dims, box, dt, partition );
+// ... boundary conditions, current filter, species, lasers
+sim.init();
+while ( sim.get_t() < tmax ) sim.advance();
+```
+
+It checks the boundary conditions (`validate_bc()`) and then initializes the
+species, in the order they were added, creating their particles.
+`add_species()` only registers the species, so its parameters can still be
+changed until `init()`. The code stops with an error if `advance()` or any
+method that uses the particles (`global_np()`, `save_charge()`, etc.) is called
+before `init()`, or if a species is added after it.
+
 ### Moving window
 
 The window moves along x at the speed of light. It is chosen when creating the
@@ -316,6 +335,7 @@ The unit tests are in `test.cu` (`make test` builds `zpic_test`):
 ```bash
 make test
 ./mpgrun 8 ./zpic_test    # 8 processes sharing one GPU
+./test_errors             # calls that must stop the code with an error
 python3 check_save.py     # checks the files written by test_save()
 ```
 
