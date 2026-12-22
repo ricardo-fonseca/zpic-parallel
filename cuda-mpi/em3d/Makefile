@@ -75,7 +75,7 @@ SOURCE = emf.cu
 SOURCE += laser.cu
 SOURCE += current.cu
 SOURCE += density/density.cu
-SOURCE += udist.cu
+SOURCE += udist/udist.cu
 SOURCE += species.cu
 SOURCE += cathode.cu
 

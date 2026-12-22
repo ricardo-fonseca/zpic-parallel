@@ -14,7 +14,7 @@
 #include "current.hpp"
 
 #include "density/density.hpp"
-#include "udist.hpp"
+#include "udist/udist.hpp"
 #include "moving_window.hpp"
 
 namespace part3d {

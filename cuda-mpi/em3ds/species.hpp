@@ -15,7 +15,7 @@
 #include "charge.hpp"
 
 #include "density/density.hpp"
-#include "udist.hpp"
+#include "udist/udist.hpp"
 
 namespace part3d {
 
