@@ -76,6 +76,7 @@ SOURCE += laser.cu
 SOURCE += current.cu
 SOURCE += density/density.cu
 SOURCE += udist/udist.cu
+SOURCE += udist/relmax.cu
 SOURCE += species.cu
 SOURCE += cathode.cu
 

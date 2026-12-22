@@ -295,6 +295,14 @@ runs with different numbers of processes. `thermal_corr` momenta are compared
 with a tolerance, since the cell averages are accumulated with shared memory
 atomics (summation order is not deterministic on the GPU).
 
+`test_relmax()` tests the boosted relativistic Maxwellian (Maxwell-Juttner)
+momentum distributions `udist::relmax` (uniform temperature and boost) and
+`udist::relmax_custom` (spatially resolved, using a functor). The algorithm is
+described in `udist/relmax.ipynb`, and the test compares momenta with values
+from the notebook, and the distributions with the exact ones. `relmax_custom`
+is compared, particle by particle, with the sampler evaluated on the host at
+the particle position. The momenta must be bit-identical for all partitions.
+
 `test_push()` sets E and B, on all cells including the guard cells, to linear
 functions of the position of each Yee component (reproduced exactly by the
 linear interpolation), randomizes the particle positions by free streaming a

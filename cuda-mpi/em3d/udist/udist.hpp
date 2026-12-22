@@ -9,11 +9,25 @@ namespace em3d {
 
 namespace udist {
 
+    /**
+     * @brief Base class for momentum distributions
+     *
+     */
     class type {
         public:
         virtual std::unique_ptr<type> clone() const = 0;
-        virtual void set( part3d::particles & part, unsigned int seed ) const = 0;
-        virtual void set( part3d_q::particles & part, unsigned int seed ) const = 0;
+
+        /**
+         * @brief Sets the momentum of all particles
+         *
+         * @param part      Particle data
+         * @param dx        Cell size
+         * @param ref       Position of the lower corner of the global grid in
+         *                  simulation units (e.g. moving window motion)
+         * @param seed      PRNG seed (e.g. species id)
+         */
+        virtual void set( part3d::particles & part, float3 const dx, float3 const ref, unsigned int seed ) const = 0;
+        virtual void set( part3d_q::particles & part, float3 const dx, float3 const ref, unsigned int seed ) const = 0;
         virtual ~type() = default;
     };
     
@@ -26,8 +40,8 @@ namespace udist {
         std::unique_ptr<type> clone() const override { 
             return std::make_unique<none>();
         };
-        void set( part3d::particles & part, unsigned int seed ) const override ;
-        void set( part3d_q::particles & part, unsigned int seed ) const override ;
+        void set( part3d::particles & part, float3 const dx, float3 const ref, unsigned int seed ) const override ;
+        void set( part3d_q::particles & part, float3 const dx, float3 const ref, unsigned int seed ) const override ;
     };
 
     /**
@@ -41,8 +55,8 @@ namespace udist {
         std::unique_ptr<type> clone() const override { 
             return std::make_unique<cold>(ufl);
         };
-        void set( part3d::particles & part, unsigned int seed ) const override ;
-        void set( part3d_q::particles & part, unsigned int seed ) const override ;
+        void set( part3d::particles & part, float3 const dx, float3 const ref, unsigned int seed ) const override ;
+        void set( part3d_q::particles & part, float3 const dx, float3 const ref, unsigned int seed ) const override ;
     };
 
     class thermal : public type {
@@ -55,8 +69,8 @@ namespace udist {
         std::unique_ptr<type> clone() const override { 
             return std::make_unique<thermal>(uth, ufl);
         };
-        void set( part3d::particles & part, unsigned int seed ) const override ;
-        void set( part3d_q::particles & part, unsigned int seed ) const override ;
+        void set( part3d::particles & part, float3 const dx, float3 const ref, unsigned int seed ) const override ;
+        void set( part3d_q::particles & part, float3 const dx, float3 const ref, unsigned int seed ) const override ;
     };
 
     class thermal_corr : public type {
@@ -74,8 +88,8 @@ namespace udist {
         std::unique_ptr<type> clone() const override { 
             return std::make_unique<thermal_corr>(uth, ufl,npmin);
         };
-        void set( part3d::particles & part, unsigned int seed ) const override ;
-        void set( part3d_q::particles & part, unsigned int seed ) const override ;
+        void set( part3d::particles & part, float3 const dx, float3 const ref, unsigned int seed ) const override ;
+        void set( part3d_q::particles & part, float3 const dx, float3 const ref, unsigned int seed ) const override ;
     };
 }
 

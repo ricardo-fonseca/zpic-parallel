@@ -190,7 +190,7 @@ void species_t<P>::initialize( float3 const box_, uint3 const global_ntiles, uin
     inject( particles -> local_range() );
 
     // Set inital velocity distribution
-    udist -> set( *particles, id );
+    udist -> set( *particles, dx, make_float3( mov_window.motion(), 0, 0 ), id );
 }
 
 

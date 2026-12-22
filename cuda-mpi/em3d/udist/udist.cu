@@ -249,16 +249,16 @@ void udist_thermal_corr_set( udist::thermal_corr const & d, P & part, unsigned i
 /*
  * Particle type specific entry points (part3d / part3d_q)
  */
-void udist::none::set( part3d::particles & part, unsigned int seed ) const { udist_none_set( *this, part, seed ); }
-void udist::none::set( part3d_q::particles & part, unsigned int seed ) const { udist_none_set( *this, part, seed ); }
+void udist::none::set( part3d::particles & part, float3 const, float3 const, unsigned int seed ) const { udist_none_set( *this, part, seed ); }
+void udist::none::set( part3d_q::particles & part, float3 const, float3 const, unsigned int seed ) const { udist_none_set( *this, part, seed ); }
 
-void udist::cold::set( part3d::particles & part, unsigned int seed ) const { udist_cold_set( *this, part, seed ); }
-void udist::cold::set( part3d_q::particles & part, unsigned int seed ) const { udist_cold_set( *this, part, seed ); }
+void udist::cold::set( part3d::particles & part, float3 const, float3 const, unsigned int seed ) const { udist_cold_set( *this, part, seed ); }
+void udist::cold::set( part3d_q::particles & part, float3 const, float3 const, unsigned int seed ) const { udist_cold_set( *this, part, seed ); }
 
-void udist::thermal::set( part3d::particles & part, unsigned int seed ) const { udist_thermal_set( *this, part, seed ); }
-void udist::thermal::set( part3d_q::particles & part, unsigned int seed ) const { udist_thermal_set( *this, part, seed ); }
+void udist::thermal::set( part3d::particles & part, float3 const, float3 const, unsigned int seed ) const { udist_thermal_set( *this, part, seed ); }
+void udist::thermal::set( part3d_q::particles & part, float3 const, float3 const, unsigned int seed ) const { udist_thermal_set( *this, part, seed ); }
 
-void udist::thermal_corr::set( part3d::particles & part, unsigned int seed ) const { udist_thermal_corr_set( *this, part, seed ); }
-void udist::thermal_corr::set( part3d_q::particles & part, unsigned int seed ) const { udist_thermal_corr_set( *this, part, seed ); }
+void udist::thermal_corr::set( part3d::particles & part, float3 const, float3 const, unsigned int seed ) const { udist_thermal_corr_set( *this, part, seed ); }
+void udist::thermal_corr::set( part3d_q::particles & part, float3 const, float3 const, unsigned int seed ) const { udist_thermal_corr_set( *this, part, seed ); }
 
 } // namespace em3d

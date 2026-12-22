@@ -3847,7 +3847,7 @@ int test_inject() {
             float3 const ufl = make_float3( 0.5, -0.25, 0.125 );
 
             // cold
-            em3d::udist::cold( ufl ).set( part, 7 );
+            em3d::udist::cold( ufl ).set( part, dx, make_float3( 0, 0, 0 ), 7 );
             {
                 auto hp = host_particles( part );
                 size_t bad = 0;
@@ -3856,7 +3856,7 @@ int test_inject() {
             }
 
             // thermal: global moments
-            em3d::udist::thermal( uth, ufl ).set( part, 7 );
+            em3d::udist::thermal( uth, ufl ).set( part, dx, make_float3( 0, 0, 0 ), 7 );
             auto hp = host_particles( part );
             double m[7] = { 0 };
             for( auto const & h : hp ) {
@@ -3876,7 +3876,7 @@ int test_inject() {
             uint64_t const hth = global_part_hash( hp, parallel.get_comm() );
 
             // thermal_corr: cell fluid velocity is exactly ufl
-            em3d::udist::thermal_corr( uth, ufl, 2 ).set( part, 7 );
+            em3d::udist::thermal_corr( uth, ufl, 2 ).set( part, dx, make_float3( 0, 0, 0 ), 7 );
             hp = host_particles( part );
             std::map< std::array<int,3>, std::array<double,4> > cells;
             for( auto const & h : hp ) {
@@ -3923,6 +3923,420 @@ int test_inject() {
         CHECK( max_cell < 1e-6, "udist::thermal_corr cell fluid velocity error %g", max_cell );
         if ( mpi::rank() == 0 ) printf( "  thermal: mean %.2f sigma, uth %.2f sigma, hash %016llx; thermal_corr: cell mean %.1e, partition difference %.1e\n",
             max_mean, max_std, (unsigned long long) ref_th, max_cell, max_tc );
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Test parameters function for udist::relmax_custom, T in [0.01,1] and
+ *        |beta| <= 0.9, both changing along all directions
+ */
+struct test_relmax_profile {
+    __host__ __device__ em3d::udist::relmax_param operator()( double3 const x ) const {
+        double const s = 0.5 + 0.5 * sin( 0.7 * x.x + 1.1 * x.y - 0.9 * x.z );
+        return { 0.01 + 0.99 * s * s, 0.9 * cos( 1.3 * x.x - 0.8 * x.y + 0.6 * x.z ) };
+    }
+};
+
+/// @brief Constant parameters function for udist::relmax_custom
+struct test_relmax_const {
+    double T, beta;
+    __host__ __device__ em3d::udist::relmax_param operator()( double3 const ) const { return { T, beta }; }
+};
+
+/**
+ * @brief Exact marginal distributions of a boosted relativistic Maxwellian, by
+ *        numerical integration over the rest frame energy (see relmax.ipynb)
+ */
+class relmax_exact {
+    double beta, gamma_b;
+    std::vector<double> w, u, g;
+
+    /// @brief Inverts a cumulative distribution
+    template< class F >
+    static double invert( F cdf, double const p, double lo, double hi ) {
+        for( int i = 0; i < 40; i++ ) {
+            double const m = 0.5 * ( lo + hi );
+            ( cdf( m ) < p ? lo : hi ) = m;
+        }
+        return 0.5 * ( lo + hi );
+    }
+
+    public:
+
+    relmax_exact( double const T, double const beta, int const n = 8000 ) :
+        beta( beta ), gamma_b( 1 / std::sqrt( ( 1 - beta ) * ( 1 + beta ) ) ), w( n ), u( n ), g( n )
+    {
+        double sum = 0;
+        for( int i = 0; i < n; i++ ) {
+            double const y = ( i + 0.5 ) / n * 8;
+            double const t = T * y * y;
+            w[i] = y * y * ( 1 + t ) * std::sqrt( 2 + t ) * std::exp( - y * y );
+            u[i] = std::sqrt( t * ( 2 + t ) );
+            g[i] = 1 + t;
+            sum += w[i];
+        }
+        for( auto & v : w ) v /= sum;
+    }
+
+    /// @brief P( u_par < U )
+    double cdf_par( double const U ) const {
+        double s = 0;
+        for( size_t i = 0; i < w.size(); i++ ) {
+            double const mu = std::clamp( ( U / gamma_b - beta * g[i] ) / u[i], -1.0, 1.0 );
+            s += w[i] * ( ( 1 + mu ) / 2 + beta * u[i] / g[i] * ( mu * mu - 1 ) / 4 );
+        }
+        return s;
+    }
+
+    /// @brief P( u_perp < U )
+    double cdf_perp( double const U ) const {
+        double s = 0;
+        for( size_t i = 0; i < w.size(); i++ ) {
+            double const r = std::min( U / u[i], 1.0 );
+            s += w[i] * r * r / ( 1 + std::sqrt( 1 - r * r ) );
+        }
+        return s;
+    }
+
+    /// @brief Edges of nbin bins with equal probability (inner edges only)
+    std::vector<double> edges_par( int const nbin ) const {
+        double const umax = gamma_b * ( u.back() + g.back() );
+        std::vector<double> e;
+        for( int i = 1; i < nbin; i++ )
+            e.push_back( invert( [&]( double const v ) { return cdf_par( v ); }, double( i ) / nbin, -umax, umax ) );
+        return e;
+    }
+
+    std::vector<double> edges_perp( int const nbin ) const {
+        std::vector<double> e;
+        for( int i = 1; i < nbin; i++ )
+            e.push_back( invert( [&]( double const v ) { return cdf_perp( v ); }, double( i ) / nbin, 0, u.back() ) );
+        return e;
+    }
+};
+
+/**
+ * @brief Chi^2 test for bins with equal probability, returns the deviation as
+ *        an equivalent number of sigma (Wilson-Hilferty)
+ */
+double equal_bins_sigma( std::vector<double> const & h ) {
+    double n = 0, c2 = 0;
+    for( auto const v : h ) n += v;
+    double const e = n / h.size();
+    for( auto const v : h ) c2 += ( v - e ) * ( v - e ) / e;
+    double const ndf = h.size() - 1;
+    double const s2 = 2 / ( 9 * ndf );
+    return ( std::cbrt( c2 / ndf ) - 1 + s2 ) / std::sqrt( s2 );
+}
+
+/**
+ * @brief Injects a uniform density (all cells)
+ */
+template< class P >
+void inject_uniform( P & part, uint3 const ppc, float3 const dx ) {
+    uint3 const ln = part.get_local_ntiles();
+    int const nlt  = ln.x * ln.y * ln.z;
+    float3 const ref = make_float3( 0, 0, 0 );
+    em3d::density::uniform den( 1.0 );
+    int * d_np = gpu::device::malloc<int>( nlt );
+    den.np_inject( part, ppc, dx, ref, part.local_range(), d_np );
+    int const total = gpu::device::exscan_reduce_add( part.get_tile_offset(), d_np, nlt );
+    part.grow_buffer( total );
+    if constexpr ( em3d::has_charge< decltype( part.view() ) > ) den.inject( part, ppc, dx, ref, part.local_range(), 1.0f );
+    else den.inject( part, ppc, dx, ref, part.local_range() );
+    gpu::device::free( d_np );
+}
+
+/**
+ * @brief Compares the particle momenta with a relmax_custom distribution using
+ *        test_relmax_profile, evaluated on the host
+ *
+ * @note  A different host / device rounding may change the outcome of a
+ *        rejection step, giving an unrelated momentum. This has a probability
+ *        of ~1e-7 per particle.
+ *
+ *        Errors are relative to the rest frame energy gamma', since a particle
+ *        moving opposite to the boost can have a much smaller momentum in the
+ *        lab frame. The error in u_perp is large for particles moving along
+ *        the boost direction ( u_perp = u' sqrt( 1 - mu^2 ) ), so the error in
+ *        u_perp^2 is used instead.
+ *
+ * @param nbad      (out) Number of particles with an error above 5e-6
+ * @return          Maximum error of the other particles
+ */
+double relmax_profile_error( std::vector<host_part> const & hp, float3 const dx, float3 const ref,
+    coord::cart3d const dir, unsigned int const seed, uint64_t & nbad )
+{
+    test_relmax_profile const f;
+    double max_err = 0;
+    nbad = 0;
+    for( auto const & h : hp ) {
+        double3 const x = make_double3( ref.x + h.X(0) * dx.x, ref.y + h.X(1) * dx.y, ref.z + h.X(2) * dx.z );
+        auto const p = f( x );
+        // Expected momentum ( par, perp1, perp2 )
+        float3 const r = em3d::udist::detail::relmax_rand( p, h.idx, h.gtile, make_uint2( 12345 + seed, 67890 ) );
+        int const d = static_cast<int>( dir );
+        float const u[3] = { h.u.x, h.u.y, h.u.z };
+        double const perp   = std::hypot( (double) r.y, (double) r.z );
+        double const gamma  = std::sqrt( 1 + (double) r.x * r.x + perp * perp );
+        double const gamma_b = 1 / std::sqrt( ( 1 - p.beta ) * ( 1 + p.beta ) );
+        double const gamma_r = gamma_b * ( gamma - p.beta * r.x );
+        double const e0 = std::abs( u[d] - r.x );
+        double const e1 = std::max( std::abs( u[ ( d + 1 ) % 3 ] - r.y ), std::abs( u[ ( d + 2 ) % 3 ] - r.z ) );
+        double const err = std::max( e0 / ( gamma_b * gamma_r ), e1 * std::max( e1, perp ) / ( gamma_r * gamma_r ) );
+        if ( err < 5e-6 ) max_err = std::max( max_err, err );
+        else nbad++;
+    }
+    return max_err;
+}
+
+/**
+ * @brief Tests the boosted relativistic Maxwellian distributions
+ *
+ * @details Checks:
+ *          - individual momenta and the average energy in a tile, against
+ *            values generated by the python version of the algorithm in
+ *            relmax.ipynb;
+ *          - the u_par and u_perp distributions against the exact values, the
+ *            azimuthal angle, the average velocity (must be beta) and the
+ *            temperature, T = gamma_b < u_perp^2 / 2 gamma >;
+ *          - relmax_custom: identical to relmax for constant parameters, and
+ *            with parameters changing along all directions, against the
+ *            sampler evaluated on the host at the position of each particle,
+ *            including when called by species::initialize();
+ *          - cold beams with gamma_b = 1000 (double precision beta);
+ *          - that the momenta do not depend on the partition or on the
+ *            particle type (part3d / part3d_q).
+ */
+int test_relmax() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    // Different sizes along all directions. The values from the notebook
+    // require 6144 particles per tile.
+    uint3 const tile_dims = make_uint3( 8, 16, 4 );
+    uint3 const ntiles    = make_uint3( 5, 4, 6 );
+    uint3 const gdims     = ntiles * tile_dims;
+    uint3 const ppc       = make_uint3( 3, 2, 2 );
+    float3 const dx       = make_float3( 0.5, 0.4, 0.3 );
+    float3 const ref      = make_float3( 100.25, -3.5, 7.125 );
+    unsigned int const seed = 7;
+
+    using coord::cart3d;
+    struct conf { double T, beta; cart3d dir; };
+    conf const configs[] = {
+        { 0.01, 0.5, cart3d::x }, { 0.3, -0.9, cart3d::y }, { 2, 0.99, cart3d::z },
+        { 1e-4, 0, cart3d::x }, { 100, 0.2, cart3d::y }
+    };
+    int const nconf = std::size( configs );
+
+    // Values from relmax.ipynb (seed = 7). The second particle in each group
+    // of 3 requires more than 1 attempt.
+    struct ref_value { double T, beta; int dir, tile, idx; float u[3]; };
+    ref_value const refs[] = {
+        { 0.01, 0.5, 0, 0, 5, { 0.46098718f, 0.019812973f, -0.06657394f } },
+        { 0.01, 0.5, 0, 0, 108, { 0.48808968f, -0.16497865f, -0.010396024f } },
+        { 0.01, 0.5, 0, 0, 6143, { 0.50865048f, 0.045414615f, 0.020304155f } },
+        { 0.01, 0.5, 0, 37, 5, { 0.71658146f, 0.010323545f, -0.013203498f } },
+        { 0.01, 0.5, 0, 37, 121, { 0.664105f, 0.066898152f, -0.038852509f } },
+        { 0.01, 0.5, 0, 37, 6143, { 0.52284914f, 0.12633255f, -0.18562783f } },
+        { 0.01, 0.5, 0, 63, 5, { 0.72722208f, 0.033272125f, -0.063181274f } },
+        { 0.01, 0.5, 0, 63, 173, { 0.58272105f, 0.10500587f, 0.050154805f } },
+        { 0.01, 0.5, 0, 63, 6143, { 0.53842592f, 0.016332135f, -0.038655326f } },
+        { 0.3, -0.9, 1, 0, 5, { -0.31006482f, -4.0434623f, 0.092277944f } },
+        { 0.3, -0.9, 1, 0, 172, { -0.83463871f, -7.6359291f, -2.4716637f } },
+        { 0.3, -0.9, 1, 0, 6143, { 0.098385483f, -3.1033623f, 0.22006032f } },
+        { 0.3, -0.9, 1, 37, 5, { -0.11013667f, -0.97051191f, 0.086113609f } },
+        { 0.3, -0.9, 1, 37, 121, { -0.57445365f, -2.2376966f, 0.98912239f } },
+        { 0.3, -0.9, 1, 37, 6143, { -0.85919887f, -4.9003916f, 0.58474416f } },
+        { 0.3, -0.9, 1, 63, 5, { -0.51871198f, -1.3105129f, 0.27316085f } },
+        { 0.3, -0.9, 1, 63, 173, { 0.37628409f, -3.4153533f, 0.78780168f } },
+        { 0.3, -0.9, 1, 63, 6143, { -0.44790897f, -3.8672585f, 0.18924454f } },
+        { 2, 0.99, 2, 0, 5, { 1.6027067f, -5.3852844f, 24.473797f } },
+        { 2, 0.99, 2, 0, 108, { -6.543725f, -0.41234863f, 46.18261f } },
+        { 2, 0.99, 2, 0, 6143, { 0.86680615f, 0.38753527f, 6.4472895f } },
+        { 2, 0.99, 2, 37, 5, { 0.21076758f, -0.26956531f, 47.039108f } },
+        { 2, 0.99, 2, 37, 121, { 2.3480856f, -1.3637002f, 62.403137f } },
+        { 2, 0.99, 2, 37, 6143, { 4.5511117f, -6.6872158f, 67.567451f } },
+        { 2, 0.99, 2, 63, 5, { 1.0637946f, -2.0200665f, 83.494606f } },
+        { 2, 0.99, 2, 63, 144, { 3.8154886f, 0.8358044f, 34.158615f } },
+        { 2, 0.99, 2, 63, 6143, { 0.98300457f, -2.326601f, 15.758505f } },
+    };
+
+    // Average gamma of all particles in tile 37 for the first 3 configurations,
+    // also from relmax.ipynb. This is sensitive to small errors in the energy
+    // distribution that are not visible in the statistical tests.
+    double const ref_gamma[] = { 1.1755437, 4.16957293, 58.6809808 };
+    int const ref_tile = 37, ref_np = 6144;
+
+    double max_ref = 0, max_chi = 0, max_mom = 0, max_prof = 0, max_cold = 0;
+    std::vector<uint64_t> ref_hash;
+
+    for_all_partitions( [&]( uint3 const dims ) {
+        if ( ntiles.x < dims.x || ntiles.y < dims.y || ntiles.z < dims.z ) return;
+        mpi::cart3d parallel( dims, make_int3( 1, 1, 1 ) );
+        bool const first = ref_hash.empty();
+
+        part3d::particles part( ntiles, tile_dims, 1, parallel );
+        part3d_q::particles part_q( ntiles, tile_dims, 1, parallel );
+        inject_uniform( part, ppc, dx );
+        inject_uniform( part_q, ppc, dx );
+
+        std::vector<uint64_t> hash;
+
+        for( int ic = 0; ic < nconf; ic++ ) {
+            auto const & c = configs[ic];
+            int const d = static_cast<int>( c.dir );
+
+            // Use a clone, as species::set_udist()
+            em3d::udist::relmax( c.T, c.beta, c.dir ).clone() -> set( part, dx, ref, seed );
+            auto const hp = host_particles( part );
+            hash.push_back( global_part_hash( hp, parallel.get_comm() ) );
+
+            // Same values for part3d_q and for relmax_custom
+            em3d::udist::relmax( c.T, c.beta, c.dir ).set( part_q, dx, ref, seed );
+            CHECK( global_part_hash( host_particles( part_q ), parallel.get_comm() ) == hash.back(),
+                "relmax: part3d_q momenta differ (config %d)", ic );
+            em3d::udist::relmax_custom( test_relmax_const{ c.T, c.beta }, c.dir ).clone() -> set( part, dx, ref, seed );
+            CHECK( global_part_hash( host_particles( part ), parallel.get_comm() ) == hash.back(),
+                "relmax_custom: momenta differ from relmax for constant parameters (config %d)", ic );
+            em3d::udist::relmax_custom( test_relmax_const{ c.T, c.beta }, c.dir ).set( part_q, dx, ref, seed );
+            CHECK( global_part_hash( host_particles( part_q ), parallel.get_comm() ) == hash.back(),
+                "relmax_custom: part3d_q momenta differ from relmax for constant parameters (config %d)", ic );
+
+            // Values from the notebook
+            std::map< std::pair<int,int>, float3 > values;
+            for( auto const & h : hp ) values[ { h.gtile, h.idx } ] = h.u;
+            int found = 0, expected = 0;
+            for( auto const & r : refs ) {
+                if ( r.T != c.T || r.beta != c.beta || r.dir != d ) continue;
+                expected++;
+                auto const v = values.find( { r.tile, r.idx } );
+                if ( v == values.end() ) continue;
+                found++;
+                double const g = std::sqrt( 1 + (double) r.u[0] * r.u[0] + (double) r.u[1] * r.u[1] + (double) r.u[2] * r.u[2] );
+                double const err = std::max( { std::abs( v -> second.x - r.u[0] ), std::abs( v -> second.y - r.u[1] ),
+                    std::abs( v -> second.z - r.u[2] ) } ) / g;
+                CHECK( err < 2e-6, "relmax: T %g, beta %g, tile %d, particle %d: relative difference %g from the notebook",
+                    c.T, c.beta, r.tile, r.idx, err );
+                max_ref = std::max( max_ref, err );
+            }
+            MPI_Allreduce( MPI_IN_PLACE, &found, 1, MPI_INT, MPI_SUM, parallel.get_comm() );
+            CHECK( found == expected && ( ic > 2 || expected == 9 ), "relmax: %d of %d reference particles found", found, expected );
+
+            if ( ic < (int) std::size( ref_gamma ) ) {
+                double sum[2] = { 0, 0 };
+                for( auto const & h : hp ) if ( h.gtile == ref_tile ) {
+                    sum[0] += std::sqrt( 1 + (double) h.u.x * h.u.x + (double) h.u.y * h.u.y + (double) h.u.z * h.u.z );
+                    sum[1] += 1;
+                }
+                MPI_Allreduce( MPI_IN_PLACE, sum, 2, MPI_DOUBLE, MPI_SUM, parallel.get_comm() );
+                double const err = std::abs( sum[0] / sum[1] / ref_gamma[ic] - 1 );
+                CHECK( sum[1] == ref_np && err < 1e-6, "relmax: T %g, beta %g: average gamma relative difference %g from the notebook (%g particles)",
+                    c.T, c.beta, err, sum[1] );
+                max_ref = std::max( max_ref, err );
+            }
+
+            // Distribution (does not depend on the partition, checked below)
+            if ( first ) {
+                int const nbin = 50, nphi = 16;
+                relmax_exact const exact( c.T, c.beta );
+                auto const e0 = exact.edges_par( nbin ), e1 = exact.edges_perp( nbin );
+                std::vector<double> h0( nbin, 0 ), h1( nbin, 0 ), h2( nphi, 0 ), m( 5, 0 );
+                double const gamma_b = 1 / std::sqrt( ( 1 - c.beta ) * ( 1 + c.beta ) );
+                for( auto const & h : hp ) {
+                    double const u[3] = { h.u.x, h.u.y, h.u.z };
+                    double const par = u[d], p1 = u[ ( d + 1 ) % 3 ], p2 = u[ ( d + 2 ) % 3 ];
+                    double const perp = std::hypot( p1, p2 );
+                    h0[ std::upper_bound( e0.begin(), e0.end(), par ) - e0.begin() ]++;
+                    h1[ std::upper_bound( e1.begin(), e1.end(), perp ) - e1.begin() ]++;
+                    h2[ std::min( nphi - 1, (int)( ( std::atan2( p2, p1 ) / M_PI + 1 ) * nphi / 2 ) ) ]++;
+                    double const g = std::sqrt( 1 + par * par + perp * perp );
+                    double const v = par / g, t = gamma_b * perp * perp / ( 2 * g );
+                    m[0] += 1; m[1] += v; m[2] += v * v; m[3] += t; m[4] += t * t;
+                }
+                for( auto * v : { &h0, &h1, &h2, &m } )
+                    MPI_Allreduce( MPI_IN_PLACE, v -> data(), v -> size(), MPI_DOUBLE, MPI_SUM, parallel.get_comm() );
+                CHECK( m[0] == (double) gdims.x * gdims.y * gdims.z * ppc.x * ppc.y * ppc.z, "invalid number of particles" );
+
+                double const chi[3] = { equal_bins_sigma( h0 ), equal_bins_sigma( h1 ), equal_bins_sigma( h2 ) };
+                double const v = m[1] / m[0], t = m[3] / m[0];
+                double const sv = ( v - c.beta ) / std::sqrt( ( m[2] / m[0] - v * v ) / m[0] );
+                double const st = ( t - c.T ) / std::sqrt( ( m[4] / m[0] - t * t ) / m[0] );
+                CHECK( std::abs( chi[0] ) < 4.5, "relmax: T %g, beta %g: u_par distribution deviation %g sigma", c.T, c.beta, chi[0] );
+                CHECK( std::abs( chi[1] ) < 4.5, "relmax: T %g, beta %g: u_perp distribution deviation %g sigma", c.T, c.beta, chi[1] );
+                CHECK( std::abs( chi[2] ) < 4.5, "relmax: T %g, beta %g: azimuthal angle deviation %g sigma", c.T, c.beta, chi[2] );
+                CHECK( std::abs( sv ) < 4.5, "relmax: T %g, beta %g: average velocity %g (%g sigma)", c.T, c.beta, v, sv );
+                CHECK( std::abs( st ) < 4.5, "relmax: T %g, beta %g: temperature %g (%g sigma)", c.T, c.beta, t, st );
+                for( auto const x : chi ) max_chi = std::max( max_chi, std::abs( x ) );
+                max_mom = std::max( { max_mom, std::abs( sv ), std::abs( st ) } );
+            }
+        }
+
+        // A different seed must change the momenta
+        em3d::udist::relmax( configs[0].T, configs[0].beta, configs[0].dir ).set( part, dx, ref, seed + 1 );
+        CHECK( global_part_hash( host_particles( part ), parallel.get_comm() ) != hash[0], "relmax: momenta do not depend on the seed" );
+
+        // Spatially resolved parameters
+        auto check_profile = [&]( char const * msg, std::vector<host_part> const & hp, float3 const dx, float3 const ref,
+            cart3d const dir, unsigned int const seed )
+        {
+            uint64_t nbad, np = hp.size();
+            double const err = relmax_profile_error( hp, dx, ref, dir, seed, nbad );
+            MPI_Allreduce( MPI_IN_PLACE, &nbad, 1, MPI_UINT64_T, MPI_SUM, parallel.get_comm() );
+            MPI_Allreduce( MPI_IN_PLACE, &np, 1, MPI_UINT64_T, MPI_SUM, parallel.get_comm() );
+            CHECK( np > 0 && nbad <= 2, "relmax_custom, %s: %llu of %llu particles have wrong momenta", msg,
+                (unsigned long long) nbad, (unsigned long long) np );
+            max_prof = std::max( max_prof, err );
+            hash.push_back( global_part_hash( hp, parallel.get_comm() ) );
+        };
+        for( auto const dir : coord::cart3d_all ) {
+            em3d::udist::relmax_custom( test_relmax_profile{}, dir ).set( part, dx, ref, seed );
+            check_profile( "part3d", host_particles( part ), dx, ref, dir, seed );
+        }
+        em3d::udist::relmax_custom( test_relmax_profile{} ).set( part_q, dx, ref, seed );
+        check_profile( "part3d_q", host_particles( part_q ), dx, ref, cart3d::x, seed );
+
+        // species::initialize()
+        {
+            int const id = 3;
+            float3 const box = make_float3( dx.x * gdims.x, dx.y * gdims.y, dx.z * gdims.z );
+            float3 const dxs = make_float3( box.x / gdims.x, box.y / gdims.y, box.z / gdims.z );
+            em3d::species s( "electrons", -1.0, ppc );
+            s.set_udist( em3d::udist::relmax_custom( test_relmax_profile{}, cart3d::y ) );
+            s.initialize( box, ntiles, tile_dims, 0.1, id, parallel, false );
+            check_profile( "species", host_particles( s.get_particles() ), dxs, make_float3( 0, 0, 0 ), cart3d::y, id );
+        }
+
+        // Cold beams, gamma_b = 1000. With a float beta this would be 1024
+        {
+            double const gamma_b = 1000;
+            double const beta = std::sqrt( ( gamma_b - 1 ) * ( gamma_b + 1 ) ) / gamma_b;
+            double const u0 = std::sqrt( ( gamma_b - 1 ) * ( gamma_b + 1 ) );
+            for( int i = 0; i < 2; i++ ) {
+                if ( i == 0 ) em3d::udist::relmax( 0, -beta, cart3d::z ).set( part, dx, ref, seed );
+                else em3d::udist::relmax_custom( test_relmax_const{ 0, -beta }, cart3d::z ).set( part, dx, ref, seed );
+                double err = 0;
+                for( auto const & h : host_particles( part ) )
+                    err = std::max( { err, std::abs( h.u.z / u0 + 1 ), (double) std::abs( h.u.x ), (double) std::abs( h.u.y ) } );
+                CHECK( err < 1e-6, "%s: cold beam relative error %g", i ? "relmax_custom" : "relmax", err );
+                max_cold = std::max( max_cold, err );
+            }
+        }
+
+        // Partition independence
+        if ( first ) ref_hash = hash;
+        for( size_t i = 0; i < hash.size(); i++ )
+            CHECK( hash[i] == ref_hash[i], "relmax: momenta depend on the partition (%u,%u,%u), case %zu", dims.x, dims.y, dims.z, i );
+
+        nconfig++;
+    });
+
+    if ( mpi::rank() == 0 ) {
+        printf( "  notebook values: %.1e, distributions: %.2f sigma, velocity / temperature: %.2f sigma\n", max_ref, max_chi, max_mom );
+        printf( "  spatial profile: %.1e, cold beams: %.1e, hash %016llx\n", max_prof, max_cold, (unsigned long long) ref_hash.front() );
     }
 
     return test_result( __func__, nconfig );
@@ -6519,6 +6933,7 @@ int main( int argc, char *argv[] ) {
     errors += test_dep_current();
     errors += test_current();
     errors += test_inject();
+    errors += test_relmax();
     errors += test_push();
     errors += test_species();
     errors += test_species_q();

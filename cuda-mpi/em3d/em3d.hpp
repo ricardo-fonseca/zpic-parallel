@@ -15,6 +15,7 @@
 #include "current.hpp"
 #include "species.hpp"
 #include "density/custom.cuh"
+#include "udist/relmax.cuh"
 
 namespace em3d {
 
