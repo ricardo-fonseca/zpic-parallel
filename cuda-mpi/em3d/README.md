@@ -538,7 +538,8 @@ KB per SM):
 
 - 8³ is a good starting point: 2 blocks of the particle kernel fit in an SM.
 - 16×8×8 and 8×8×16 cost the same shared memory, with 1 block per SM.
-- Larger tiles do not fit in the particle kernel with fixed64, the default.
+- Larger tiles do not fit in the particle kernel with fixed64, the default: the
+  code stops with an error message in the first iteration.
 - A moving window needs 1 more guard cell along x (e.g. 68 KB for 8³ and
   113 KB for 16×8×8, with fixed64).
 - The total number of guard cells (lower + upper) must not exceed the tile

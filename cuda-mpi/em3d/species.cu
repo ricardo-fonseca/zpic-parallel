@@ -1548,6 +1548,44 @@ inline void dispatch_pusher( species_base::pusher p, F && f ) {
 }
 
 /**
+ * @brief Sets the shared memory size of the fused push / move / deposit
+ *        kernel, stopping the code if the tiles are too large for the device
+ *
+ * @note emf checks the shared memory required for the E and B tiles, but this
+ *       kernel also requires the current accumulator. The other particle
+ *       kernels do not require more memory than the E and B tiles.
+ *
+ * @param kernel        Kernel function
+ * @param shm_size      Shared memory size in bytes
+ * @param fp32_size     Shared memory size in bytes when using deposit::fp32,
+ *                      suggested in the error message if smaller and if it fits
+ * @param name          Species name
+ * @param tile_dims     Tile size
+ */
+template< class K >
+void set_fused_shmem_size( K * const kernel, size_t const shm_size, size_t const fp32_size,
+    std::string const & name, uint3 const tile_dims )
+{
+    cudaError_t const err = gpu::block::set_shmem_size( kernel, shm_size );
+    if ( err == cudaSuccess ) return;
+
+    size_t const max_size = gpu::block::shared_mem_size();
+
+    // Not a size issue (the kernel may also use some static shared memory)
+    if ( shm_size + 1024 < max_size ) gpu::check_err( err, "unable to set the shared memory size" );
+
+    auto kb = []( size_t const bytes ) { return std::to_string( ( bytes + 1023 ) / 1024 ) + " kB"; };
+
+    std::string msg = "species " + name + ": " + to_string( tile_dims ) + " tiles are too large, the push / move /"
+        " deposit kernel requires " + kb( shm_size ) + " of shared memory (the maximum is " + kb( max_size ) +
+        "). Use smaller tiles";
+    if ( fp32_size < shm_size && fp32_size < max_size ) {
+        msg += ", or float current deposition (species::deposit::fp32, " + kb( fp32_size ) + ")";
+    }
+    util::fatal( msg );
+}
+
+/**
  * @brief Advance particle momenta, move particles, deposit current and
  *        (optionally) shift particle cell indices in a single (fused) kernel
  *
@@ -1610,15 +1648,19 @@ bool species_t<P>::push_move( grid::tiled3d_vec3<float> const & E, grid::tiled3d
             using A = typename decltype(ac)::type;
             size_t const shm_size = 2 * E.tile_vol * sizeof(float3) +
                 3 * J.tile_vol * A::planes * sizeof( typename A::word );
+            // Size with float current deposition, for the error message
+            size_t const fp32_size = 2 * E.tile_vol * sizeof(float3) + 3 * J.tile_vol * sizeof(float);
             int const block = opt_fused_block<A>;
             if ( track ) {
-                gpu::block::set_shmem_size( kernel::push_move_deposit<type, A, true, view_type>, shm_size );
+                set_fused_shmem_size( kernel::push_move_deposit<type, A, true, view_type>, shm_size,
+                    fp32_size, name, E.tile_dims );
                 kernel::push_move_deposit<type, A, true> <<< grid, block, shm_size >>> (
                     particles -> view(), E.cview(), B.cview(), alpha, J.view(),
                     dt_dx, dx_dt, q, deposit_max_np, shift, d_energy, d_nmove, nseg, exit
                 );
             } else {
-                gpu::block::set_shmem_size( kernel::push_move_deposit<type, A, false, view_type>, shm_size );
+                set_fused_shmem_size( kernel::push_move_deposit<type, A, false, view_type>, shm_size,
+                    fp32_size, name, E.tile_dims );
                 kernel::push_move_deposit<type, A, false> <<< grid, block, shm_size >>> (
                     particles -> view(), E.cview(), B.cview(), alpha, J.view(),
                     dt_dx, dx_dt, q, deposit_max_np, shift, d_energy, d_nmove, nseg, exit
