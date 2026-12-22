@@ -139,6 +139,12 @@ options). The test configurations used depend on the number of processes, with
 If NVSHMEM reports that the symmetric heap is too small, increase
 `NVSHMEM_SYMMETRIC_SIZE` (e.g. `export NVSHMEM_SYMMETRIC_SIZE=2G`).
 
+`test_relmax()` tests the boosted relativistic Maxwellian (Maxwell-Juttner)
+momentum distributions `udist::relmax` (uniform temperature and boost) and
+`udist::relmax_custom` (spatially resolved, using a functor). These are the same
+as in em3d, and the algorithm is described in `../em3d/udist/relmax.ipynb`. The
+hash printed by the test must be the same as in the em3d test.
+
 `test_save()` writes charge, current, field (real and k-space) and species
 diagnostic files; check them with (requires numpy):
 

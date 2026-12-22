@@ -80,6 +80,7 @@ SOURCE = charge.cu current.cu emf.cu laser.cu
 
 SOURCE += density/density.cu
 SOURCE += udist/udist.cu
+SOURCE += udist/relmax.cu
 SOURCE += species.cu
 
 SOURCE += part3d/particles.cu
