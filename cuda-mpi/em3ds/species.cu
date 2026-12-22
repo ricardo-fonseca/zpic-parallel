@@ -1972,7 +1972,9 @@ void species_t<P>::save_phasespace( phasespace::quantity quant, float2 const ran
 
     dep_phasespace( d_data, quant, range, size );
 
-    // Add contributions from all parallel nodes to root node
+    // Add contributions from all parallel nodes to root node. The deposit must
+    // be complete before MPI accesses the data
+    gpu::device::sync();
     particles -> parallel.reduce( d_data, size, mpi::sum );
 
     // Save file (data is on root node)
@@ -2056,7 +2058,9 @@ void species_t<P>::save_phasespace(
     float * d_data = gpu::device::malloc<float>( size0 * size1 );
     dep_phasespace( d_data, quant0, range0, size0, quant1, range1, size1 );
 
-    // Add contributions from all parallel nodes to root node
+    // Add contributions from all parallel nodes to root node. The deposit must
+    // be complete before MPI accesses the data
+    gpu::device::sync();
     particles -> parallel.reduce( d_data, size0 * size1, mpi::sum );
 
     // Save file (data is on root node)
