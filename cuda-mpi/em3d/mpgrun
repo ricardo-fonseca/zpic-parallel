@@ -57,23 +57,49 @@ export CUDA_MPS_PIPE_DIRECTORY=${CUDA_MPS_PIPE_DIRECTORY:-/tmp/mps_pipe_$USER}
 export CUDA_MPS_LOG_DIRECTORY=${CUDA_MPS_LOG_DIRECTORY:-/tmp/mps_log_$USER}
 mkdir -p "$CUDA_MPS_PIPE_DIRECTORY" "$CUDA_MPS_LOG_DIRECTORY"
 
-STARTED_MPS=0
-if pgrep -u "$USER" -x nvidia-cuda-mps-control >/dev/null; then
+# The daemon is shared by all concurrent mpgrun runs: the first one starts it,
+# and the last one to finish stops it. A daemon that was not started by mpgrun
+# is never stopped.
+#   mutex   held while starting / stopping the daemon
+#   users   shared lock, held by each run while it uses the daemon
+#   owned   pid of the daemon started by mpgrun
+MPS_STATE="${CUDA_MPS_PIPE_DIRECTORY%/}.mpgrun"
+exec 8>"$MPS_STATE.mutex" 9>"$MPS_STATE.users"
+
+mps_running() {
+    echo get_server_list | nvidia-cuda-mps-control >/dev/null 2>&1
+}
+
+mps_pid() {
+    cat "$CUDA_MPS_PIPE_DIRECTORY/nvidia-cuda-mps-control.pid" 2>/dev/null || true
+}
+
+mps_owned() {
+    [[ -s "$MPS_STATE.owned" && "$(cat "$MPS_STATE.owned")" == "$(mps_pid)" ]]
+}
+
+cleanup() {
+    flock 8
+    flock -u 9
+    if mps_owned && flock -n -x 9; then
+        echo "[mpgrun] Stopping MPS daemon"
+        echo quit | nvidia-cuda-mps-control || true
+        rm -f "$MPS_STATE.owned"
+    fi
+}
+
+flock 8
+if mps_running; then
     echo "[mpgrun] Using already running MPS daemon"
 else
     echo "[mpgrun] Starting MPS daemon"
-    nvidia-cuda-mps-control -d
-    STARTED_MPS=1
+    nvidia-cuda-mps-control -d 8>&- 9>&-
     sleep 1
+    mps_pid > "$MPS_STATE.owned"
 fi
-
-cleanup() {
-    if (( STARTED_MPS )); then
-        echo "[mpgrun] Stopping MPS daemon"
-        echo quit | nvidia-cuda-mps-control || true
-    fi
-}
+flock -s 9
 trap cleanup EXIT
+flock -u 8
 
 # Split the GPU evenly so the active thread percentages sum to <= 100
 export CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=$(( 100 / NP ))
@@ -85,4 +111,4 @@ export NVSHMEM_DISABLE_NCCL=1          # NCCL doesn't support MPG anyway
 echo "[mpgrun] $NP processes on GPU $GPU, ${CUDA_MPS_ACTIVE_THREAD_PERCENTAGE}% SMs each"
 echo "[mpgrun] $MPIRUN -np $NP $BIN $*"
 
-"$MPIRUN" -np "$NP" "$BIN" "$@"
+"$MPIRUN" -np "$NP" "$BIN" "$@" 8>&- 9>&-
