@@ -139,10 +139,11 @@ void species_t<P>::initialize( float3 const box_, uint3 const global_ntiles, uin
 
         // Particles injected by the moving window are always at rest. Setting
         // their momentum is not enough: plasma flowing in through the upper x
-        // edge between window moves would be missing
-        if ( ! udist -> at_rest() ) {
-            util::fatal( "species " + name + ": a temperature or fluid velocity cannot be used with a moving window,"
-                " particles must be initially at rest (udist::none)" );
+        // edge between window moves would be missing. Beams moving forward are
+        // allowed, there should be no beam particles ahead of the window.
+        if ( ! udist -> moving_window() ) {
+            util::fatal( "species " + name + ": a temperature or a backward / transverse fluid velocity cannot be used"
+                " with a moving window, particles must be initially at rest or a cold beam moving forward (udist::none, udist::cold)" );
         }
         mov_window.init( dx.x );
     }

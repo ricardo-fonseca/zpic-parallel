@@ -283,12 +283,14 @@ object:
 The x axis of the field and current diagnostics is offset by the window
 motion.
 
-Particles must be initially at rest: `species::initialize()` stops the code if
-a species with a temperature or fluid velocity (any `udist` other than `none`
-or `cold` with u = 0) is used with a moving window. The particles injected by
-the window are always at rest, and setting their momentum would not be enough,
-since the plasma flowing in through the upper x edge between window moves would
-also be required to get the correct density.
+Particles must be initially at rest, or a cold beam moving forward (`udist::none`,
+or `udist::cold` with ufl.x > 0): `species::initialize()` stops the code if a
+species with a temperature, or with a backward or transverse fluid velocity, is
+used with a moving window. The particles injected by the window are always at
+rest, and setting their momentum would not be enough, since the plasma flowing in
+through the upper x edge between window moves would also be required to get the
+correct density. For the same reason the density of a beam must be 0 ahead of the
+window (this is not checked).
 
 ### Cathode
 

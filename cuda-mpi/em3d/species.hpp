@@ -363,7 +363,10 @@ public:
      * @param moving_window     Use a moving window along x (requires
      *                          species_base::bc::open x boundaries, the default
      *                          for non periodic x, and particles initially at
-     *                          rest, i.e. no temperature or fluid velocity)
+     *                          rest or a cold beam moving forward, i.e. no
+     *                          temperature). Particles injected by the window
+     *                          are at rest, so the density of a beam must be 0
+     *                          ahead of the window.
      */
     virtual void initialize( float3 const box_, uint3 const global_ntiles, uint3 const tile_dims,
     double const dt_, int const id_, mpi::cart3d & parallel, bool const moving_window ) = 0;
@@ -678,7 +681,10 @@ public:
      * @param moving_window     Use a moving window along x (requires
      *                          species_base::bc::open x boundaries, the default
      *                          for non periodic x, and particles initially at
-     *                          rest, i.e. no temperature or fluid velocity)
+     *                          rest or a cold beam moving forward, i.e. no
+     *                          temperature). Particles injected by the window
+     *                          are at rest, so the density of a beam must be 0
+     *                          ahead of the window.
      */
     void initialize( float3 const box_, uint3 const global_ntiles, uint3 const tile_dims,
     double const dt_, int const id_, mpi::cart3d & parallel, bool const moving_window ) override;
