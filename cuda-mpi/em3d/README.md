@@ -224,13 +224,31 @@ em3d::field::electric( em3d::field::uniform{ 0, 0, 0.1 } ).add( sim.emf );
   open boundaries (so a uniform field does not change at an open boundary). The
   code stops if any value is not finite.
 - The boundary conditions must be set before adding the fields.
-- The values are not modified: div E must match the charge density, and div B is
-  only 0 to second order in the cell size, unless each B component does not
-  depend on the position along its own direction. The solver preserves any
-  difference. The fields must also satisfy the boundary conditions.
+- The values are not modified: div E must match the charge density, and with
+  `field::magnetic` div B is only 0 to second order in the cell size, unless each
+  B component does not depend on the position along its own direction (see
+  below). The solver preserves any difference. The fields must also satisfy the
+  boundary conditions.
 - With a moving window the position includes the window motion, and the field is
   only added to the cells inside the window at the time of the call, not to the
   ones that enter it later.
+
+`em3d::field::vector_potential` sets B from its vector potential, returned by the
+functor. B = ∇ × A is calculated with the finite differences of the Yee grid, so
+the discrete div B is 0 (to single precision round off). With periodic
+boundaries only B needs to be periodic, not A:
+
+```cpp
+struct flux_rope {
+    double A0, y0, z0, w;
+    __device__ double3 operator()( double3 x ) const {
+        double const r2 = ( x.y - y0 ) * ( x.y - y0 ) + ( x.z - z0 ) * ( x.z - z0 );
+        return { A0 * exp( - r2 / ( w * w ) ), 0, 0 };
+    }
+};
+
+em3d::field::vector_potential( flux_rope{ 1.0, 12.8, 12.8, 2.0 } ).add( sim.emf );
+```
 
 ### Moving window
 
@@ -537,12 +555,18 @@ that div B = 0 by construction and the transverse E fields have no DC
 component along x: the longitudinal E (`lon_x()`) is 0 behind the pulse.
 
 `test_field()` adds E and B fields defined by functors to existing fields
-(`field::electric`, `field::magnetic`), and compares all values, guard cells
-included, with a host calculation, for periodic, open, PEC and PMC boundaries.
-Adding E must not change B (and vice versa), and the results must be
-bit-identical for all partitions and tile sizes. It also checks that a cavity
-mode set in this way follows the exact solution, that uniform fields do not
-change with open boundaries, and the positions with a moving window.
+(`field::electric`, `field::magnetic`, `field::vector_potential`), and compares
+all values, guard cells included, with a host calculation, for periodic, open,
+PEC and PMC boundaries. Adding E must not change B (and vice versa), and the
+results must be bit-identical for all partitions and tile sizes. It also checks
+that a cavity mode set in this way follows the exact solution, that uniform
+fields do not change with open boundaries, and the positions with a moving
+window.
+
+`test_vector_potential()` checks that with `field::vector_potential` the
+discrete div B is 0 to round off, also after advancing the fields (as a control,
+this must not happen with `field::magnetic`), the second order convergence to
+the analytic B field, and uniform fields with a non periodic vector potential.
 
 `test_tiled_grid()` (3D version of em2ds `test_tiled_grid()`) sets every tile
 to its global index, exchanges guard cells, shifts the grid left by 10 cells

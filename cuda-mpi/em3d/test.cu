@@ -2797,16 +2797,19 @@ struct test_field_inside {
 };
 
 /**
- * @brief Tests field::electric and field::magnetic
+ * @brief Tests field::electric, field::magnetic and field::vector_potential
  *
  * @details For several boundary conditions, tile sizes, and all partitions:
- *          - Values: starting from non zero fields, adds E and then B, and
- *            compares all values, including all guard cells, with a host
- *            calculation. Adding E must not change B and vice versa, and the
- *            fields must be bit-identical for all partitions and tile sizes.
+ *          - Values: starting from non zero fields, adds E, then B, and then B
+ *            from a vector potential, and compares all values, including all
+ *            guard cells, with a host calculation. Adding E must not change B
+ *            and vice versa, and the fields must be bit-identical for all
+ *            partitions and tile sizes.
  *          - Cavity mode: E and B are set from the exact mode at t > 0 (both
  *            non zero), and compared with the exact solution after 20
- *            iterations.
+ *            iterations. B is set with field::magnetic and with
+ *            field::vector_potential (the discrete curl of the E mode is
+ *            proportional to the B mode).
  *          Also checks that:
  *          - uniform E and B fields with open boundaries do not change when
  *            advancing the fields (this requires the guard cells);
@@ -2854,6 +2857,18 @@ int test_field() {
         return ( c == 0 ) ? v.x : ( ( c == 1 ) ? v.y : v.z );
     };
 
+    // Host value of component c of the discrete curl of f at cell (i,j,k)
+    auto host_curl = [&]( auto const & f, int const c, int const i, int const j, int const k ) {
+        double const d[3] = { dx.x, dx.y, dx.z };
+        int const c1 = ( c + 1 ) % 3, c2 = ( c + 2 ) % 3;
+        // Derivative of component q of f along direction dir
+        auto deriv = [&]( int const q, int const dir ) {
+            return ( host_value( f, true, q, i + ( dir == 0 ), j + ( dir == 1 ), k + ( dir == 2 ) ) -
+                     host_value( f, true, q, i, j, k ) ) / d[ dir ];
+        };
+        return deriv( c2, c1 ) - deriv( c1, c2 );
+    };
+
     // All values, including guard cells
     auto get_all = []( grid::tiled3d_vec3<float> & g ) {
         std::vector<float3> v;
@@ -2884,7 +2899,7 @@ int test_field() {
         return v;
     };
 
-    test_field_func const E0{ 0.5, 0.3 }, B0{ 0.7, 1.9 }, fE{ 1.3, -0.8 }, fB{ 0.9, 2.6 };
+    test_field_func const E0{ 0.5, 0.3 }, B0{ 0.7, 1.9 }, fE{ 1.3, -0.8 }, fB{ 0.9, 2.6 }, fA{ 0.6, 0.7 };
 
     // Values and cavity modes
     for( auto const & c : configs ) {
@@ -2924,7 +2939,9 @@ int test_field() {
                     emf.set_bc( c.bc );
                     expected.set_bc( c.bc );
 
-                    auto fill = [&]( em3d::emf & e, bool const added ) {
+                    // added: 0 - initial fields, 1 - after adding E and B,
+                    //        2 - after also adding B from a vector potential
+                    auto fill = [&]( em3d::emf & e, int const added ) {
                         fill_all( * e.E, [&]( int q, int i, int j, int k, bool ) -> float {
                             if ( ! direct( i, j, k ) ) return 1e30f;
                             float const v = host_value( E0, true, q, i, j, k );
@@ -2932,13 +2949,14 @@ int test_field() {
                         } );
                         fill_all( * e.B, [&]( int q, int i, int j, int k, bool ) -> float {
                             if ( ! direct( i, j, k ) ) return 1e30f;
-                            float const v = host_value( B0, false, q, i, j, k );
-                            return added ? v + host_value( fB, false, q, i, j, k ) : v;
+                            float v = host_value( B0, false, q, i, j, k );
+                            if ( added > 0 ) v += host_value( fB, false, q, i, j, k );
+                            if ( added > 1 ) v += host_curl( fA, q, i, j, k );
+                            return v;
                         } );
                         e.update_gc();
                     };
-                    fill( emf, false );
-                    fill( expected, true );
+                    fill( emf, 0 );
 
                     auto const B_before = get_all( * emf.B );
                     em3d::field::electric( fE ).add( emf );
@@ -2948,27 +2966,37 @@ int test_field() {
                     em3d::field::magnetic( fB ).add( emf );
                     CHECK( same( E_before, get_all( * emf.E ) ), "%s: field::magnetic changed E", c.name );
 
-                    // The function is evaluated in double precision, so (almost)
-                    // all values must be identical
-                    double err[2] = { 0, 0 };
-                    long ndiff = 0, ntotal = 0;
-                    for( int q = 0; q < 2; q++ ) {
-                        auto const a = get_all( q == 0 ? * emf.E      : * emf.B      );
-                        auto const b = get_all( q == 0 ? * expected.E : * expected.B );
-                        for( size_t i = 0; i < a.size(); i++ ) {
-                            double const e = std::max( { std::abs( double( a[i].x ) - b[i].x ),
-                                std::abs( double( a[i].y ) - b[i].y ), std::abs( double( a[i].z ) - b[i].z ) } );
-                            if ( ! ( e <= err[q] ) ) err[q] = std::isfinite( e ) ? e : 1e30;
-                            if ( e != 0 ) ndiff++;
-                            ntotal++;
-                        }
-                        err[q] = comm_max( err[q], parallel.get_comm() );
-                        CHECK( err[q] < 5e-7, "%s: %s max. error %g (pdims %u,%u,%u tile %u,%u,%u)", c.name,
-                            q == 0 ? "E" : "B", err[q], dims.x, dims.y, dims.z, td.x, td.y, td.z );
-                        max_err = std::max( max_err, err[q] );
-                    }
+                    auto compare = [&]( int const added ) {
+                        fill( expected, added );
 
-                    CHECK( ndiff <= ntotal / 1000, "%s: %ld of %ld values are not identical", c.name, ndiff, ntotal );
+                        // The function is evaluated in double precision, so (almost)
+                        // all values must be identical
+                        double err[2] = { 0, 0 };
+                        long ndiff = 0, ntotal = 0;
+                        for( int q = 0; q < 2; q++ ) {
+                            auto const a = get_all( q == 0 ? * emf.E      : * emf.B      );
+                            auto const b = get_all( q == 0 ? * expected.E : * expected.B );
+                            for( size_t i = 0; i < a.size(); i++ ) {
+                                double const e = std::max( { std::abs( double( a[i].x ) - b[i].x ),
+                                    std::abs( double( a[i].y ) - b[i].y ), std::abs( double( a[i].z ) - b[i].z ) } );
+                                if ( ! ( e <= err[q] ) ) err[q] = std::isfinite( e ) ? e : 1e30;
+                                if ( e != 0 ) ndiff++;
+                                ntotal++;
+                            }
+                            err[q] = comm_max( err[q], parallel.get_comm() );
+                            CHECK( err[q] < 5e-7, "%s: %s max. error %g (pdims %u,%u,%u tile %u,%u,%u)", c.name,
+                                q == 0 ? "E" : "B", err[q], dims.x, dims.y, dims.z, td.x, td.y, td.z );
+                            max_err = std::max( max_err, err[q] );
+                        }
+
+                        CHECK( ndiff <= ntotal / 1000, "%s: %ld of %ld values are not identical", c.name, ndiff, ntotal );
+                    };
+                    compare( 1 );
+
+                    auto const E_added = get_all( * emf.E );
+                    em3d::field::vector_potential( fA ).add( emf );
+                    CHECK( same( E_added, get_all( * emf.E ) ), "%s: field::vector_potential changed E", c.name );
+                    compare( 2 );
 
                     uint64_t const cs = checksum( emf, parallel.get_comm() );
                     if ( ! have_ref ) { ref = cs; have_ref = true; }
@@ -2976,15 +3004,23 @@ int test_field() {
                         c.name, dims.x, dims.y, dims.z, td.x, td.y, td.z );
                 }
 
-                // Cavity mode
-                if ( ! open ) {
+                // Cavity mode, B from the field or from a vector potential
+                if ( ! open ) for( bool const vecpot : { false, true } ) {
                     em3d::emf emf( ntiles, td, fbox, dt, parallel );
                     emf.set_bc( c.bc );
 
                     yee_standing const mode( make_int3( 1, 2, 1 ), c.bc, box, gdims, dt, double3{ 0.3, -1.0, 0.7 } );
                     double const t0 = 0.6 / mode.w;
                     em3d::field::electric( test_field_mode( mode, true,  t0 ) ).add( emf );
-                    em3d::field::magnetic( test_field_mode( mode, false, t0 ) ).add( emf );
+                    if ( vecpot ) {
+                        // From the exact mode: curl E0 = - 2 sin( w dt / 2 ) / ( dt cos( w dt / 2 ) ) B0
+                        test_field_mode A( mode, true, 0 );
+                        double const f = - std::sin( mode.w * t0 ) * dt / ( 2 * std::tan( mode.w * dt / 2 ) );
+                        A.amp = make_double3( f * A.amp.x, f * A.amp.y, f * A.amp.z );
+                        em3d::field::vector_potential( A ).add( emf );
+                    } else {
+                        em3d::field::magnetic( test_field_mode( mode, false, t0 ) ).add( emf );
+                    }
 
                     int const niter = 20;
                     for( int i = 0; i < niter; i++ ) emf.advance();
@@ -3007,6 +3043,7 @@ int test_field() {
                     // off in dx, and to include the upper wall nodes.
                     double3 const fin = make_double3( box.x + 1e-6, box.y + 1e-6, box.z + 1e-6 );
                     em3d::field::electric( test_field_inside{ fin } ).add( emf );
+                    em3d::field::vector_potential( test_field_inside{ fin } ).add( emf );
                 }
                 n++;
             }
@@ -3057,6 +3094,178 @@ int test_field() {
         }
         nconfig++;
     });
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Periodic vector potential, 3 waves along different directions, for
+ *        test_vector_potential()
+ */
+struct test_vecpot_A {
+    /// @brief 2 pi / box
+    double3 k;
+    static constexpr double amp = 0.1;
+
+    /// @brief Phases of A.x, A.y and A.z
+    __host__ __device__ double3 phase( double3 const p ) const {
+        return make_double3(
+            k.x * p.x + 2 * k.y * p.y + k.z * p.z + 0.3,
+            2 * k.x * p.x + k.y * p.y - k.z * p.z + 1.2,
+            k.x * p.x - k.y * p.y + 2 * k.z * p.z + 2.1 );
+    }
+
+    __host__ __device__ double3 operator()( double3 const p ) const {
+        double3 const a = phase( p );
+        return make_double3( amp * cos( a.x ), amp * cos( a.y ), amp * cos( a.z ) );
+    }
+};
+
+/// @brief Analytic curl of test_vecpot_A
+struct test_vecpot_B {
+    test_vecpot_A A;
+
+    __host__ __device__ double3 operator()( double3 const p ) const {
+        double3 const a = A.phase( p );
+        double const sx = A.amp * sin( a.x ), sy = A.amp * sin( a.y ), sz = A.amp * sin( a.z );
+        return make_double3(     A.k.y * sz -     A.k.z * sy,
+                             -   A.k.z * sx +     A.k.x * sz,
+                             - 2 * A.k.x * sy + 2 * A.k.y * sx );
+    }
+};
+
+/// @brief Non periodic vector potential of a uniform B field
+struct test_vecpot_uniform {
+    double3 B;
+
+    __host__ __device__ double3 operator()( double3 const p ) const {
+        return make_double3( B.y * p.z, B.z * p.x, B.x * p.y );
+    }
+};
+
+/**
+ * @brief Maximum value of the discrete div B, in units of 1 / dx (local)
+ */
+double max_div_b( em3d::emf & emf ) {
+    float3 const dx = emf.get_dx();
+    double const d = std::min( { dx.x, dx.y, dx.z } );
+    auto v = emf.B -> view();
+    std::vector<float3> h( v.buffer_size() );
+    gpu::device::memcpy_tohost( h.data(), v.d_buffer, h.size() );
+    size_t const sy = v.tile_ystride(), sz = v.tile_zstride();
+
+    double max = 0;
+    for( unsigned t = 0; t < v.local_ntiles.x * v.local_ntiles.y * v.local_ntiles.z; t++ ) {
+        float3 const * const B = & h[ t * v.tile_vol + v.inner_offset ];
+        for( unsigned k = 0; k < v.tile_dims.z; k++ ) for( unsigned j = 0; j < v.tile_dims.y; j++ ) for( unsigned i = 0; i < v.tile_dims.x; i++ ) {
+            float3 const * const b = & B[ k * sz + j * sy + i ];
+            double const div = ( double( b[ 1].x ) - b[0].x ) / dx.x +
+                               ( double( b[sy].y ) - b[0].y ) / dx.y +
+                               ( double( b[sz].z ) - b[0].z ) / dx.z;
+            max = std::max( max, std::abs( div * d ) );
+        }
+    }
+    return max;
+}
+
+/**
+ * @brief Tests the B field obtained from a vector potential
+ *        (field::vector_potential), see also test_field()
+ *
+ * @details For all partitions, with periodic and open boundaries, checks that:
+ *          - the discrete div B is 0 (round off) after adding the field, and
+ *            after advancing it 20 iterations. As a control, this must not be
+ *            the case for the same field added with field::magnetic;
+ *          - B converges to the analytic curl of A with second order in the
+ *            cell size;
+ *          - uniform fields (the vector potential is not periodic) are exact,
+ *            and do not change when advancing the fields.
+ */
+int test_vector_potential() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    float3 const box = make_float3( 3.6, 2.0, 1.8 );
+    uint3  const td  = make_uint3( 6, 4, 4 );
+    test_vecpot_A const A{ make_double3( 2 * M_PI / box.x, 2 * M_PI / box.y, 2 * M_PI / box.z ) };
+    test_vecpot_B const B{ A };
+
+    double max_div = 0, max_div_adv = 0, min_control = 1e30, order_min = 1e30, order_max = 0;
+
+    for( int const periodic : { 1, 0 } ) {
+        for_all_partitions( [&]( uint3 const dims ) {
+            uint3 const nt0 = make_uint3( 6, 6, 6 );
+            if ( nt0.x < dims.x || nt0.y < dims.y || nt0.z < dims.z ) return;
+            mpi::cart3d parallel( dims, make_int3( periodic, periodic, periodic ) );
+            auto global_max = [&]( double v ) {
+                MPI_Allreduce( MPI_IN_PLACE, &v, 1, MPI_DOUBLE, MPI_MAX, parallel.get_comm() );
+                return v;
+            };
+
+            double err[2];
+            for( int res = 0; res < 2; res++ ) {
+                uint3 const ntiles = make_uint3( nt0.x << res, nt0.y << res, nt0.z << res );
+                uint3 const gdims = ntiles * td;
+                float3 const dx = make_float3( box.x / gdims.x, box.y / gdims.y, box.z / gdims.z );
+                double const dt = 0.95 * em3d::emf::courant( dx );
+
+                // Difference to the analytic field
+                em3d::emf emf( ntiles, td, box, dt, parallel );
+                em3d::field::vector_potential( A ).add( emf );
+                err[res] = 0;
+                visit_all( * emf.B, [&]( float3 const & v, int i, int j, int k, bool inner ) {
+                    if ( ! inner ) return;
+                    double const x = i * dx.x, y = j * dx.y, z = k * dx.z;
+                    double const hx = 0.5 * dx.x, hy = 0.5 * dx.y, hz = 0.5 * dx.z;
+                    err[res] = std::max( { err[res],
+                        std::abs( v.x - B( make_double3( x, y + hy, z + hz ) ).x ),
+                        std::abs( v.y - B( make_double3( x + hx, y, z + hz ) ).y ),
+                        std::abs( v.z - B( make_double3( x + hx, y + hy, z ) ).z ) } );
+                });
+                err[res] = global_max( err[res] );
+
+                if ( res > 0 ) continue;
+
+                double const div0 = global_max( max_div_b( emf ) );
+                for( int i = 0; i < 20; i++ ) emf.advance();
+                double const div1 = global_max( max_div_b( emf ) );
+                CHECK( div0 < 5e-7, "div B is not 0: %g / dx (periodic %d, pdims %u,%u,%u)", div0, periodic, dims.x, dims.y, dims.z );
+                CHECK( div1 < 3e-6, "div B is not 0 after advancing the fields: %g / dx (periodic %d, pdims %u,%u,%u)", div1, periodic, dims.x, dims.y, dims.z );
+                max_div = std::max( max_div, div0 );
+                max_div_adv = std::max( max_div_adv, div1 );
+
+                em3d::emf control( ntiles, td, box, dt, parallel );
+                em3d::field::magnetic( B ).add( control );
+                double const div2 = global_max( max_div_b( control ) );
+                CHECK( div2 > 1e-4, "control: div B with field::magnetic is too small (%g / dx)", div2 );
+                min_control = std::min( min_control, div2 );
+
+                // Uniform field
+                em3d::emf uni( ntiles, td, box, dt, parallel );
+                em3d::field::vector_potential( test_vecpot_uniform{ make_double3( 0.1, 0.2, -0.3 ) } ).add( uni );
+                for( int i = 0; i < 20; i++ ) uni.advance();
+                double du = 0;
+                visit_all( * uni.B, [&]( float3 const & v, int, int, int, bool ) {
+                    du = std::max( { du, std::abs( v.x - 0.1 ), std::abs( v.y - 0.2 ), std::abs( v.z + 0.3 ) } );
+                });
+                visit_all( * uni.E, [&]( float3 const & v, int, int, int, bool ) {
+                    du = std::max( { du, double( std::abs( v.x ) ), double( std::abs( v.y ) ), double( std::abs( v.z ) ) } );
+                });
+                du = global_max( du );
+                CHECK( du < 5e-8, "uniform field: max. error %g (periodic %d, pdims %u,%u,%u)", du, periodic, dims.x, dims.y, dims.z );
+            }
+
+            double const order = std::log2( err[0] / err[1] );
+            CHECK( order > 1.9 && order < 2.1, "order of convergence %g, errors %g, %g", order, err[0], err[1] );
+            order_min = std::min( order_min, order );
+            order_max = std::max( order_max, order );
+            nconfig++;
+        });
+    }
+    if ( mpi::root() ) {
+        printf( "  div B (1/dx): %.1e, after 20 iterations %.1e, field::magnetic (control) %.1e\n", max_div, max_div_adv, min_control );
+        printf( "  order of convergence: %.2f - %.2f\n", order_min, order_max );
+    }
 
     return test_result( __func__, nconfig );
 }
@@ -7282,6 +7491,7 @@ int main( int argc, char *argv[] ) {
     errors += test_laser();
     errors += test_gaussian();
     errors += test_field();
+    errors += test_vector_potential();
     errors += test_dep_current();
     errors += test_current();
     errors += test_inject();
