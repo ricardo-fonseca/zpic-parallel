@@ -1067,10 +1067,52 @@ inline void dispatch_pusher( species_base::pusher p, F && f ) {
 }
 
 /**
+ * @brief Sets the shared memory size of a particle kernel that deposits
+ *        current and charge, stopping the code if the tiles are too large for
+ *        the device
+ *
+ * @note emf checks the shared memory required for the E and B tiles, but the
+ *       kernels using this function require more memory, because of the current
+ *       and charge accumulators
+ *
+ * @param kernel        Kernel function
+ * @param shm_size      Shared memory size in bytes
+ * @param fp32_size     Shared memory size in bytes when using deposit::fp32,
+ *                      suggested in the error message if smaller and if it fits
+ * @param desc          Kernel description (for the error message)
+ * @param name          Species name
+ * @param tile_dims     Tile size
+ */
+template< class K >
+void set_deposit_shmem_size( K * const kernel, size_t const shm_size, size_t const fp32_size,
+    char const * const desc, std::string const & name, uint3 const tile_dims )
+{
+    cudaError_t const err = gpu::block::set_shmem_size( kernel, shm_size );
+    if ( err == cudaSuccess ) return;
+
+    size_t const max_size = gpu::block::shared_mem_size();
+
+    // Not a size issue (the kernel may also use some static shared memory)
+    if ( shm_size + 1024 < max_size ) gpu::check_err( err, "unable to set the shared memory size" );
+
+    auto kb = []( size_t const bytes ) { return std::to_string( ( bytes + 1023 ) / 1024 ) + " kB"; };
+
+    std::string msg = "species " + name + ": " + to_string( tile_dims ) + " tiles are too large, the " + desc +
+        " kernel requires " + kb( shm_size ) + " of shared memory (the maximum is " + kb( max_size ) +
+        "). Use smaller tiles";
+    if ( fp32_size < shm_size && fp32_size < max_size ) {
+        msg += ", or float current / charge deposition (species::deposit::fp32, " + kb( fp32_size ) + ")";
+    }
+    util::fatal( msg );
+}
+
+/**
  * @brief Launches the move / deposit kernel with accumulator type A
+ *
+ * @param name      Species name (for error messages)
  */
 template< class A, class V >
-void launch_move_deposit( dim3 const grid_dim,
+void launch_move_deposit( std::string const & name, dim3 const grid_dim,
     V const part,
     grid::tiled3d_vec3<float> & J, grid::tiled3d<float> & rho,
     float3 const dt_dx, float const q, int const max_np,
@@ -1081,7 +1123,9 @@ void launch_move_deposit( dim3 const grid_dim,
 
     int const block = kernel::opt_move_block<A>;
 
-    gpu::block::set_shmem_size( kernel::move_deposit<A,V>, shm_size );
+    // Size with float deposition, for the error message
+    size_t const fp32_size = ( 3 * J.tile_vol + rho.tile_vol ) * sizeof( float );
+    set_deposit_shmem_size( kernel::move_deposit<A,V>, shm_size, fp32_size, "move / deposit", name, J.tile_dims );
     kernel::move_deposit<A,V> <<< grid_dim, block, shm_size >>> (
         part, J.view(), rho.view(), dt_dx, q, max_np, d_nmove
     );
@@ -1125,7 +1169,7 @@ void species_t<P>::move( grid::tiled3d_vec3<float> & J, grid::tiled3d<float> & r
     // Launch the move / deposit kernel for the accumulator type
     acc::dispatch( deposit_type, [&] ( auto ac ) {
         using A = typename decltype(ac)::type;
-        launch_move_deposit< A >( grid, particles -> view(), J, rho, dt_dx, q, deposit_max_np, d_nmove );
+        launch_move_deposit< A >( name, grid, particles -> view(), J, rho, dt_dx, q, deposit_max_np, d_nmove );
     });
 }
 
@@ -1157,9 +1201,10 @@ void species_t<P>::move( )
  *
  * @tparam type     Pusher type
  * @tparam A        Shared memory accumulator type (see acc::)
+ * @param name      Species name (for error messages)
  */
 template< species_base::pusher type, class A, class V >
-void launch_push_move( dim3 const grid_dim,
+void launch_push_move( std::string const & name, dim3 const grid_dim,
     V const part,
     grid::tiled3d_vec3<float> const & E, grid::tiled3d_vec3<float> const & B, float const alpha,
     grid::tiled3d_vec3<float> & J, grid::tiled3d<float> & rho,
@@ -1171,7 +1216,10 @@ void launch_push_move( dim3 const grid_dim,
         ( 3 * J.tile_vol + rho.tile_vol ) * A::planes * sizeof( typename A::word );
     int const block = kernel::opt_fused_block<A>;
 
-    gpu::block::set_shmem_size( kernel::push_move_deposit<type, A, V>, shm_size );
+    // Size with float deposition, for the error message
+    size_t const fp32_size = 2 * E.tile_vol * sizeof(float3) + ( 3 * J.tile_vol + rho.tile_vol ) * sizeof( float );
+    set_deposit_shmem_size( kernel::push_move_deposit<type, A, V>, shm_size, fp32_size,
+        "push / move / deposit", name, E.tile_dims );
     kernel::push_move_deposit<type, A, V> <<< grid_dim, block, shm_size >>> (
         part, E.cview(), B.cview(), alpha, J.view(), rho.view(), dt_dx, q, max_np, d_energy, d_nmove, exit
     );
@@ -1226,7 +1274,7 @@ void species_t<P>::push_move( grid::tiled3d_vec3<float> const & E, grid::tiled3d
         constexpr auto type = decltype(pc)::value;
         acc::dispatch( deposit_type, [&] ( auto ac ) {
             using A = typename decltype(ac)::type;
-            launch_push_move< type, A >( grid, particles -> view(), E, B, alpha, J, rho,
+            launch_push_move< type, A >( name, grid, particles -> view(), E, B, alpha, J, rho,
                 dt_dx, q, deposit_max_np, d_energy, d_nmove, exit );
         });
     });

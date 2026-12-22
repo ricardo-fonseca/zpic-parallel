@@ -66,6 +66,11 @@
     tiles), so it uses 512 thread blocks (`opt_fused_block`, 2 blocks / SM,
     64 registers). `species::move( current, charge )` (move / deposit only)
     is used by `advance( current, charge )`
+  - This limits the tile size: on an A100 (163 kB of shared memory per block)
+    16 x 8 x 8 tiles fit (126 kB), but 16 x 16 x 8 tiles only fit with float
+    accumulation (156 kB, vs. 218 kB for fixed64), and 16^3 tiles do not fit.
+    The code stops with an error message in the first iteration if the tiles
+    are too large
   - The push / move / deposit kernel also tracks the particles leaving their
     tiles (`part3d::tile_exit`, `common/part/tile_exit3d.cuh`), so the
     following `tile_sort( ..., bnd_checked = true )` skips `bnd_check()`
