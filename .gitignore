@@ -59,6 +59,13 @@ CURRENT/
 /cuda-mpi/*/zpic_test
 /legacy/*/zpic
 
+# User simulations: the programs built by zpicc in the examples folders (files
+# without an extension), and a folder for the users' own simulations
+/cuda-mpi/examples/*/*
+!/cuda-mpi/examples/*/*.*
+/cuda-mpi/runs/
+.zpicc.lock
+
 python/build
 
 # Build artefacts of the setuptools Python packages (zdf, visxd), left by

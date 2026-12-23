@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+#
+# zpicc - build a user simulation, defined in a single C++ file
+#
+# Usage:  zpicc <code> <file> [-o name]
+#
+#   code      simulation code: em3d
+#   file      simulation file (.cpp or .cu), with its own main(), see
+#             common/zpic.hpp and the examples/ folder
+#   -o name   name of the program, defaults to the name of the file without
+#             the extension, in the current folder
+#
+# The simulation file is always compiled. The code itself is only compiled the
+# first time, or after it was changed, with the options set in its Makefile.
+#
+# Optional environment overrides:
+#   JOBS=8    number of files compiled at the same time (default: number of
+#             CPU cores, up to 8)
+
+set -euo pipefail
+
+# Codes that support user simulations
+CODES="em3d"
+
+usage() {
+    echo "Usage: zpicc <code> <file.cpp|file.cu> [-o name]"
+    echo "Available codes: $CODES"
+}
+
+error() {
+    echo "zpicc: $1" >&2
+    exit 1
+}
+
+out=
+args=()
+while (( $# > 0 )); do
+    case $1 in
+        -h|--help) usage; exit 0 ;;
+        -o) (( $# > 1 )) && [[ -n $2 ]] || error "option -o requires a name"
+            out=$2; shift 2 ;;
+        -*) error "unknown option '$1', use -h for help" ;;
+        *)  args+=( "$1" ); shift ;;
+    esac
+done
+(( ${#args[@]} == 2 )) || { usage >&2; exit 1; }
+code=${args[0]}
+file=${args[1]}
+
+[[ " $CODES " == *" $code "* ]] || error "unknown code '$code', available codes: $CODES"
+
+case $file in
+    *.cpp|*.cu) ;;
+    *) error "'$file' is not a .cpp or .cu file" ;;
+esac
+[[ -f $file ]] || error "file '$file' not found"
+
+if [[ -z $out ]]; then
+    out=$(basename "$file")
+    out=${out%.*}
+fi
+[[ ! -d $out ]] || error "'$out' is a folder, use -o to choose another name"
+[[ ! $out -ef $file ]] || error "the program would replace '$file', use -o to choose another name"
+[[ -d $(dirname "$out") ]] || error "folder '$(dirname "$out")' not found"
+
+cores=$(nproc)
+JOBS=${JOBS:-$(( cores < 8 ? cores : 8 ))}
+
+# Folder with the codes (this script may be called through a link)
+root=$(dirname "$(readlink -f "$0")")
+
+# The paths are read from the environment by the Makefile, as make does not
+# support names with spaces
+SIM_FILE=$(realpath "$file")
+SIM_TARGET=$(realpath "$(dirname "$out")")/$(basename "$out")
+export SIM_FILE SIM_TARGET
+
+# Wait for any other zpicc building the same code
+exec 9>"$root/$code/.zpicc.lock"
+flock 9
+
+make --no-print-directory -C "$root/$code" -j "$JOBS" sim 9>&- ||
+    error "unable to build '$file'"

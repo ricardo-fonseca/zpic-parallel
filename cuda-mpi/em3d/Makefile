@@ -147,6 +147,20 @@ $(TEST_TARGET) : $(OBJS) $(TEST_OBJ)
 	@echo "$(LINKMSG) $(@F)"
 	@$(CXX) $(CXXFLAGS) -o $@ $(OBJS) $(TEST_OBJ) $(LDFLAGS)
 
+# User simulation, use the zpicc script (../zpicc) to build it. The paths are
+# read from the environment, as they may have spaces:
+#   SIM_FILE   - simulation file, with its own main()
+#   SIM_TARGET - program
+SIM_OBJ := $(OBJDIR)/zpicc/sim.o
+
+.PHONY: sim
+sim : $(OBJS)
+	@echo "$(CUDAMSG) $$(basename "$$SIM_FILE")"
+	@mkdir -p $(dir $(SIM_OBJ))
+	@$(CXX) $(CXXFLAGS) --x cu -c -o $(SIM_OBJ) "$$SIM_FILE"
+	@echo "$(LINKMSG) $$(basename "$$SIM_TARGET")"
+	@$(CXX) $(CXXFLAGS) -o "$$SIM_TARGET" $(OBJS) $(SIM_OBJ) $(LDFLAGS)
+
 # --------------------------------------------------------------------------- #
 # Compilation rules
 #
