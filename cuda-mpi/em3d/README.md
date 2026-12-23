@@ -45,11 +45,11 @@ mpirun -np 4 ./lwfa -p 1,2,2    # parallel partition, optional
 ```
 
 See `examples/em3d/lwfa.cpp` for a complete simulation. The file must include
-`em3d.hpp` and `zpic.hpp`, and also `laser.hpp` or `cathode.hpp` if they are
-used. Parameters are added with `zpic::param.add( name, default, description )`
-before calling `zpic::init( argc, argv )`, and read with
-`zpic::param.get( name )` after it. The type of the default value sets the type
-of the parameter, so use e.g. `2.0` for real parameters.
+`em3d.hpp` and `zpic.hpp`. Parameters are added with
+`zpic::param.add( name, default, description )` before calling
+`zpic::init( argc, argv )`, and read with `zpic::param.get( name )` after it.
+The type of the default value sets the type of the parameter, so use e.g. `2.0`
+for real parameters.
 
 `zpicc` accepts `.cpp` and `.cu` files, both are compiled with nvcc. It builds
 the code when required, using the options in the em3d `Makefile`. The

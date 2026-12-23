@@ -19,7 +19,6 @@
 #include <iostream>
 
 #include "em3d.hpp"
-#include "laser.hpp"
 #include "zpic.hpp"
 
 int main( int argc, char * argv[] ) {

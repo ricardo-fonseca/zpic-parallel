@@ -14,6 +14,8 @@
 #include "emf.hpp"
 #include "current.hpp"
 #include "species.hpp"
+#include "cathode.hpp"
+#include "laser.hpp"
 #include "density/custom.cuh"
 #include "udist/relmax.cuh"
 #include "field.cuh"
