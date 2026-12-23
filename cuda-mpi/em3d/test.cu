@@ -45,6 +45,7 @@
 #include "species.hpp"
 #include "cathode.hpp"
 #include "em3d.hpp"
+#include "zpic.hpp"
 
 /// @brief Number of failed checks on the local process
 static int nerr = 0;
@@ -7649,28 +7650,287 @@ int run_error_case( std::string const & name ) {
     return 1;
 }
 
+/**
+ * @brief Tests the run parameters (zpic::parameters): types, conversions,
+ *        command line values, error messages of parse() and output
+ *
+ * The errors that abort the code are tested separately, see startup_cases.
+ */
+int test_param() {
+    test_header( __func__ );
+
+    auto const setup = []( zpic::parameters & p ) {
+        p.add( "a0", 2.0, "Laser amplitude" );
+        p.add( "w", 0.1f, "Float default" );
+        p.add( "nmax", 100, "Iterations" );
+        p.add( "np", 8u, "Unsigned" );
+        p.add( "diag", true, "Diagnostics" );
+        p.add( "name", "run", "Run name" );
+        p.add( "path", std::string( "out" ), "Path" );
+    };
+
+    // Default values, converted by assignment, get<T>() and as an argument
+    {
+        zpic::parameters p;
+        setup( p );
+        CHECK( p.parse( {} ).empty(), "error with no arguments" );
+        float const a0 = p.get( "a0" );
+        double const w = p.get( "w" );
+        float const wf = p.get( "w" );
+        int const nmax = p.get( "nmax" );
+        double const nmaxd = p.get( "nmax" );
+        unsigned int const np = p.get( "np" );
+        bool const diag = p.get( "diag" );
+        std::string const name = p.get( "name" );
+        std::string path;
+        path = p.get( "path" );
+        CHECK( a0 == 2.0f && w == 0.1 && wf == 0.1f, "wrong real values %g %.17g %g", a0, w, wf );
+        CHECK( nmax == 100 && nmaxd == 100.0 && np == 8, "wrong integers %d %g %u", nmax, nmaxd, np );
+        CHECK( diag, "wrong logical value" );
+        CHECK( name == "run" && path == "out", "wrong text %s %s", name.c_str(), path.c_str() );
+        CHECK( 2 * p.get<float>( "a0" ) == 4.0f, "wrong get<float>()" );
+        float3 const v = make_float3( p.get( "a0" ), 0, 0 );
+        CHECK( v.x == 2.0f, "wrong value as function argument" );
+    }
+
+    // Values from the command line
+    {
+        zpic::parameters p;
+        setup( p );
+        auto const msg = p.parse( { "a0=-4.5e-1", "nmax=-7", "np=12", "diag=false", "name=a=b c", "path=" } );
+        CHECK( msg.empty(), "unexpected error: %s", msg.c_str() );
+        CHECK( p.get<double>( "a0" ) == -0.45, "wrong a0" );
+        CHECK( p.get<float>( "w" ) == 0.1f, "w changed" );
+        CHECK( p.get<int>( "nmax" ) == -7 && p.get<unsigned int>( "np" ) == 12, "wrong integers" );
+        CHECK( ! p.get<bool>( "diag" ), "wrong diag" );
+        CHECK( p.get<std::string>( "name" ) == "a=b c" && p.get<std::string>( "path" ).empty(), "wrong text" );
+
+        std::ostringstream out, help, val;
+        p.print( out );
+        p.help( help );
+        val << p.get( "a0" ) << ' ' << p.get( "diag" );
+        CHECK( out.str() == "Parameters:\n"
+            "  a0   = -0.45 (default 2)\n  w    = 0.1\n  nmax = -7 (default 100)\n"
+            "  np   = 12 (default 8)\n  diag = false (default true)\n"
+            "  name = a=b c (default run)\n  path =  (default out)\n", "wrong print():\n%s", out.str().c_str() );
+        CHECK( help.str().find( "  a0    Laser amplitude (real, default 2)\n" ) != std::string::npos &&
+               help.str().find( "  nmax  Iterations (integer, default 100)\n" ) != std::string::npos &&
+               help.str().find( "  diag  Diagnostics (true/false, default true)\n" ) != std::string::npos,
+               "wrong help():\n%s", help.str().c_str() );
+        CHECK( val.str() == "-0.45 false", "wrong output of get(): %s", val.str().c_str() );
+    }
+
+    // Other forms of valid values
+    {
+        zpic::parameters p;
+        setup( p );
+        CHECK( p.parse( { "a0=3", "diag=1" } ).empty() && p.get<float>( "a0" ) == 3.0f && p.get<bool>( "diag" ),
+            "wrong a0=3 or diag=1" );
+        zpic::parameters q;
+        setup( q );
+        CHECK( q.parse( { "diag=0" } ).empty() && ! q.get<bool>( "diag" ), "wrong diag=0" );
+    }
+
+    // Invalid arguments
+    std::vector< std::pair< std::vector< std::string >, std::string > > const invalid = {
+        { { "a0" },               "invalid argument 'a0'" },
+        { { "b0=1" },             "unknown parameter 'b0'" },
+        { { "=1" },               "unknown parameter ''" },
+        { { "a0=1", "a0=1" },     "a0 was set more than once" },
+        { { "a0=" },              "invalid value '' for parameter a0 (real)" },
+        { { "a0=2x" },            "invalid value '2x' for parameter a0 (real)" },
+        { { "a0=1,5" },           "invalid value '1,5' for parameter a0 (real)" },
+        { { "a0=nan" },           "invalid value 'nan' for parameter a0 (real)" },
+        { { "a0=inf" },           "invalid value 'inf' for parameter a0 (real)" },
+        { { "a0=1e999" },         "invalid value '1e999' for parameter a0 (real)" },
+        { { "nmax=2.5" },         "invalid value '2.5' for parameter nmax (integer)" },
+        { { "nmax=99999999999999999999" }, "invalid value '99999999999999999999' for parameter nmax" },
+        { { "diag=yes" },         "invalid value 'yes' for parameter diag (true/false)" }
+    };
+    for ( auto const & [ args, expected ] : invalid ) {
+        zpic::parameters p;
+        setup( p );
+        auto const msg = p.parse( args );
+        CHECK( msg.find( expected ) != std::string::npos, "wrong error message for %s: '%s'",
+            args.back().c_str(), msg.c_str() );
+    }
+
+    return test_result( __func__, 3 + invalid.size() );
+}
+
+/**
+ * @brief Tests the command line options and the parallel partition
+ */
+int test_options() {
+    test_header( __func__ );
+    using strings = std::vector< std::string >;
+
+    // Arguments, number of processes, partition, other arguments
+    struct { strings args; int nproc; std::vector< unsigned int > partition; bool silent, help; strings other; }
+    const valid[] = {
+        { {},                                    4, {},          false, false, {} },
+        { { "-s", "a0=-4", "-p", "2,1,3", "b=" }, 6, { 2, 1, 3 }, true,  false, { "a0=-4", "b=" } },
+        { { "-p", "1,4" },                       4, { 1, 4 },    false, false, {} },
+        { { "bad", "-x", "-h" },                 1, {},          false, true,  { "bad", "-x", "-h" } },
+        { { "--help" },                          1, {},          false, true,  { "--help" } }
+    };
+    int n = 0;
+    for ( auto const & t : valid ) {
+        zpic::detail::options opt;
+        strings args = t.args;
+        auto const msg = opt.parse( args, t.nproc );
+        CHECK( msg.empty(), "case %d, unexpected error: %s", n, msg.c_str() );
+        CHECK( opt.partition == t.partition && opt.silent == t.silent && opt.help == t.help,
+            "case %d, wrong options", n );
+        CHECK( args == t.other, "case %d, wrong remaining arguments", n );
+        n++;
+    }
+
+    struct { strings args; int nproc; std::string msg; } const invalid[] = {
+        { { "-x" },               1, "unknown option '-x'" },
+        { { "-p" },               1, "option -p requires a value" },
+        { { "-p", "1" },          1, "invalid parallel partition '1'" },
+        { { "-p", "" },           1, "invalid parallel partition ''" },
+        { { "-p", "1,0,1" },      1, "invalid parallel partition" },
+        { { "-p", "1,-1" },       1, "invalid parallel partition" },
+        { { "-p", "1,1," },       1, "invalid parallel partition" },
+        { { "-p", "1,1,1,1" },    1, "invalid parallel partition" },
+        { { "-p", "2,2" },        2, "does not match the number of MPI processes (2)" },
+        // (the product is 2^64 + 1944160904)
+        { { "-p", "4779374,927324,4162145" }, 1944160904, "does not match the number of MPI processes" }
+    };
+    for ( auto const & t : invalid ) {
+        zpic::detail::options opt;
+        strings args = t.args;
+        auto const msg = opt.parse( args, t.nproc );
+        CHECK( msg.find( t.msg ) != std::string::npos, "wrong error message for %s: '%s'",
+            t.args.back().c_str(), msg.c_str() );
+        n++;
+    }
+
+    // Conversion to the partition types
+    auto const here = std::source_location::current();
+    uint2 const p2 = zpic::partition_type( 6, { 1, 6 }, here );
+    uint3 const p3 = zpic::partition_type( 6, { 1, 2, 3 }, here );
+    CHECK( p2.x == 1 && p2.y == 6, "wrong 2D partition" );
+    CHECK( p3.x == 1 && p3.y == 2 && p3.z == 3, "wrong 3D partition" );
+    uint2 const a2 = zpic::partition_type( 6, {}, here );
+    uint3 const a3 = zpic::partition_type( 12, {}, here );
+    CHECK( a2.x == 3 && a2.y == 2, "wrong automatic 2D partition %u,%u", a2.x, a2.y );
+    CHECK( a3.x == 3 && a3.y == 2 && a3.z == 2, "wrong automatic 3D partition %u,%u,%u", a3.x, a3.y, a3.z );
+
+    // main() called zpic::init() with -s ntest=3
+    CHECK( zpic::param.get<int>( "ntest" ) == 3, "parameter not set by zpic::init()" );
+    CHECK( zpic::detail::run_options.silent, "options not set by zpic::init()" );
+    uint3 const tiles = make_uint3( 8, 8, 8 );
+    em3d::simulation sim( tiles, make_uint3( 4, 4, 4 ), make_float3( 1, 1, 1 ), 0.01, zpic::partition() );
+    CHECK( static_cast<int>( sim.parallel.dims.x * sim.parallel.dims.y * sim.parallel.dims.z ) == mpi::size(),
+        "wrong partition of the simulation" );
+
+    return test_result( __func__, n + 5 );
+}
+
+/**
+ * @brief Test case for a fatal error in the startup code (zpic.hpp)
+ */
+struct startup_case {
+    /// @brief Name (-e option)
+    char const * name;
+    /// @brief Text expected in the error message
+    char const * msg;
+    /// @brief Code causing the error, called before zpic::init()
+    void (*run)();
+};
+
+/// @brief Calls zpic::init() with the specified arguments
+void startup( std::vector< std::string > args ) {
+    args.insert( args.begin(), "zpic_test" );
+    std::vector< char * > argv;
+    for ( auto & a : args ) argv.push_back( a.data() );
+    argv.push_back( nullptr );
+    zpic::init( args.size(), argv.data() );
+}
+
+#define STARTUP_CASE( name, msg, ... ) { name, msg, []() { __VA_ARGS__; } }
+
+startup_case const startup_cases[] = {
+    STARTUP_CASE( "param_name", "invalid parameter name 'a 0'", zpic::param.add( "a 0", 1, "" ) ),
+    STARTUP_CASE( "param_name_empty", "invalid parameter name ''", zpic::param.add( "", 1, "" ) ),
+    STARTUP_CASE( "param_name_digit", "invalid parameter name '0a'", zpic::param.add( "0a", 1, "" ) ),
+    STARTUP_CASE( "param_twice", "parameter a0 was already added",
+        zpic::param.add( "a0", 1.0, "" ); zpic::param.add( "a0", 1.0, "" ) ),
+    STARTUP_CASE( "param_late", "must be added before calling zpic::init()",
+        startup( {} ); zpic::param.add( "a0", 1.0, "" ) ),
+    STARTUP_CASE( "param_early", "a0 can only be used after calling zpic::init()",
+        zpic::param.add( "a0", 1.0, "" ); float const a0 = zpic::param.get( "a0" ); std::cout << a0 ),
+    STARTUP_CASE( "param_unknown", "unknown parameter a1", startup( {} ); zpic::param.get( "a1" ) ),
+    STARTUP_CASE( "param_real_int", "n is real, it cannot be used as integer",
+        zpic::param.add( "n", 1.0, "" ); startup( {} ); zpic::param.get<int>( "n" ) ),
+    STARTUP_CASE( "param_int_bool", "n is integer, it cannot be used as true/false",
+        zpic::param.add( "n", 1, "" ); startup( {} ); zpic::param.get<bool>( "n" ) ),
+    STARTUP_CASE( "param_bool_int", "n is true/false, it cannot be used as integer",
+        zpic::param.add( "n", true, "" ); startup( {} ); zpic::param.get<int>( "n" ) ),
+    STARTUP_CASE( "param_text_real", "n is text, it cannot be used as real",
+        zpic::param.add( "n", "1", "" ); startup( {} ); zpic::param.get<float>( "n" ) ),
+    STARTUP_CASE( "param_real_text", "n is real, it cannot be used as text",
+        zpic::param.add( "n", 1.0, "" ); startup( {} ); zpic::param.get<std::string>( "n" ) ),
+    STARTUP_CASE( "param_negative", "n = -1 is out of range",
+        zpic::param.add( "n", 1, "" ); startup( { "n=-1" } ); zpic::param.get<unsigned int>( "n" ) ),
+    STARTUP_CASE( "param_range", "x = 1e+50 is out of range",
+        zpic::param.add( "x", 1.0, "" ); startup( { "x=1e50" } ); zpic::param.get<float>( "x" ) ),
+    STARTUP_CASE( "startup_param", "unknown parameter 'a0', use -h for help", startup( { "a0=1" } ) ),
+    STARTUP_CASE( "startup_option", "unknown option '-x', use -h for help", startup( { "-x" } ) ),
+    STARTUP_CASE( "startup_twice", "zpic::init() can only be called once", startup( {} ); startup( {} ) ),
+    STARTUP_CASE( "partition_early", "zpic::partition() can only be used after", zpic::partition() ),
+    STARTUP_CASE( "partition_dims", "must have 3 values for this simulation, not 2",
+        startup( { "-p", "1," + std::string( getenv( "OMPI_COMM_WORLD_SIZE" ) ? getenv( "OMPI_COMM_WORLD_SIZE" ) : "1" ) } );
+        uint3 const p = zpic::partition(); std::cout << p )
+};
+#undef STARTUP_CASE
+
+/// @brief Checks that MPI was finalized when the program ends, see zpic::init()
+void check_finalized() {
+    int finalized = 0;
+    MPI_Finalized( & finalized );
+    if ( ! finalized ) {
+        std::cerr << "FAIL: MPI was not finalized at the end of the program" << std::endl;
+        std::_Exit( 3 );
+    }
+}
+
 int main( int argc, char *argv[] ) {
 
     // List of the error test cases (name|message), for the test_errors script
     if ( argc == 2 && std::string( argv[1] ) == "-l" ) {
+        for( auto const & c : startup_cases ) std::cout << c.name << '|' << c.msg << '\n';
         for( auto const & c : error_cases ) std::cout << c.name << '|' << c.msg << '\n';
         return 0;
     }
 
-    // Initialize the MPI environment
-    mpi::init( & argc, & argv );
+    // Single error test case, startup code (these call zpic::init())
+    if ( argc == 3 && std::string( argv[1] ) == "-e" ) {
+        for( auto const & c : startup_cases ) {
+            if ( std::string( argv[2] ) != c.name ) continue;
+            c.run();
+            std::cout << "error case " << c.name << ": the code did not stop\n";
+            return 1;
+        }
+    }
 
-    // Initialize the gpu device
-    gpu::parallel_init( MPI_COMM_WORLD );
+    // Initialize MPI and the gpu device. (functions registered by atexit()
+    // run in reverse order, check_finalized() is the last one)
+    std::atexit( check_finalized );
+    zpic::param.add( "ntest", 1, "Test parameter" );
+    startup( { "-s", "ntest=3" } );
 
     // Single error test case
     if ( argc == 3 && std::string( argv[1] ) == "-e" ) {
-        int const failed = run_error_case( argv[2] );
-        mpi::finalize();
-        return failed;
+        return run_error_case( argv[2] );
     }
 
     int errors = 0;
+    errors += test_param();
+    errors += test_options();
     errors += test_cart3d();
     errors += test_tiled3d();
     test_save();
@@ -7714,8 +7974,6 @@ int main( int argc, char *argv[] ) {
                   << ansi::reset << std::endl;
     }
 
-    // Finalize the MPI environment
-    mpi::finalize();
-
+    // (MPI is finalized automatically)
     return errors != 0;
 }
