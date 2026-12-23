@@ -553,17 +553,6 @@ void move_deposit(
 }
 
 /**
- * @brief No-op replacement for part2d::tile_exit, used by the fused push /
- *        move / deposit kernel when the particles leaving their tiles are not
- *        tracked
- */
-struct no_tile_exit {
-    __device__ no_tile_exit( part2d::tile_exit_view const &, int const ) {}
-    __device__ void check( int const, int2 const ) {}
-    __device__ void finish( int const ) {}
-};
-
-/**
  * @brief Fused kernel for advancing particle momenta, moving particles and
  *        depositing current and charge
  *
@@ -574,14 +563,13 @@ struct no_tile_exit {
  *       ( 3 * current.tile_vol + charge.tile_vol ) * A::planes * 4 bytes of
  *       dynamic shared memory. E, B, current and charge must use the same
  *       tiling.
- * @note If `track` is set, the particles leaving their tiles are tracked
- *       (see part2d::tile_exit), so that the following tile_sort() can skip
+ * @note Also tracks the particles leaving their tiles (see
+ *       part2d::tile_exit), so that the following tile_sort() can skip
  *       bnd_check()
  *
  * @tparam type         Pusher type
  * @tparam A            Shared memory accumulator type (see acc::)
  * @tparam Block        Block size (__launch_bounds__)
- * @tparam track        Track particles leaving their tiles
  * @param part          Particle data
  * @param E_grid        E field tiled grid view
  * @param B_grid        B field tiled grid view
@@ -594,10 +582,9 @@ struct no_tile_exit {
  * @param d_energy      (out) Total particle energy (added)
  * @param d_nmove       (out) Number of particles pushed (for performance metrics)
  * @param exit          (in/out) Tracking data for the particles leaving their
- *                      tiles (see part2d::tile_exit), ignored if `track` is
- *                      not set
+ *                      tiles (see part2d::tile_exit)
  */
-template< species::pusher type, class A, int Block, bool track >
+template< species::pusher type, class A, int Block >
 __global__ __launch_bounds__(Block, opt_fused_sm_blocks<A>)
 void push_move_deposit(
     part2d::particles_view const part,
@@ -660,8 +647,8 @@ void push_move_deposit(
 
     double energy = 0;
 
-    // Particles leaving the tile (if tracked)
-    std::conditional_t< track, part2d::tile_exit, no_tile_exit > tracker( exit, tile_id );
+    // Particles leaving the tile
+    part2d::tile_exit tracker( exit, tile_id );
 
     // Process particles in sets of at most set_np particles
     for( int set_begin = begin; set_begin < end; set_begin += set_np ) {
@@ -693,7 +680,7 @@ void push_move_deposit(
             x[i]  = px;
             ix[i] = pix;
 
-            // Check if particle left the tile (if tracked)
+            // Check if particle left the tile
             tracker.check( i, pix );
         }
 
@@ -738,7 +725,13 @@ void push_move_deposit(
  */
 void species::initialize( float2 const box_, uint2 const global_ntiles, uint2 const tile_dims,
     float const dt_, int const id_, mpi::cart2d & parallel ) {
-    
+
+    // Only periodic boundaries are supported
+    if ( ! ( parallel.periodic.x && parallel.periodic.y ) ) {
+        util::fatal( "em2ds::species: only periodic boundaries are supported, the parallel"
+                     " partition must be periodic along x and y" );
+    }
+
     // Store simulation box size
     box = box_;
 
@@ -767,15 +760,8 @@ void species::initialize( float2 const box_, uint2 const global_ntiles, uint2 co
     // Reference number maximum number of particles
     unsigned int max_part = 1.2 * local_dims.x * local_dims.y * ppc.x * ppc.y;
 
-    // Validate boundary conditions against the parallel partition
-    validate_bc( global_bc, parallel );
-
-    // Compute local_bc
-    // (part, tmp and sort are still null here, they get the periodic flags on construction)
-    update_bc( parallel );
-
     // Create particle data structures 
-    int2 const periodic = global_periodic();
+    int2 const periodic = make_int2( 1, 1 );
     particles = new part2d::particles( global_ntiles, tile_dims, max_part, parallel, periodic );
     tmp = new part2d::particles( global_ntiles, tile_dims, max_part, parallel, periodic );
     sort = new part2d::particle_sort( local_ntiles, max_part, parallel, periodic );
@@ -816,160 +802,6 @@ void species::initialize( float2 const box_, uint2 const global_ntiles, uint2 co
     // Set inital velocity distribution
     udist -> set( *particles, id );
 }
-
-namespace kernel {
-/**
- * @brief Physical boundary conditions for the x direction 
- * 
- * @note Launch with grid( 2, local_ntiles.y ): blockIdx.x selects the
- *       boundary (0 - lower, 1 - upper), blockIdx.y the tile row
- * 
- * @param part          Particle
- * @param local_bc      Local rank boundary condition
- */
-__global__
-void species_bcx(
-    part2d::particles_view const part,
-    species::bc_type const local_bc ) 
-{
-    int bnd_x = blockIdx.x;
-    int tile_idx_y = blockIdx.y;
-
-    const uint2 ntiles  = part.local_ntiles;
-    const int nx = part.tile_dims.x;
-        
-    const int tile_idx_x = (bnd_x==0)?0 : ntiles.x - 1;
-    const int tid = tile_idx_y * ntiles.x + tile_idx_x;
-
-    const int part_offset    = part.tile_offset[ tid ];
-    const int np             = part.tile_np[ tid ];
-    int2   * __restrict__ ix = &part.ix[ part_offset ];
-    float2 * __restrict__ x  = &part.x[ part_offset ];
-    float3 * __restrict__ u  = &part.u[ part_offset ];
-
-    if ( bnd_x == 0 ) {
-        // Lower boundary
-        switch( local_bc.x.lower ) {
-        case( species::bc::reflecting ) :
-            for( int i = gpu::block::thread_rank(); i < np; i+= gpu::block::num_threads() ) {
-                if( ix[i].x < 0 ) {
-                    ix[i].x += 1;
-                    x[i].x = -x[i].x;
-                    u[i].x = -u[i].x;
-                }
-            }
-            break;
-        default:
-            break;
-        }
-    } else {
-        // Upper boundary
-        switch( local_bc.x.upper ) {
-        case( species::bc::reflecting ) :
-            for( int i = gpu::block::thread_rank(); i < np; i+= gpu::block::num_threads() ) {
-                if( ix[i].x >=  nx ) {
-                    ix[i].x -= 1;
-                    // Protects against x[i].x exactly == -0.5
-                    x[i].x = fminf( -x[i].x, nextafterf( 0.5f, 0.f ) );
-                    u[i].x = -u[i].x;
-                }
-            }
-            break;
-        default:
-            break;
-        }
-    }
-
-}
-
-/**
- * @brief Physical boundary conditions for the y direction 
- * 
- * @note Launch with grid( local_ntiles.x, 2 ): blockIdx.x selects the tile
- *       column, blockIdx.y the boundary (0 - lower, 1 - upper)
- *
- * @param part          Particle
- * @param local_bc      Local rank boundary conditions
- */
-__global__
-void species_bcy(
-    part2d::particles_view const part,
-    species::bc_type const local_bc ) {
-
-    int tile_idx_x = blockIdx.x;
-    int bnd_y = blockIdx.y;
-
-    const uint2 ntiles  = part.local_ntiles;
-    const int ny = part.tile_dims.y;
-
-    const int tile_idx_y = (bnd_y==0)? 0 : ntiles.y - 1;
-    const int tid = tile_idx_y * ntiles.x + tile_idx_x;
-
-    const int part_offset    = part.tile_offset[ tid ];
-    const int np             = part.tile_np[ tid ];
-    int2   * __restrict__ ix = &part.ix[ part_offset ];
-    float2 * __restrict__ x  = &part.x[ part_offset ];
-    float3 * __restrict__ u  = &part.u[ part_offset ];
-
-    if ( bnd_y == 0 ) {
-        // Lower boundary
-        switch( local_bc.y.lower ) {
-        case( species::bc::reflecting ) :
-            for( int i = gpu::block::thread_rank(); i < np; i+= gpu::block::num_threads() ) {
-                if( ix[i].y < 0 ) {
-                    ix[i].y += 1;
-                    x[i].y = -x[i].y;
-                    u[i].y = -u[i].y;
-                }
-            }
-            break;
-        default:
-            break;
-        }
-    } else {
-        // Upper boundary
-        switch( local_bc.y.upper ) {
-        case( species::bc::reflecting ) :
-            for( int i = gpu::block::thread_rank(); i < np; i+= gpu::block::num_threads() ) {
-                if( ix[i].y >=  ny ) {
-                    ix[i].y -= 1;
-                    // Protects against x[i].y exactly == -0.5
-                    x[i].y = fminf( -x[i].y, nextafterf( 0.5f, 0.f ) );
-                    u[i].y = -u[i].y;
-                }
-            }
-            break;
-        default:
-            break;
-        }
-    }
-}
-
-} // namespace kernel
-
-/**
- * @brief Processes "physical" boundary conditions
- * 
- * @note open and periodic boundaries are processed elsehwere
- */
-void species::process_bc() {
-
-    // x boundaries
-    if ( local_bc.x.lower > species::bc::periodic || local_bc.x.upper > species::bc::periodic ) {
-        dim3 block( 1024 );
-        dim3 grid( 2, particles->get_local_ntiles().y );
-        kernel::species_bcx <<< grid, block >>> ( particles -> view(), local_bc );
-    }
-
-    // y boundaries
-    if ( local_bc.y.lower > species::bc::periodic || local_bc.y.upper > species::bc::periodic ) {
-        dim3 block( 1024 );
-        dim3 grid( particles->get_local_ntiles().x, 2 );
-        kernel::species_bcy <<< grid, block >>> ( particles -> view(), local_bc );
-
-    }
-}
-
 
 /**
  * @brief Moves particles and deposit current/charge
@@ -1161,17 +993,15 @@ inline void dispatch_push_block( int const block, F && f ) {
  *
  * @note Current and charge are accumulated on existing data. The particle
  *       energy (time centered) is computed in the push.
- * @note If track_exit() is true the kernel also tracks the particles leaving
- *       their tiles, and the following tile_sort() must be called with
- *       `bnd_checked = true` (the return value)
+ * @note Also tracks the particles leaving their tiles, so the following
+ *       tile_sort() must be called with `bnd_checked = true`
  *
  * @param E         Electric field
  * @param B         Magnetic field
  * @param J         Electric current density
  * @param rho       Electric charge density
- * @return          `true` if the particles leaving their tiles were tracked
  */
-bool species::push_move( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3<float> const & B,
+void species::push_move( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3<float> const & B,
     grid::tiled2d_vec3<float> & J, grid::tiled2d<float> & rho )
 {
     // The shared memory buffers assume the same tiling for all grids
@@ -1203,12 +1033,10 @@ bool species::push_move( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3
     if ( tile_blocks < 1 ) tile_blocks = 1;
     dim3 grid( nlt, tile_blocks );
 
-    // Track particles leaving their tiles (resets the sort data)
-    bool const track = track_exit();
+    // Reset sort data, the kernel tracks the particles leaving their tiles
     auto const exit = particles -> tile_exit( *sort );
 
-    // Launch the fused kernel for the pusher, accumulator and block size,
-    // with or without tracking
+    // Launch the fused kernel for the pusher, accumulator and block size
     dispatch_pusher( push_type, [&] ( auto pc ) {
         constexpr auto type = decltype(pc)::value;
         acc::dispatch( deposit_type, [&] ( auto ac ) {
@@ -1218,22 +1046,15 @@ bool species::push_move( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3
                 constexpr int Block = decltype(bc)::value;
                 size_t const shm_size = 2 * E.tile_vol * sizeof(float3) +
                     ( 3 * J.tile_vol + rho.tile_vol ) * A::planes * sizeof( typename A::word );
-                auto launch = [&] ( auto tc ) {
-                    constexpr bool T = decltype(tc)::value;
-                    gpu::block::set_shmem_size( kernel::push_move_deposit<type, A, Block, T>, shm_size );
-                    kernel::push_move_deposit<type, A, Block, T> <<< grid, Block, shm_size >>> (
-                        particles -> view(), E.cview(), B.cview(), alpha, J.view(), rho.view(),
-                        dt_dx, q, deposit_max_np, d_energy, d_nmove, exit
-                    );
-                    gpu::device::check_launch_if_enabled();
-                };
-                if ( track ) launch( std::true_type{} );
-                else         launch( std::false_type{} );
+                gpu::block::set_shmem_size( kernel::push_move_deposit<type, A, Block>, shm_size );
+                kernel::push_move_deposit<type, A, Block> <<< grid, Block, shm_size >>> (
+                    particles -> view(), E.cview(), B.cview(), alpha, J.view(), rho.view(),
+                    dt_dx, q, deposit_max_np, d_energy, d_nmove, exit
+                );
+                gpu::device::check_launch_if_enabled();
             });
         });
     });
-
-    return track;
 }
 
 namespace kernel {

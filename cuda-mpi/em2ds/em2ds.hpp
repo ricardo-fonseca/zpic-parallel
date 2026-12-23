@@ -111,7 +111,7 @@ class simulation {
     /**
      * @brief Construct a new simulation object
      * 
-     * @note Global periodic boundaries are set to true
+     * @note Boundaries are periodic along both directions
      * 
      * @param global_ntiles     Global number of tiles
      * @param nx                Individual tile grid size
@@ -124,26 +124,6 @@ class simulation {
         iter(0), 
         global_ntiles( global_ntiles ), tile_dims( tile_dims ), box( box ), dt( dt ), 
         parallel( partition ),
-        emf( global_ntiles, tile_dims, box, dt, parallel ),
-        current( global_ntiles, tile_dims, box, dt, parallel ),
-        charge( global_ntiles, tile_dims, box, dt, parallel ) {
-    }
-
-    /**
-     * @brief Construct a new simulation object
-     * 
-     * @param global_ntiles     Global number of tiles
-     * @param nx                Individual tile grid size
-     * @param box               Global simulation box size
-     * @param dt                Time step
-     * @param partition         Parallel partition (number of parallel nodes in each direction)
-     * @param periodic          Global periodic boundaries
-     */
-    simulation( const uint2 global_ntiles, const uint2 tile_dims, const float2 box, const float dt, 
-        const uint2 partition, const int2 periodic ):
-        iter(0), 
-        global_ntiles( global_ntiles ), tile_dims( tile_dims ), box( box ), dt( dt ), 
-        parallel( partition, periodic ),
         emf( global_ntiles, tile_dims, box, dt, parallel ),
         current( global_ntiles, tile_dims, box, dt, parallel ),
         charge( global_ntiles, tile_dims, box, dt, parallel ) {

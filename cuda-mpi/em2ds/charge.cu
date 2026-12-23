@@ -12,8 +12,7 @@ namespace em2ds {
  */
 void charge::advance() {
 
-    // Add up charge deposited on guard cells (periodic boundaries, or
-    // dropped beyond non-periodic edges, see charge::bc)
+    // Add up charge deposited on guard cells (all boundaries are periodic)
     rho ->  add_from_gc( );
 
     // Add neutralizing background

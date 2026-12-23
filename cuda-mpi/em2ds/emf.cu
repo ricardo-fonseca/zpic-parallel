@@ -35,11 +35,10 @@ emf::emf( uint2 const global_ntiles, uint2 const tile_dims, float2 const box, do
         util::fatal( msg.str() );
     }
 
-    // Only periodic boundaries are currently supported
+    // Only periodic boundaries are supported
     if (( ! parallel.periodic.x ) || ( ! parallel.periodic.y ) ) {
         util::fatal("EMF algorithm only supports periodic boundaries and parallel partitions.");
     }
-    global_bc = emf::bc_type( emf::bc::periodic );
 
     // Guard cells (1 below, 2 above)
     // These are required for field interpolation

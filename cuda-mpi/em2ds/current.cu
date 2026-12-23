@@ -11,8 +11,7 @@ namespace em2ds {
  */
 void current::advance() {
 
-    // Add up current deposited on guard cells (periodic boundaries, or
-    // dropped beyond non-periodic edges, see current::bc)
+    // Add up current deposited on guard cells (all boundaries are periodic)
     J -> add_from_gc( );
 
     // Calculate fJ

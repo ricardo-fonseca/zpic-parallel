@@ -59,7 +59,6 @@ class species {
 public:
 
     enum class pusher{ boris = 0, euler };
-    struct bc { enum type { open = 0, comm, periodic, reflecting }; };
 
     /**
      * @brief Current / charge accumulation in the move / deposit kernel (see
@@ -77,7 +76,6 @@ public:
      *   on sm_80), but half the shared memory.
      */
     using deposit = acc::type;
-    using bc_type = bounds_2d<bc::type>;
 
 protected:
 
@@ -120,107 +118,13 @@ protected:
     /// @brief Number of particles being injected
     int * np_inj;
 
-    /**
-     * @brief Process (physical) boundary conditions
-     * 
-     */
-    void process_bc();
-
 private:
-
-    /// @brief Boundary condition (global values)
-    species::bc_type global_bc;
-
-    /// @brief Boundary condition (local rank values)
-    species::bc_type local_bc;
 
     /// @brief Total species energy on device
     double * d_energy;
 
     /// @brief Total number of particles moved
     unsigned long long * d_nmove;
-
-
-    /**
-     * @brief Periodic flags (x,y) corresponding to the current global_bc
-     * 
-     * @return int2 
-     */
-    int2 global_periodic() const {
-        return make_int2(
-            global_bc.x.lower == species::bc::periodic,
-            global_bc.y.lower == species::bc::periodic
-        );
-    }
-
-    /**
-     * @brief Validate boundary conditions against the parallel partition
-     * 
-     * @note Calls util::fatal() on invalid combinations
-     * 
-     * @param test_bc   Global boundary conditions to validate
-     */
-    void validate_bc( const species::bc_type & test_bc, const mpi::cart2d & parallel ) const {
-
-        if ( test_bc.x.lower == species::bc::comm || test_bc.x.upper == species::bc::comm ||
-             test_bc.y.lower == species::bc::comm || test_bc.y.upper == species::bc::comm  ) {
-            util::fatal( "invalid species boundary type, bc::comm is for internal use only");
-        }
-
-        if ( (test_bc.x.lower == species::bc::periodic) || (test_bc.x.upper == species::bc::periodic) ) {
-            if ( test_bc.x.lower != test_bc.x.upper ) {
-                util::fatal( "species boundary type mismatch along x."
-                            " When choosing periodic boundaries both lower and upper types"
-                            " must be set to species::bc::periodic." );
-            }
-        }
-
-        if ( (test_bc.y.lower == species::bc::periodic) || (test_bc.y.upper == species::bc::periodic) ) {
-            if ( test_bc.y.lower != test_bc.y.upper ) {
-                util::fatal( "species boundary type mismatch along y."
-                            " When choosing periodic boundaries both lower and upper types"
-                            " must be set to species::bc::periodic." );
-            }
-        }
-
-        // Issue warning for reflecting boundaries
-        if ( mpi::root() ) {
-            if ( test_bc.x.lower == species::bc::reflecting || test_bc.x.upper == species::bc::reflecting ||
-                 test_bc.y.lower == species::bc::reflecting || test_bc.y.upper == species::bc::reflecting ) {
-                std::cout << "(*warning*) Reflecting species bc only fold particles,"
-                             " the spectral field solve remains periodic\n";
-            }
-        }
-
-        // Test against parallel partition
-        if ( ! parallel.periodic.x && test_bc.x.lower == species::bc::periodic ) {
-            util::fatal( "Periodic x boundaries require a periodic x parallel partition.");
-        }
-
-        if ( ! parallel.periodic.y && test_bc.y.lower == species::bc::periodic ) {
-            util::fatal( "Periodic y boundaries require a periodic y parallel partition.");
-        }
-    }
-
-    /**
-     * @brief Update values of local_bc and other objects from global_bc
-     *
-     * @note Assumes global_bc have been validated
-     */
-    void update_bc( const mpi::cart2d & parallel ) {
-        // update local rank boundary conditions
-        local_bc = global_bc;
-        if ( ! parallel.on_edge( coord::cart2d::x, edge::lower ) ) local_bc.x.lower = species::bc::comm;
-        if ( ! parallel.on_edge( coord::cart2d::x, edge::upper ) ) local_bc.x.upper = species::bc::comm;
-        if ( ! parallel.on_edge( coord::cart2d::y, edge::lower ) ) local_bc.y.lower = species::bc::comm;
-        if ( ! parallel.on_edge( coord::cart2d::y, edge::upper ) ) local_bc.y.upper = species::bc::comm;
-
-        // Update particles, tmp and sort objects, if initialized
-        int2 periodic = global_periodic();
-        if ( particles ) particles -> set_periodic( periodic );
-        if ( tmp )  tmp -> set_periodic( periodic );
-        if ( sort ) sort -> update_neighbors( parallel, periodic );
-    };
 
 
     /**
@@ -322,7 +226,6 @@ public:
         // Set default parameters
         density   = std::make_unique<density::uniform>( 1.0 );
         udist     = std::make_unique<udist::none>();
-        global_bc = species::bc_type (species::bc::periodic);
         push_type = species::pusher::boris;
         deposit_type   = species::deposit::fixed64;
         deposit_max_np = acc::fixed64::max_np;
@@ -425,32 +328,6 @@ public:
     } 
 
     /**
-     * @brief Sets the boundary condition type
-     * 
-     * @param new_bc 
-     */
-    void set_bc( species::bc_type new_bc ) {
-
-        // Store new values
-        global_bc = new_bc;
-
-        // If initialized, update local_bc and other objects
-        if ( particles ) {
-            const auto & parallel = particles -> get_parallel();
-            validate_bc( new_bc, parallel );
-            update_bc( parallel );
-        }
-    }
-
-    /**
-     * @brief Get the current boundary condition types
-     * 
-     * @return species::bc_type 
-     */
-    species::bc_type get_bc( ) const noexcept { return global_bc; }
-
-
-    /**
      * @brief Inject particles in the complete simulation box
      * 
      */
@@ -501,36 +378,17 @@ public:
      * @note Current and charge are accumulated on existing data. The particle
      *       energy (time centered) is computed in the push, see get_energy().
      *       E, B, current and charge must use the same tiling (guard cells).
-     * @note If track_exit() is true the kernel also tracks the particles
-     *       leaving their tiles (part2d::tile_exit), and the following
-     *       tile_sort() must be called with `bnd_checked = true`, i.e. with
-     *       the return value of this function
+     * @note Also tracks the particles leaving their tiles (see
+     *       part2d::tile_exit), so the following tile_sort() must be called
+     *       with `bnd_checked = true`.
      *
      * @param E         Electric field
      * @param B         Magnetic field
      * @param current   Electric current density
      * @param charge    Electric charge density
-     * @return          `true` if the particles leaving their tiles were tracked
      */
-    bool push_move( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3<float> const & B,
+    void push_move( grid::tiled2d_vec3<float> const & E, grid::tiled2d_vec3<float> const & B,
         grid::tiled2d_vec3<float> & current, grid::tiled2d<float> & charge );
-
-    /**
-     * @brief Checks if push_move() can track the particles leaving their
-     *        tiles (part2d::tile_exit), so that tile_sort() can skip
-     *        bnd_check()
-     *
-     * @note Not possible with reflecting boundaries: process_bc() changes the
-     *       cell of the reflected particles after the kernel. Uses the global
-     *       boundary conditions, so the result is the same on all nodes.
-     *
-     * @return  `true` if no boundary is species::bc::reflecting
-     */
-    bool track_exit() const {
-        auto const refl = []( bc::type const t ) { return t == bc::reflecting; };
-        return ! ( refl( global_bc.x.lower ) || refl( global_bc.x.upper ) ||
-                   refl( global_bc.y.lower ) || refl( global_bc.y.upper ) );
-    }
 
     /**
      * @brief Move particles (advance positions) and deposit current/charge
@@ -556,9 +414,6 @@ public:
 
         // Advance positions
         move();
-
-        // Process physical boundary conditions
-        process_bc();
         
         // Sort particles according to tile
         particles -> tile_sort( *tmp, *sort );
@@ -572,8 +427,7 @@ public:
      * 
      * This routine will:
      * 1. Advance positions and deposit current
-     * 2. Process boundary conditions
-     * 3. Sort particles according to tiles
+     * 2. Sort particles according to tiles
      * 
      * @param current   Electric current density
      * @param charge    Electric charge density
@@ -582,9 +436,6 @@ public:
 
         // Advance positions and deposit current/charge
         move( * current.J, * charge.rho );
-
-        // Process physical boundary conditions
-        process_bc();
 
         // Sort particles according to tile
         particles -> tile_sort( *tmp, *sort );
@@ -599,8 +450,7 @@ public:
     * This routine will:
     * 1. Advance momenta, advance positions and deposit current / charge
     *    (fused kernel, see push_move())
-    * 2. Process boundary conditions
-    * 3. Sort particles according to tiles
+    * 2. Sort particles according to tiles
     * 
     * @param emf        EM fields
     * @param current    Electric durrent density
@@ -609,13 +459,11 @@ public:
     virtual void advance( emf const &emf, current &current, charge &charge ){
 
         // Advance momenta, advance positions and deposit current / charge
-        bool const checked = push_move( * emf.E, * emf.B, * current.J, * charge.rho );
+        // (also tracks the particles leaving their tiles)
+        push_move( * emf.E, * emf.B, * current.J, * charge.rho );
 
-        // Process physical boundary conditions
-        process_bc();
-
-        // Sort particles according to tile
-        particles -> tile_sort( *tmp, *sort, nullptr, checked );
+        // Sort particles according to tile (boundary check already done)
+        particles -> tile_sort( *tmp, *sort, nullptr, true );
 
         // Increase internal iteration number
         iter++;

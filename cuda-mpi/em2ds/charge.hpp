@@ -15,24 +15,6 @@ class charge {
 
     enum class quantity  { rho = 0, frho };
 
-    /**
-     * @brief Boundary conditions
-     *
-     * - periodic: the only option inside a simulation (the spectral field
-     *   solve is periodic, em2ds::emf requires a periodic partition)
-     * - none: guard cell values beyond the (non-periodic) global edges are
-     *   dropped (standalone objects on non-periodic partitions)
-     *
-     * @note There are no reflecting (pec / pmc) boundaries: they require
-     *       even / odd transforms in the field solver. Reflecting particle
-     *       boundaries (species::bc::reflecting) only fold the particles;
-     *       their current / charge is still added periodically.
-     */
-    struct bc {
-        enum type { none = 0, periodic };
-    };
-    using bc_type = bounds_2d<bc::type>;
-
     private:
 
     /// @brief Simulation box size
@@ -40,12 +22,6 @@ class charge {
 
     /// @brief time step
     float dt;
-
-    /// @brief Boundary condition (global values)
-    charge::bc_type global_bc;
-
-    /// @brief Boundary condition (local rank values)
-    charge::bc_type local_bc;
 
     /// @brief Iteration number
     int iter;
@@ -58,52 +34,6 @@ class charge {
      *       plan (see destructor)
      */
     grid::fft::r2c_plan  * fft_forward;
-
-    /**
-     * @brief Validate boundary conditions against the parallel partition
-     * 
-     * @note Calls util::fatal() on invalid combinations
-     * 
-     * @param test_bc   Boundary conditions to validate
-     */
-    void validate_bc( const charge::bc_type & test_bc ) const {
-
-        // Periodic boundaries must be set on both sides
-        if ( (test_bc.x.lower == charge::bc::periodic) || (test_bc.x.upper == charge::bc::periodic) ) {
-            if ( test_bc.x.lower != test_bc.x.upper ) {
-                util::fatal( "Charge boundary type mismatch along x."
-                            " When choosing periodic boundaries both lower and upper types"
-                            " must be set to charge::bc::periodic." );
-            }
-        }
-
-        if ( (test_bc.y.lower == charge::bc::periodic) || (test_bc.y.upper == charge::bc::periodic) ) {
-            if ( test_bc.y.lower != test_bc.y.upper ) {
-                util::fatal( "Charge boundary type mismatch along y."
-                            " When choosing periodic boundaries both lower and upper types"
-                            " must be set to charge::bc::periodic." );
-            }
-        }
-
-        // Boundary periodicity must match partition periodicity (both ways)
-        const auto & part = rho -> get_part();
-
-        if ( part.periodic.x && test_bc.x.lower != charge::bc::periodic ) {
-            util::fatal( "Only periodic x boundaries are supported with periodic x parallel partitions.");
-        }
-
-        if ( part.periodic.y && test_bc.y.lower != charge::bc::periodic ) {
-            util::fatal( "Only periodic y boundaries are supported with periodic y parallel partitions.");
-        }
-
-        if ( ! part.periodic.x && test_bc.x.lower == charge::bc::periodic ) {
-            util::fatal( "Periodic x boundaries require a periodic x parallel partition.");
-        }
-
-        if ( ! part.periodic.y && test_bc.y.lower == charge::bc::periodic ) {
-            util::fatal( "Periodic y boundaries require a periodic y parallel partition.");
-        }
-    }
 
     public:
 
@@ -145,6 +75,9 @@ class charge {
      *       (`parallel.dims.x == 1`), with each rank holding a whole number
      *       of tile rows that matches the cuFFTMp slab distribution; in
      *       practice `global_ntiles.y` must be divisible by `parallel.dims.y`
+     * @note The field solve is spectral, so only periodic boundaries are
+     *       supported, and the parallel partition must be periodic along x
+     *       and y
      * @note Collective (creates a cuFFTMp plan and symmetric allocations)
      * 
      * @param global_ntiles     Global number of tiles
@@ -157,6 +90,11 @@ class charge {
         box(box), 
         dt(dt)
     {
+        if ( ! ( parallel.periodic.x && parallel.periodic.y ) ) {
+            util::fatal( "em2ds::charge: only periodic boundaries are supported, the parallel"
+                         " partition must be periodic along x and y" );
+        }
+
         // Guard cells (1 below, 2 above)
         bounds_2d<unsigned int> gc;
         gc.x = {1,2};
@@ -171,13 +109,6 @@ class charge {
         // Zero initial charge
         // This is only relevant for diagnostics, charge should always be zeroed before deposition
         rho -> zero();
-
-        // Default boundary conditions follow the partition periodicity:
-        // periodic where the partition is periodic, none otherwise
-        charge::bc_type default_bc = charge::bc_type (charge::bc::periodic);
-        if ( ! parallel.periodic.x ) default_bc.x.lower = default_bc.x.upper = charge::bc::none;
-        if ( ! parallel.periodic.y ) default_bc.y.lower = default_bc.y.upper = charge::bc::none;
-        set_bc( default_bc );
 
         // Set default filtering
         filter = std::make_unique<filter::lowpass>( make_float2( 0.5, 0.5 ) );
@@ -210,38 +141,6 @@ class charge {
     }
 
     /**
-     * @brief Get the type of global boundary conditions
-     * 
-     * @return charge::bc_type
-     */
-    charge::bc_type get_bc( ) const noexcept { return global_bc; }
-
-    /**
-     * @brief Set the boundary conditions
-     * 
-     * @warning The field solve is spectral and therefore periodic. Reflecting
-     *          boundaries only fold guard cell charge back into the domain;
-     *          the fields computed from `frho` still see a periodic domain.
-     * 
-     * @param new_bc    New boundary condition values
-     */
-    void set_bc( charge::bc_type new_bc ) {
-
-        // Validate parameters
-        validate_bc( new_bc );
-
-        // Store new values
-        local_bc = global_bc = new_bc;
-
-        // Correct local rank values
-        const auto & part = rho -> get_part();
-        if ( ! part.on_edge( coord::cart2d::x, edge::lower ) ) local_bc.x.lower = charge::bc::none;
-        if ( ! part.on_edge( coord::cart2d::x, edge::upper ) ) local_bc.x.upper = charge::bc::none;
-        if ( ! part.on_edge( coord::cart2d::y, edge::lower ) ) local_bc.y.lower = charge::bc::none;
-        if ( ! part.on_edge( coord::cart2d::y, edge::upper ) ) local_bc.y.upper = charge::bc::none;
-    }
-
-    /**
      * @brief Replace the digital filter
      * 
      * @note Stores a copy (via clone()) and deletes the previous filter; the
@@ -256,9 +155,9 @@ class charge {
     /**
      * @brief Advance charge
      * 
-     * @note This will i) add up charge deposited on guard cells, ii) apply
-     *       physical boundary conditions, iii) add the neutralizing background,
-     *       iv) Fourier transform and v) filter.
+     * @note This will i) add up charge deposited on guard cells (periodic),
+     *       ii) add the neutralizing background, iii) Fourier transform and
+     *       iv) filter.
      * @note Filtering is applied to `frho` only, `rho` remains unfiltered
      */
     void advance();

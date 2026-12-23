@@ -16,23 +16,6 @@ class current {
     using complex_t = util::complex64;
 
     enum class quantity { j = 0, fj };
-    /**
-     * @brief Boundary conditions
-     *
-     * - periodic: the only option inside a simulation (the spectral field
-     *   solve is periodic, em2ds::emf requires a periodic partition)
-     * - none: guard cell values beyond the (non-periodic) global edges are
-     *   dropped (standalone objects on non-periodic partitions)
-     *
-     * @note There are no reflecting (pec / pmc) boundaries: they require
-     *       even / odd transforms in the field solver. Reflecting particle
-     *       boundaries (species::bc::reflecting) only fold the particles;
-     *       their current / charge is still added periodically.
-     */
-    struct bc {
-        enum type { none = 0, periodic };
-    };
-    using bc_type = bounds_2d<bc::type>;
 
     private:
 
@@ -41,12 +24,6 @@ class current {
     
     /// @brief time step
     float dt;
-
-    /// @brief Boundary condition (global values)
-    current::bc_type global_bc;
-
-    /// @brief Boundary condition (local rank values)
-    current::bc_type local_bc;
 
     /// @brief Iteration number
     int iter;
@@ -59,52 +36,6 @@ class current {
      *       plan (see destructor)
      */
     grid::fft::r2c_plan * fft_forward = nullptr;
-
-    /**
-     * @brief Validate boundary conditions against the parallel partition
-     * 
-     * @note Calls util::fatal() on invalid combinations
-     * 
-     * @param test_bc   Boundary conditions to validate
-     */
-    void validate_bc( const current::bc_type & test_bc ) const {
-
-        // Periodic boundaries must be set on both sides
-        if ( (test_bc.x.lower == current::bc::periodic) || (test_bc.x.upper == current::bc::periodic) ) {
-            if ( test_bc.x.lower != test_bc.x.upper ) {
-                util::fatal( "Current boundary type mismatch along x."
-                            " When choosing periodic boundaries both lower and upper types"
-                            " must be set to current::bc::periodic." );
-            }
-        }
-
-        if ( (test_bc.y.lower == current::bc::periodic) || (test_bc.y.upper == current::bc::periodic) ) {
-            if ( test_bc.y.lower != test_bc.y.upper ) {
-                util::fatal( "Current boundary type mismatch along y."
-                            " When choosing periodic boundaries both lower and upper types"
-                            " must be set to current::bc::periodic." );
-            }
-        }
-
-        // Boundary periodicity must match partition periodicity (both ways)
-        const auto & part = J -> get_part();
-
-        if ( part.periodic.x && test_bc.x.lower != current::bc::periodic ) {
-            util::fatal( "Only periodic x boundaries are supported with periodic x parallel partitions.");
-        }
-
-        if ( part.periodic.y && test_bc.y.lower != current::bc::periodic ) {
-            util::fatal( "Only periodic y boundaries are supported with periodic y parallel partitions.");
-        }
-
-        if ( ! part.periodic.x && test_bc.x.lower == current::bc::periodic ) {
-            util::fatal( "Periodic x boundaries require a periodic x parallel partition.");
-        }
-
-        if ( ! part.periodic.y && test_bc.y.lower == current::bc::periodic ) {
-            util::fatal( "Periodic y boundaries require a periodic y parallel partition.");
-        }
-    }
 
     public:
 
@@ -137,6 +68,9 @@ class current {
      *       (`parallel.dims.x == 1`), with each rank holding a whole number
      *       of tile rows that matches the cuFFTMp slab distribution; in
      *       practice `global_ntiles.y` must be divisible by `parallel.dims.y`
+     * @note The field solve is spectral, so only periodic boundaries are
+     *       supported, and the parallel partition must be periodic along x
+     *       and y
      * @note Collective (creates a cuFFTMp plan and symmetric allocations)
      * 
      * @param global_ntiles     Global number of tiles
@@ -149,6 +83,11 @@ class current {
         box(box), 
         dt(dt)
     {
+        if ( ! ( parallel.periodic.x && parallel.periodic.y ) ) {
+            util::fatal( "em2ds::current: only periodic boundaries are supported, the parallel"
+                         " partition must be periodic along x and y" );
+        }
+
         // Guard cells (1 below, 2 above)
         bounds_2d<unsigned int> gc;
         gc.x = {1,2};
@@ -164,13 +103,6 @@ class current {
         // Zero initial current
         // This is only relevant for diagnostics, current is always zeroed before deposition
         J -> zero();
-
-        // Default boundary conditions follow the partition periodicity:
-        // periodic where the partition is periodic, none otherwise
-        current::bc_type default_bc = current::bc_type (current::bc::periodic);
-        if ( ! parallel.periodic.x ) default_bc.x.lower = default_bc.x.upper = current::bc::none;
-        if ( ! parallel.periodic.y ) default_bc.y.lower = default_bc.y.upper = current::bc::none;
-        set_bc( default_bc );
 
         // Set default filtering
         filter = std::make_unique<filter::lowpass>( make_float2( 0.5, 0.5 ) );
@@ -199,38 +131,6 @@ class current {
     }
 
     /**
-     * @brief Get the type of global boundary conditions
-     * 
-     * @return current::bc_type
-     */
-    current::bc_type get_bc( ) const noexcept { return global_bc; }
-
-    /**
-     * @brief Set the boundary conditions
-     * 
-     * @warning The field solve is spectral and therefore periodic. Reflecting
-     *          boundaries only fold guard cell current back into the domain;
-     *          the fields computed from `fJ` still see a periodic domain.
-     * 
-     * @param new_bc    New boundary condition values
-     */
-    void set_bc( current::bc_type new_bc ) {
-
-        // Validate parameters
-        validate_bc( new_bc );
-
-        // Store new values
-        local_bc = global_bc = new_bc;
-
-        // Correct local rank values
-        const auto & part = J -> get_part();
-        if ( ! part.on_edge( coord::cart2d::x, edge::lower ) ) local_bc.x.lower = current::bc::none;
-        if ( ! part.on_edge( coord::cart2d::x, edge::upper ) ) local_bc.x.upper = current::bc::none;
-        if ( ! part.on_edge( coord::cart2d::y, edge::lower ) ) local_bc.y.lower = current::bc::none;
-        if ( ! part.on_edge( coord::cart2d::y, edge::upper ) ) local_bc.y.upper = current::bc::none;
-    }
-
-    /**
      * @brief Replace the digital filter
      * 
      * @note Stores a copy (via clone()) and deletes the previous filter; the
@@ -246,10 +146,9 @@ class current {
      * @brief Advances electric current density 1 time step
      * 
      * The routine will:
-     * 1. Add up current deposited on guard cells
-     * 2. Apply physical boundary conditions
-     * 3. Get the Fourier transform of the current
-     * 4. Apply spectral filtering
+     * 1. Add up current deposited on guard cells (periodic)
+     * 2. Get the Fourier transform of the current
+     * 3. Apply spectral filtering
      * 
      * @note Filtering is applied to `fJ` only, `J` remains unfiltered
      */

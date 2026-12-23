@@ -30,15 +30,8 @@ class emf {
     using complex_t = util::complex64;
 
     enum class quantity {e = 0, b, fe, fet, fb};
-    struct bc { 
-        enum type { none = 0, periodic, pec, pmc };
-    };
-    using bc_type = bounds_2d<bc::type>;
 
     private:
-
-    /// @brief Boundary condition (global values) - currently always periodic
-    emf::bc_type global_bc;
 
     /// @brief cell size
     const float2 dx;
@@ -51,21 +44,6 @@ class emf {
 
     /// @brief Device buffer for field energy calculations (6 values)
     double * d_energy = nullptr;
-
-    /**
-     * @brief Process boundary conditions
-     * 
-     * @note Placeholder, not yet implemented (only periodic boundaries are
-     *       supported)
-     */
-    void process_bc( );
-
-    /**
-     * @brief Move simulation window if needed
-     * 
-     * @note Placeholder, not yet implemented
-     */
-    void move_window( );
 
     public:
 
@@ -103,7 +81,7 @@ class emf {
      *       (`parallel.dims.x == 1`), with each rank holding a whole number
      *       of tile rows that matches the cuFFTMp slab distribution; in
      *       practice `global_ntiles.y` must be divisible by `parallel.dims.y`.
-     *       Only periodic partitions are currently supported.
+     *       Only periodic partitions are supported.
      * @note Collective (creates a cuFFTMp plan and symmetric allocations)
      * 
      * @param global_ntiles     Global number of tiles
@@ -156,13 +134,6 @@ class emf {
      * @return int
      */
     int get_iter() const noexcept { return iter; }
-
-    /**
-     * @brief Get the type of global boundary conditions
-     * 
-     * @return emf::bc_type 
-     */
-    emf::bc_type get_bc( ) const noexcept { return global_bc; }
 
     /**
      * @brief Advance EM field 1 iteration assuming no current or charge
