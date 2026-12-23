@@ -53,6 +53,9 @@ class current {
     /// @brief Moving window information
     moving_window mov_window;
 
+    /// @brief Boundary conditions can no longer be changed, see lock_bc()
+    bool bc_locked = false;
+
     /// @brief Boundary condition (global values)
     current::bc_type global_bc;
 
@@ -262,9 +265,15 @@ class current {
      * 
      * @note Must match the field (emf) boundary conditions
      * 
+     * @note Calls util::fatal() if called after simulation::init()
+     *
      * @param new_bc    New boundary condition values
      */
     void set_bc( current::bc_type new_bc ) {
+
+        if ( bc_locked ) {
+            util::fatal( "current::set_bc() must be called before simulation::init()" );
+        }
 
         // Validate parameters
         validate_bc( new_bc );
@@ -279,6 +288,12 @@ class current {
         if ( ! part.on_edge( coord::cart2d::y, edge::lower ) ) local_bc.y.lower = current::bc::none;
         if ( ! part.on_edge( coord::cart2d::y, edge::upper ) ) local_bc.y.upper = current::bc::none;
     }
+
+    /**
+     * @brief Prevents any further changes to the boundary conditions, called
+     *        by simulation::init()
+     */
+    void lock_bc() noexcept { bc_locked = true; }
 
     /**
      * @brief Advances electric current density 1 time step

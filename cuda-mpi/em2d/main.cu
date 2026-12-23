@@ -189,7 +189,7 @@ void test_weibel( run_options const & opt ) {
 
     sim.add_species( positrons );
 
-    sim.validate_bc();
+    sim.init();
 
     // global_np() is a collective operation
     uint64_t const np = electrons.global_np() + positrons.global_np();
@@ -322,7 +322,7 @@ void test_lwfa( run_options const & opt ) {
     laser.cos_pol = 0;
     laser.add( sim.emf );
 
-    sim.validate_bc();
+    sim.init();
 
     if ( sim.parallel.root() ) {
         std::cout << ansi::bold << "Running 2D LWFA test" << ansi::reset << '\n';

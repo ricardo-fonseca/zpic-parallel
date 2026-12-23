@@ -1123,6 +1123,8 @@ void dep_charge_all(
  */
 void species::deposit_charge( grid::tiled2d<float> &charge ) const {
 
+    check_init( "deposit_charge" );
+
     dim3 grid( particles -> get_local_ntiles().x, particles -> get_local_ntiles().y );
     auto block = 64;
     size_t shm_size = charge.tile_vol * sizeof(float);
@@ -1194,6 +1196,8 @@ void gather(
 void species::gather( part2d::quantity quant, float * const __restrict__ d_data, 
     const float2 scale ) const
 {
+    check_init( "gather" );
+
     auto ntiles = particles -> get_local_ntiles();
     const dim3 grid( ntiles.x, ntiles.y );
     const dim3 block( 1024 );
@@ -1226,6 +1230,8 @@ void species::gather( part2d::quantity quant, float * const __restrict__ d_data,
  * 
  */
 void species::save() const {
+
+    check_init( "save" );
 
     const std::string path = "PARTICLES";
 
@@ -1382,6 +1388,8 @@ void species::save() const {
  * 
  */
 void species::save_charge() const {
+
+    check_init( "save_charge" );
 
     // For linear interpolation we only require 1 guard cell at the upper boundary
     bounds_2d<unsigned int> gc;
@@ -1688,6 +1696,8 @@ void species::dep_phasespace(
 void species::save_phasespace( phasespace::quantity quant, float2 const range, 
     int const size ) const
 {
+    check_init( "save_phasespace" );
+
     // Get metadata for quantity
     std::string qname, qlabel, qunits;
     phasespace::qinfo( quant, qname, qlabel, qunits );
@@ -1757,6 +1767,7 @@ void species::save_phasespace(
     phasespace::quantity quant1, float2 const range1, int const size1 )
     const
 {
+    check_init( "save_phasespace" );
 
     if ( quant0 >= quant1 ) {
         std::cerr << "(*error*) for 2D phasespaces, the 2nd quantity must be indexed higher than the first one\n";

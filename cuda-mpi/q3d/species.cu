@@ -134,7 +134,6 @@ void species::initialize( const int nmodes_, float2 const box_, uint2 const glob
     validate_bc( global_bc, parallel );
 
     // Compute local_bc
-    // (part, tmp and sort are still null here, they get the periodic flags on construction)
     update_bc( parallel );
 
     // Create particle data structures 
@@ -2540,6 +2539,8 @@ inline size_t fused_shm_size( int const nmodes, size_t const fvol, size_t const 
 bool species::use_fused( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3<float> & B,
     cyl_modes::tiled_cyl3<float> & J ) const
 {
+    check_init( "use_fused" );
+
     if ( ! fused_push || nmodes > 2 ) return false;
 
     auto & E0 = E.mode0(); auto & B0 = B.mode0(); auto & J0 = J.mode0();
@@ -2669,6 +2670,8 @@ bool species::push_move( cyl_modes::tiled_cyl3<float> & E, cyl_modes::tiled_cyl3
  */
 void species::deposit_charge_0( grid::tiled2d<float> & charge0 ) const {
 
+    check_init( "deposit_charge_0" );
+
     auto ntiles = particles -> get_local_ntiles();
     int tile_blocks = opt_charge_min_blocks / ( ntiles.x * ntiles.y );
     if ( tile_blocks < 1 ) tile_blocks = 1;
@@ -2696,6 +2699,8 @@ void species::deposit_charge_0( grid::tiled2d<float> & charge0 ) const {
  * @param charge    Charge density grid (complex)
  */
 void species::deposit_charge_m( const int m, grid::tiled2d<complex_t> &charge ) const {
+
+    check_init( "deposit_charge_m" );
 
     if ( m < 1 || m >= nmodes ) {
         util::fatal( "Invalid mode m = " + std::to_string(m) + ", must be in [1, nmodes[" );
@@ -2729,6 +2734,8 @@ void species::deposit_charge_m( const int m, grid::tiled2d<complex_t> &charge ) 
  * 
  */
 void species::save_charge( const unsigned m ) const {
+
+    check_init( "save_charge" );
 
     // For linear interpolation we only require 1 guard cell at the upper boundary
     bounds_2d<unsigned int> gc;
@@ -2858,6 +2865,8 @@ void gather(
 void species::gather( cyl_part::quantity quant, float * const __restrict__ d_data,
    const float2 scale ) const
 {
+    check_init( "gather" );
+
     auto ntiles = particles -> get_local_ntiles();
     const dim3 grid( ntiles.x, ntiles.y );
     const dim3 block( 1024 );
@@ -2898,6 +2907,8 @@ void species::gather( cyl_part::quantity quant, float * const __restrict__ d_dat
  * 
  */
 void species::save() const {
+
+    check_init( "save" );
 
     const std::string path = "PARTICLES";
 
@@ -3307,6 +3318,8 @@ void species::dep_phasespace(
 void species::save_phasespace( phasespace::quantity quant, float2 const range, 
     int const size ) const
 {
+    check_init( "save_phasespace" );
+
     // Get metadata for quantity
     std::string qname, qlabel, qunits;
     phasespace::qinfo( quant, qname, qlabel, qunits );
@@ -3380,6 +3393,7 @@ void species::save_phasespace(
     phasespace::quantity quant1, float2 const range1, int const size1 )
     const
 {
+    check_init( "save_phasespace" );
 
     if ( quant0 >= quant1 ) {
         mpi::cout << "(*error*) for 2D phasespaces, the 2nd quantity must be indexed higher"

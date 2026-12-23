@@ -807,6 +807,7 @@ int test_species_tiles() {
     ions.set_udist( em2ds::udist::thermal( make_float3( 0.04, 0.04, 0.04 ) ) );
     sim.add_species( elec );
     sim.add_species( ions );
+    sim.init();
 
     uint64_t const np0 = elec.global_np( true ) + ions.global_np( true );
 
@@ -898,6 +899,7 @@ int test_field_gc() {
     em2ds::species elec( "electrons", -1.0f, make_uint2( 2, 2 ) );
     elec.set_udist( em2ds::udist::thermal( make_float3( 0.3, 0.3, 0.3 ) ) );
     sim.add_species( elec );
+    sim.init();
 
     size_t bad[2] = { 0, 0 };
     for( int it = 0; it < 4; it++ ) {
@@ -1555,6 +1557,7 @@ int test_energy() {
     sim.add_species( elec );
     em2ds::species ions( "ions", 1000.0f, make_uint2( 1, 2 ) );
     sim.add_species( ions );
+    sim.init();
 
     float const A = 1e-2;
     set_u( elec.get_particles(), [&]( host_part const & h ) {
@@ -1637,7 +1640,188 @@ int test_energy() {
     return test_result( __func__, 1 );
 }
 
+/**
+ * @brief Tests the initialization of the species in simulation::init()
+ *
+ * @details Two thermal species with the same parameters, added to a
+ *          simulation. The density and momentum distribution of the first one
+ *          are only set after add_species(). The particles created by
+ *          init() must be the same (bit-identical momenta) as those of
+ *          species initialized directly, with ids 1 and 2 (the id sets the
+ *          random numbers), and the two species must have different momenta.
+ *
+ *          The errors for calls in the wrong order are tested separately,
+ *          see error_cases.
+ */
+int test_init() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    // The parallel partition is always (1, P)
+    uint2 const pdims = test_partition();
+    {
+        uint2 const tile_dims = make_uint2( 4, 4 );
+        uint2 const ntiles    = make_uint2( 4, 2 * pdims.y );
+        float2 const box = make_float2( 3.2, 1.6 * pdims.y );
+        double const dt  = 0.05;
+        auto const ppc   = make_uint2( 2, 2 );
+        em2ds::density::step const density( coord::cart2d::x, 0.5, 1.0 );
+        em2ds::udist::thermal const udist( make_float3( 0.1, 0.2, 0.3 ), make_float3( 0, 0, 0.5 ) );
+
+        em2ds::simulation sim( ntiles, tile_dims, box, dt, pdims );
+        em2ds::species a( "a", -1.0f, ppc ), b( "b", -1.0f, ppc );
+        sim.add_species( a );
+        a.set_density( density );
+        a.set_udist( udist );
+        b.set_density( density );
+        b.set_udist( udist );
+        sim.add_species( b );
+
+        CHECK( ! sim.is_initialized(), "simulation initialized before init()" );
+        sim.init();
+        CHECK( sim.is_initialized(), "simulation not initialized after init()" );
+
+        em2ds::species ref_a( "ref_a", -1.0f, ppc ), ref_b( "ref_b", -1.0f, ppc );
+        ref_a.set_density( density );
+        ref_a.set_udist( udist );
+        ref_b.set_density( density );
+        ref_b.set_udist( udist );
+        ref_a.initialize( box, ntiles, tile_dims, dt, 1, sim.parallel );
+        ref_b.initialize( box, ntiles, tile_dims, dt, 2, sim.parallel );
+
+        // Local momenta, in the order of the particle buffer
+        auto momenta = []( em2ds::species const & s ) {
+            size_t const np = s.local_np();
+            std::vector<float> u( 3 * np );
+            if ( np == 0 ) return u;
+            float * d = gpu::device::malloc<float>( np );
+            part2d::quantity const quants[] = { part2d::quantity::ux, part2d::quantity::uy, part2d::quantity::uz };
+            for( int i = 0; i < 3; i++ ) {
+                s.gather( quants[i], d );
+                gpu::device::memcpy_tohost( & u[ i * np ], d, np );
+            }
+            gpu::device::free( d );
+            return u;
+        };
+
+        // The density step is at x = 1, box.x = 3.2
+        uint64_t const np = a.global_np( true );
+        uint64_t const all = 4ull * 16 * 8 * pdims.y;
+        CHECK( np > all / 2 && np < all, "wrong number of particles %lu (set_density() ignored?)", np );
+
+        auto const ua = momenta( a ), ub = momenta( b );
+        CHECK( ua == momenta( ref_a ), "species a differs from the reference (id 1)" );
+        CHECK( ub == momenta( ref_b ), "species b differs from the reference (id 2)" );
+        CHECK( ua.empty() || ua != ub, "both species have the same momenta" );
+        CHECK( a.get_q() == ref_a.get_q(), "wrong reference charge %g / %g", a.get_q(), ref_a.get_q() );
+        nconfig++;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Test case for a fatal error
+ */
+struct error_case {
+    /// @brief Name (-e option)
+    char const * name;
+    /// @brief Text expected in the error message
+    char const * msg;
+    /// @brief Code causing the error, called with a simulation that was not
+    ///        initialized, a species already added to it and another species
+    void (*run)( em2ds::simulation &, em2ds::species &, em2ds::species & );
+};
+
+/**
+ * @brief Calls in the wrong order, before / after simulation::init(),
+ *        and parallel partitions that are not periodic
+ *
+ * @note util::fatal() aborts the parallel job, so each case needs a separate
+ *       run (`./zpic_test -e name`), see the `test_errors` script
+ */
+#define ERROR_CASE( name, msg, ... ) { name, msg, \
+    []( [[maybe_unused]] em2ds::simulation & sim, [[maybe_unused]] em2ds::species & s, \
+        [[maybe_unused]] em2ds::species & s2 ) { __VA_ARGS__; } }
+
+/// @brief All objects must reject a partition that is not periodic along one axis
+#define PERIODIC_CASES( axis, ... ) \
+    ERROR_CASE( "periodic_species_" axis, "em2ds::species: only periodic boundaries are supported", \
+        mpi::cart2d part( make_uint2( 1, mpi::size() ), make_int2( __VA_ARGS__ ) ); \
+        s2.initialize( sim.box, sim.global_ntiles, sim.tile_dims, sim.dt, 1, part ) ), \
+    ERROR_CASE( "periodic_current_" axis, "em2ds::current: only periodic boundaries are supported", \
+        mpi::cart2d part( make_uint2( 1, mpi::size() ), make_int2( __VA_ARGS__ ) ); \
+        em2ds::current current( sim.global_ntiles, sim.tile_dims, sim.box, sim.dt, part ) ), \
+    ERROR_CASE( "periodic_charge_" axis, "em2ds::charge: only periodic boundaries are supported", \
+        mpi::cart2d part( make_uint2( 1, mpi::size() ), make_int2( __VA_ARGS__ ) ); \
+        em2ds::charge charge( sim.global_ntiles, sim.tile_dims, sim.box, sim.dt, part ) ), \
+    ERROR_CASE( "periodic_emf_" axis, "EMF algorithm only supports periodic boundaries", \
+        mpi::cart2d part( make_uint2( 1, mpi::size() ), make_int2( __VA_ARGS__ ) ); \
+        em2ds::emf emf( sim.global_ntiles, sim.tile_dims, sim.box, sim.dt, part ) )
+
+error_case const error_cases[] = {
+    ERROR_CASE( "advance", "init() must be called before the first iteration", sim.advance() ),
+    ERROR_CASE( "init_twice", "can only be called once", sim.init(); sim.init() ),
+    ERROR_CASE( "add_species", "must be added before calling simulation::init()",
+        sim.init(); sim.add_species( s2 ) ),
+    ERROR_CASE( "set_density", "set_density() called after",
+        sim.init(); s.set_density( em2ds::density::uniform( 2.0 ) ) ),
+    ERROR_CASE( "set_udist", "set_udist() called after", sim.init(); s.set_udist( em2ds::udist::none() ) ),
+    ERROR_CASE( "get_q", "get_q() called before", s.get_q() ),
+    ERROR_CASE( "global_np", "global_np() called before", s.global_np() ),
+    ERROR_CASE( "local_np", "local_np() called before", s.local_np() ),
+    ERROR_CASE( "tile_np_max", "tile_np_max() called before", s.tile_np_max() ),
+    ERROR_CASE( "get_particles", "get_particles() called before", s.get_particles() ),
+    ERROR_CASE( "get_energy", "get_energy() called before", s.get_energy() ),
+    ERROR_CASE( "get_nmove", "get_nmove() called before", sim.get_nmove() ),
+    ERROR_CASE( "info_np", "info_np() called before", s.info_np() ),
+    ERROR_CASE( "save", "save() called before", s.save() ),
+    ERROR_CASE( "save_charge", "save_charge() called before", s.save_charge() ),
+    ERROR_CASE( "save_phasespace_1d", "save_phasespace() called before",
+        s.save_phasespace( em2ds::phasespace::quantity::ux, make_float2( -1, 1 ), 16 ) ),
+    ERROR_CASE( "save_phasespace_2d", "save_phasespace() called before",
+        s.save_phasespace( em2ds::phasespace::quantity::x, make_float2( 0, 1 ), 16,
+            em2ds::phasespace::quantity::ux, make_float2( -1, 1 ), 16 ) ),
+    ERROR_CASE( "gather", "gather() called before", s.gather( part2d::quantity::ux, nullptr ) ),
+    ERROR_CASE( "deposit_charge", "deposit_charge() called before",
+        bounds_2d<unsigned int> gc;
+        gc.x = {0,1}; gc.y = {0,1};
+        grid::tiled2d<float> rho( sim.global_ntiles, sim.tile_dims, gc, sim.parallel );
+        s.deposit_charge( rho ) ),
+    PERIODIC_CASES( "x", 0, 1 ),
+    PERIODIC_CASES( "y", 1, 0 ),
+};
+#undef PERIODIC_CASES
+#undef ERROR_CASE
+
+/**
+ * @brief Runs an error test case, which should abort the code
+ *
+ * @param name  Test case name
+ * @return      1 (failed), if the code was not aborted
+ */
+int run_error_case( std::string const & name ) {
+    for( auto const & c : error_cases ) {
+        if ( name != c.name ) continue;
+        uint2 const n = make_uint2( 4, 4 );
+        em2ds::simulation sim( n, n, make_float2( 3.2, 3.2 ), 0.05, make_uint2( 1, mpi::size() ) );
+        em2ds::species s( "electrons", -1.0f, make_uint2( 1, 1 ) ), s2( "other", -1.0f, make_uint2( 1, 1 ) );
+        sim.add_species( s );
+        c.run( sim, s, s2 );
+        if ( mpi::root() ) std::cout << "error case " << name << ": the code did not stop\n";
+        return 1;
+    }
+    if ( mpi::root() ) std::cout << "unknown error case " << name << '\n';
+    return 1;
+}
+
 int main( int argc, char *argv[] ) {
+
+    // List of the error test cases (name|message), for the test_errors script
+    if ( argc == 2 && std::string( argv[1] ) == "-l" ) {
+        for( auto const & c : error_cases ) std::cout << c.name << '|' << c.msg << '\n';
+        return 0;
+    }
 
     // Initialize the MPI environment
     mpi::init( & argc, & argv );
@@ -1652,6 +1836,14 @@ int main( int argc, char *argv[] ) {
     // Initialize the FFT library (NVSHMEM)
     grid::fft::init();
 
+    // Single error test case
+    if ( argc == 3 && std::string( argv[1] ) == "-e" ) {
+        int const failed = run_error_case( argv[2] );
+        grid::fft::cleanup();
+        mpi::finalize();
+        return failed;
+    }
+
     int errors = 0;
     errors += test_deposit();
     errors += test_push();
@@ -1664,6 +1856,7 @@ int main( int argc, char *argv[] ) {
     errors += test_filter();
     errors += test_charge_inject();
     errors += test_energy();
+    errors += test_init();
 
     if ( mpi::root() ) {
         std::cout << ansi::bold << ( errors ? ansi::red + "Some tests failed" : ansi::green + "All tests passed" )

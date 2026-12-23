@@ -143,6 +143,26 @@ em3ds::field::magnetic( em3ds::field::uniform{ 0, 0, 0.1 } ).add( sim.emf );
 - A warning is printed if more than 0.1% (rms) of the field is removed.
 - All values must be finite, the code stops with an error message otherwise.
 
+## Initialization
+
+`simulation::init()` must be called once, after setting all the parameters and
+adding all species, and before the first `advance()`, as in em3d:
+
+```cpp
+em3ds::simulation sim( ntiles, tile_dims, box, dt );
+// ... filters, species, lasers
+sim.init();
+while ( sim.get_t() < tmax ) sim.advance();
+```
+
+It initializes the species, in the order they were added, creating their
+particles. `add_species()` only registers the species, so its parameters can
+still be changed until `init()`. The code stops with an error if `advance()` or
+any method that uses the particles (`global_np()`, `save_charge()`, etc.) is
+called before `init()`. It also stops if a species is added after `init()`, or
+if any density (`set_density()`) or momentum distribution (`set_udist()`) is
+changed after it.
+
 ## Running simulations / benchmarks
 
 `main.cu` is the simulation driver (`make` builds `zpic`), with the em3ds
@@ -168,6 +188,7 @@ Requires cuFFTMp and NVSHMEM (`-lcufftMp -lnvshmem_host -lnvshmem_device`).
 ```bash
 make test
 ./mpgrun 4 ./zpic_test
+./test_errors             # calls that must stop the code with an error
 ```
 
 `mpgrun` runs several processes on a single GPU using MPS (see the script for

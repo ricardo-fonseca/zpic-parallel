@@ -156,6 +156,8 @@ void test_weibel( run_options const & opt ) {
 
     sim.add_species( positrons );
 
+    sim.init();
+
     uint64_t const np = electrons.global_np() + positrons.global_np();
 
     if ( sim.parallel.root() ) {

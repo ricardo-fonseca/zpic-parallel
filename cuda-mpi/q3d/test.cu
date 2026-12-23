@@ -583,6 +583,7 @@ struct test_setup {
             auto sbc = elec.get_bc(); sbc.y.upper = q3d::species::bc::reflecting; elec.set_bc( sbc );
         }
         sim.add_species( elec );
+        sim.init();
 
         for( int k = 0; k < 3; k++ ) {
             random_u( umax );
@@ -658,6 +659,7 @@ int test_q_max() {
                     auto ebc = sim.emf.get_bc(); ebc.y.upper = q3d::emf::bc::pec; sim.emf.set_bc( ebc );
                     auto cbc = sim.current.get_bc(); cbc.y.upper = q3d::current::bc::pec; sim.current.set_bc( cbc );
                     sim.add_species( sp );
+                    sim.init();
 
                     std::mt19937 gen( 4321 + mpi::rank() );
                     std::uniform_real_distribution<float> U( -0.5, 0.5 );
@@ -778,6 +780,7 @@ int test_energy() {
             if ( zwall ) sbc.x.lower = sbc.x.upper = q3d::species::bc::reflecting;
             elec.set_bc( sbc );
             sim.add_species( elec );
+            sim.init();
 
             host_walls const walls = { zwall, zwall, true };
 
@@ -1537,6 +1540,7 @@ int test_push_move() {
         q3d::simulation sim( 2, nt, td, bx, dt, partition, axis_type::periodic );
         q3d::species sp( "electrons", -1.0f, make_uint3( 1, 2, 3 ) );
         sim.add_species( sp );
+        sim.init();
         sp.deposit_type = deposit::fixed64;
         bool const f64 = sp.use_fused( * sim.emf.E, * sim.emf.B, * sim.current.J );
         sp.deposit_type = deposit::fp32;
@@ -1583,6 +1587,7 @@ int test_moving_window() {
             auto cbc = sim.current.get_bc(); cbc.y.upper = q3d::current::bc::pec; sim.current.set_bc( cbc );
             sp.fused_push = c.fused;
             sim.add_species( sp );
+            sim.init();
 
             uint64_t const np0 = sp.global_np( true );
 
@@ -2022,6 +2027,7 @@ int test_window_shift() {
             if ( sp ) { auto sbc = sp -> get_bc(); sbc.y.upper = q3d::species::bc::reflecting; sp -> set_bc( sbc ); }
         }
         if ( sp ) sim.add_species( * sp );
+        sim.init();
 
         std::mt19937 gen( 4321 + mpi::rank() );
         fill_random( sim.emf.E -> mode0(), gen, 0.5f );
@@ -2147,13 +2153,196 @@ int test_window_shift() {
     return test_result( __func__, nconfig );
 }
 
+/**
+ * @brief Tests the initialization of the species in simulation::init()
+ *
+ * @details Two thermal species with the same parameters, added to a
+ *          simulation. The density and momentum distribution of the first one
+ *          are only set after add_species(). The particles created by
+ *          init() must be the same (bit-identical momenta) as those of
+ *          species initialized directly, with ids 1 and 2 (the id sets the
+ *          random numbers), and the two species must have different momenta.
+ *
+ *          The errors for calls in the wrong order are tested separately,
+ *          see error_cases.
+ */
+int test_init() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    int const nmodes = 2;
+    uint2 const tile_dims = make_uint2( 4, 4 );
+    uint2 const ntiles    = make_uint2( 4, 4 );
+
+    for_all_partitions( ntiles, [&]( uint2 const dims ) {
+        float2 const box = make_float2( 3.2, 3.2 );
+        double const dt  = 0.02;
+        auto const ppc   = make_uint3( 2, 2, 3 );
+        q3d::density::step const density( coord::cyl::z, 0.5, 1.0 );
+        q3d::udist::thermal const udist( make_float3( 0.1, 0.2, 0.3 ), make_float3( 0, 0, 0.5 ) );
+
+        q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, dims, axis_type::periodic );
+        q3d::species a( "a", -1.0f, ppc ), b( "b", -1.0f, ppc );
+        sim.add_species( a );
+        a.set_density( density );
+        a.set_udist( udist );
+        b.set_density( density );
+        b.set_udist( udist );
+        sim.add_species( b );
+
+        CHECK( ! sim.is_initialized(), "simulation initialized before init()" );
+        sim.init();
+        CHECK( sim.is_initialized(), "simulation not initialized after init()" );
+
+        q3d::species ref_a( "ref_a", -1.0f, ppc ), ref_b( "ref_b", -1.0f, ppc );
+        ref_a.set_density( density );
+        ref_a.set_udist( udist );
+        ref_b.set_density( density );
+        ref_b.set_udist( udist );
+        ref_a.initialize( nmodes, box, ntiles, tile_dims, dt, 1, sim.parallel, false );
+        ref_b.initialize( nmodes, box, ntiles, tile_dims, dt, 2, sim.parallel, false );
+
+        // Local momenta, in the order of the particle buffer
+        auto momenta = []( q3d::species const & s ) {
+            size_t const np = s.local_np();
+            std::vector<float> u( 3 * np );
+            if ( np == 0 ) return u;
+            float * d = gpu::device::malloc<float>( np );
+            cyl_part::quantity const quants[] = { cyl_part::quantity::ux, cyl_part::quantity::uy, cyl_part::quantity::uz };
+            for( int i = 0; i < 3; i++ ) {
+                s.gather( quants[i], d );
+                gpu::device::memcpy_tohost( & u[ i * np ], d, np );
+            }
+            gpu::device::free( d );
+            return u;
+        };
+
+        // The density step is at z = 1, box.x = 3.2
+        uint64_t const np = a.global_np( true );
+        uint64_t const all = 12ull * 16 * 16;
+        CHECK( np > all / 2 && np < all, "wrong number of particles %lu (set_density() ignored?)", np );
+
+        auto const ua = momenta( a ), ub = momenta( b );
+        CHECK( ua == momenta( ref_a ), "species a differs from the reference (id 1)" );
+        CHECK( ub == momenta( ref_b ), "species b differs from the reference (id 2)" );
+        CHECK( ua.empty() || ua != ub, "both species have the same momenta" );
+        CHECK( a.get_q_max() == ref_a.get_q_max(), "wrong reference charge (q_max) %g / %g", a.get_q_max(), ref_a.get_q_max() );
+        nconfig++;
+    } );
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Test case for a fatal error
+ */
+struct error_case {
+    /// @brief Name (-e option)
+    char const * name;
+    /// @brief Text expected in the error message
+    char const * msg;
+    /// @brief Code causing the error, called with a simulation that was not
+    ///        initialized, a species already added to it and another species
+    void (*run)( q3d::simulation &, q3d::species &, q3d::species & );
+};
+
+/**
+ * @brief Calls in the wrong order, before / after simulation::init()
+ *
+ * @note util::fatal() aborts the parallel job, so each case needs a separate
+ *       run (`./zpic_test -e name`), see the `test_errors` script
+ */
+#define ERROR_CASE( name, msg, ... ) { name, msg, \
+    []( [[maybe_unused]] q3d::simulation & sim, [[maybe_unused]] q3d::species & s, \
+        [[maybe_unused]] q3d::species & s2 ) { __VA_ARGS__; } }
+
+error_case const error_cases[] = {
+    ERROR_CASE( "advance", "init() must be called before the first iteration", sim.advance() ),
+    ERROR_CASE( "init_twice", "can only be called once", sim.init(); sim.init() ),
+    ERROR_CASE( "add_species", "must be added before calling simulation::init()",
+        sim.init(); sim.add_species( s2 ) ),
+    ERROR_CASE( "set_density", "set_density() called after",
+        sim.init(); s.set_density( q3d::density::uniform( 2.0 ) ) ),
+    ERROR_CASE( "set_udist", "set_udist() called after", sim.init(); s.set_udist( q3d::udist::none() ) ),
+    ERROR_CASE( "set_bc_species", "set_bc() called after", sim.init(); s.set_bc( s.get_bc() ) ),
+    ERROR_CASE( "set_bc_emf", "emf::set_bc() must be called before",
+        sim.init(); sim.emf.set_bc( sim.emf.get_bc() ) ),
+    ERROR_CASE( "set_bc_current", "current::set_bc() must be called before",
+        sim.init(); sim.current.set_bc( sim.current.get_bc() ) ),
+    ERROR_CASE( "get_nmodes", "get_nmodes() called before", s.get_nmodes() ),
+    ERROR_CASE( "get_q_max", "get_q_max() called before", s.get_q_max() ),
+    ERROR_CASE( "global_np", "global_np() called before", s.global_np() ),
+    ERROR_CASE( "local_np", "local_np() called before", s.local_np() ),
+    ERROR_CASE( "tile_np_max", "tile_np_max() called before", s.tile_np_max() ),
+    ERROR_CASE( "get_particles", "get_particles() called before", s.get_particles() ),
+    ERROR_CASE( "get_energy", "get_energy() called before", s.get_energy() ),
+    ERROR_CASE( "get_nmove", "get_nmove() called before", sim.get_nmove() ),
+    ERROR_CASE( "info_np", "info_np() called before", s.info_np() ),
+    ERROR_CASE( "validate", "validate() called before", s.validate( "" ) ),
+    ERROR_CASE( "use_fused", "use_fused() called before",
+        s.use_fused( * sim.emf.E, * sim.emf.B, * sim.current.J ) ),
+    ERROR_CASE( "save", "save() called before", s.save() ),
+    ERROR_CASE( "save_charge", "save_charge() called before", s.save_charge(0) ),
+    ERROR_CASE( "save_phasespace_1d", "save_phasespace() called before",
+        s.save_phasespace( q3d::phasespace::quantity::ux, make_float2( -1, 1 ), 16 ) ),
+    ERROR_CASE( "save_phasespace_2d", "save_phasespace() called before",
+        s.save_phasespace( q3d::phasespace::quantity::z, make_float2( 0, 1 ), 16,
+            q3d::phasespace::quantity::ux, make_float2( -1, 1 ), 16 ) ),
+    ERROR_CASE( "gather", "gather() called before", s.gather( cyl_part::quantity::ux, nullptr ) ),
+    ERROR_CASE( "deposit_charge_0", "deposit_charge_0() called before",
+        bounds_2d<unsigned int> gc;
+        gc.x = {0,1}; gc.y = {0,1};
+        grid::tiled2d<float> rho( sim.global_ntiles, sim.tile_dims, gc, sim.parallel );
+        s.deposit_charge_0( rho ) ),
+    ERROR_CASE( "deposit_charge_m", "deposit_charge_m() called before",
+        bounds_2d<unsigned int> gc;
+        gc.x = {0,1}; gc.y = {0,1};
+        grid::tiled2d<util::complex64> rho( sim.global_ntiles, sim.tile_dims, gc, sim.parallel );
+        s.deposit_charge_m( 1, rho ) ),
+};
+#undef ERROR_CASE
+
+/**
+ * @brief Runs an error test case, which should abort the code
+ *
+ * @param name  Test case name
+ * @return      1 (failed), if the code was not aborted
+ */
+int run_error_case( std::string const & name ) {
+    for( auto const & c : error_cases ) {
+        if ( name != c.name ) continue;
+        uint2 const n = make_uint2( 4, 4 );
+        q3d::simulation sim( 2, n, n, make_float2( 3.2, 3.2 ), 0.02, make_uint2( mpi::size(), 1 ) );
+        q3d::species s( "electrons", -1.0f, make_uint3( 1, 2, 3 ) ), s2( "other", -1.0f, make_uint3( 1, 2, 3 ) );
+        sim.add_species( s );
+        c.run( sim, s, s2 );
+        if ( mpi::root() ) std::cout << "error case " << name << ": the code did not stop\n";
+        return 1;
+    }
+    if ( mpi::root() ) std::cout << "unknown error case " << name << '\n';
+    return 1;
+}
+
 int main( int argc, char *argv[] ) {
+
+    // List of the error test cases (name|message), for the test_errors script
+    if ( argc == 2 && std::string( argv[1] ) == "-l" ) {
+        for( auto const & c : error_cases ) std::cout << c.name << '|' << c.msg << '\n';
+        return 0;
+    }
 
     // Initialize the MPI environment
     mpi::init( & argc, & argv );
 
     // Initialize the gpu device
     gpu::parallel_init( MPI_COMM_WORLD );
+
+    // Single error test case
+    if ( argc == 3 && std::string( argv[1] ) == "-e" ) {
+        int const failed = run_error_case( argv[2] );
+        mpi::finalize();
+        return failed;
+    }
 
     int errors = 0;
     errors += test_deposit();
@@ -2166,6 +2355,7 @@ int main( int argc, char *argv[] ) {
     errors += test_filter_z();
     errors += test_window_shift();
     errors += test_energy();
+    errors += test_init();
 
     if ( mpi::root() ) {
         std::cout << ansi::bold << ( errors ? ansi::red + "Some tests failed" : ansi::green + "All tests passed" )

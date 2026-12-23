@@ -2509,6 +2509,7 @@ int test_gauss_kspace() {
         em3ds::species pos( "positrons", 1.0f, make_uint3( 1, 2, 1 ) );
         pos.set_udist( em3ds::udist::thermal( make_float3( 0.1, 0.1, 0.1 ), make_float3( 0.2, 0, 0 ) ) );
         sim.add_species( pos );
+        sim.init();
 
         for( int n = 0; n < 10; n++ ) sim.advance();
 
@@ -2603,6 +2604,7 @@ equiv_result run_equiv( fft_config const & cfg, em3ds::species_base::pusher cons
     pos.set_udist( em3ds::udist::thermal( make_float3( 0.1, 0.1, 0.1 ), make_float3( 0.2, 0, 0 ) ) );
     pos.push_type = push;
     sim.add_species( pos );
+    sim.init();
 
     for( int n = 0; n < niter; n++ ) sim.advance();
 
@@ -2935,6 +2937,7 @@ int test_plasma_osc() {
         // changes the k = 0 mode, which the spectral field solve ignores
         em3ds::species elec( "electrons", -1.0f, make_uint3( 1, 1, 2 ) );
         sim.add_species( elec );
+        sim.init();
 
         float const A = 1e-3;
         visit_particles( elec.get_particles(), [&]( host_part & h ) {
@@ -3031,6 +3034,7 @@ int test_weibel() {
         positrons.set_udist( em3ds::udist::thermal_corr( make_float3( 0.1, 0.1, 0.1 ), make_float3( 0, 0, -0.6 ) ) );
         positrons.push_type = em3ds::species::pusher::euler;
         sim.add_species( positrons );
+        sim.init();
 
         auto energy = [&]( double & eB, double & etot ) {
             std::vector<double> pe; double3 E, B;
@@ -3978,7 +3982,193 @@ void test_save() {
                                     " check with ./check_save.py\n";
 }
 
+/**
+ * @brief Tests the initialization of the species in simulation::init()
+ *
+ * @details Two thermal species with the same parameters, added to a
+ *          simulation. The density and momentum distribution of the first one
+ *          are only set after add_species(). The particles created by
+ *          init() must be the same (bit-identical momenta) as those of
+ *          species initialized directly, with ids 1 and 2 (the id sets the
+ *          random numbers), and the two species must have different momenta.
+ *
+ *          The errors for calls in the wrong order are tested separately,
+ *          see error_cases.
+ */
+int test_init() {
+    test_header( __func__ );
+    int nconfig = 0;
+
+    // The parallel partition is always (1, 1, P)
+    unsigned const P = mpi::size();
+    {
+        uint3 const tile_dims = make_uint3( 4, 4, 4 );
+        uint3 const ntiles    = make_uint3( 4, 4, 2 * P );
+        float3 const box = make_float3( 3.2, 3.2, 1.6 * P );
+        double const dt  = 0.05;
+        auto const ppc   = make_uint3( 2, 1, 1 );
+        em3ds::density::step const density( coord::cart3d::x, 0.5, 1.0 );
+        em3ds::udist::thermal const udist( make_float3( 0.1, 0.2, 0.3 ), make_float3( 0, 0, 0.5 ) );
+
+        em3ds::simulation sim( ntiles, tile_dims, box, dt );
+        em3ds::species a( "a", -1.0f, ppc ), b( "b", -1.0f, ppc );
+        sim.add_species( a );
+        a.set_density( density );
+        a.set_udist( udist );
+        b.set_density( density );
+        b.set_udist( udist );
+        sim.add_species( b );
+
+        CHECK( ! sim.is_initialized(), "simulation initialized before init()" );
+        sim.init();
+        CHECK( sim.is_initialized(), "simulation not initialized after init()" );
+
+        em3ds::species ref_a( "ref_a", -1.0f, ppc ), ref_b( "ref_b", -1.0f, ppc );
+        ref_a.set_density( density );
+        ref_a.set_udist( udist );
+        ref_b.set_density( density );
+        ref_b.set_udist( udist );
+        ref_a.initialize( box, ntiles, tile_dims, dt, 1, sim.parallel );
+        ref_b.initialize( box, ntiles, tile_dims, dt, 2, sim.parallel );
+
+        // Local momenta, in the order of the particle buffer
+        auto momenta = []( em3ds::species const & s ) {
+            size_t const np = s.local_np();
+            std::vector<float> u( 3 * np );
+            if ( np == 0 ) return u;
+            float * d = gpu::device::malloc<float>( np );
+            part3d::quantity const quants[] = { part3d::quantity::ux, part3d::quantity::uy, part3d::quantity::uz };
+            for( int i = 0; i < 3; i++ ) {
+                s.gather( quants[i], d );
+                gpu::device::memcpy_tohost( & u[ i * np ], d, np );
+            }
+            gpu::device::free( d );
+            return u;
+        };
+
+        // The density step is at x = 1, box.x = 3.2
+        uint64_t const np = a.global_np( true );
+        uint64_t const all = 2ull * 16 * 16 * 8 * P;
+        CHECK( np > all / 2 && np < all, "wrong number of particles %lu (set_density() ignored?)", np );
+
+        auto const ua = momenta( a ), ub = momenta( b );
+        CHECK( ua == momenta( ref_a ), "species a differs from the reference (id 1)" );
+        CHECK( ub == momenta( ref_b ), "species b differs from the reference (id 2)" );
+        CHECK( ua.empty() || ua != ub, "both species have the same momenta" );
+        CHECK( a.get_q() == ref_a.get_q(), "wrong reference charge %g / %g", a.get_q(), ref_a.get_q() );
+        nconfig++;
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Test case for a fatal error
+ */
+struct error_case {
+    /// @brief Name (-e option)
+    char const * name;
+    /// @brief Text expected in the error message
+    char const * msg;
+    /// @brief Code causing the error, called with a simulation that was not
+    ///        initialized, a species already added to it and another species
+    void (*run)( em3ds::simulation &, em3ds::species &, em3ds::species & );
+};
+
+/**
+ * @brief Calls in the wrong order, before / after simulation::init(),
+ *        and parallel partitions that are not periodic
+ *
+ * @note util::fatal() aborts the parallel job, so each case needs a separate
+ *       run (`./zpic_test -e name`), see the `test_errors` script
+ */
+#define ERROR_CASE( name, msg, ... ) { name, msg, \
+    []( [[maybe_unused]] em3ds::simulation & sim, [[maybe_unused]] em3ds::species & s, \
+        [[maybe_unused]] em3ds::species & s2 ) { __VA_ARGS__; } }
+
+/// @brief All objects must reject a partition that is not periodic along one axis
+#define PERIODIC_CASES( axis, ... ) \
+    ERROR_CASE( "periodic_species_" axis, "em3ds::species: only periodic boundaries are supported", \
+        mpi::cart3d part( make_uint3( 1, 1, mpi::size() ), make_int3( __VA_ARGS__ ) ); \
+        s2.initialize( sim.box, sim.global_ntiles, sim.tile_dims, sim.dt, 1, part ) ), \
+    ERROR_CASE( "periodic_current_" axis, "em3ds::current: only periodic boundaries are supported", \
+        mpi::cart3d part( make_uint3( 1, 1, mpi::size() ), make_int3( __VA_ARGS__ ) ); \
+        em3ds::current current( sim.global_ntiles, sim.tile_dims, sim.box, sim.dt, part ) ), \
+    ERROR_CASE( "periodic_charge_" axis, "em3ds::charge: only periodic boundaries are supported", \
+        mpi::cart3d part( make_uint3( 1, 1, mpi::size() ), make_int3( __VA_ARGS__ ) ); \
+        em3ds::charge charge( sim.global_ntiles, sim.tile_dims, sim.box, sim.dt, part ) ), \
+    ERROR_CASE( "periodic_emf_" axis, "EMF algorithm only supports periodic boundaries", \
+        mpi::cart3d part( make_uint3( 1, 1, mpi::size() ), make_int3( __VA_ARGS__ ) ); \
+        em3ds::emf emf( sim.global_ntiles, sim.tile_dims, sim.box, sim.dt, part ) )
+
+error_case const error_cases[] = {
+    ERROR_CASE( "advance", "init() must be called before the first iteration", sim.advance() ),
+    ERROR_CASE( "init_twice", "can only be called once", sim.init(); sim.init() ),
+    ERROR_CASE( "add_species", "must be added before calling simulation::init()",
+        sim.init(); sim.add_species( s2 ) ),
+    ERROR_CASE( "set_density", "set_density() called after",
+        sim.init(); s.set_density( em3ds::density::uniform( 2.0 ) ) ),
+    ERROR_CASE( "set_udist", "set_udist() called after", sim.init(); s.set_udist( em3ds::udist::none() ) ),
+    ERROR_CASE( "get_q", "get_q() called before", s.get_q() ),
+    ERROR_CASE( "global_np", "global_np() called before", s.global_np() ),
+    ERROR_CASE( "local_np", "local_np() called before", s.local_np() ),
+    ERROR_CASE( "tile_np_max", "tile_np_max() called before", s.tile_np_max() ),
+    ERROR_CASE( "get_particles", "get_particles() called before", s.get_particles() ),
+    ERROR_CASE( "get_energy", "get_energy() called before", s.get_energy() ),
+    ERROR_CASE( "get_nmove", "get_nmove() called before", sim.get_nmove() ),
+    ERROR_CASE( "save", "save() called before", s.save() ),
+    ERROR_CASE( "save_charge", "save_charge() called before", s.save_charge() ),
+    ERROR_CASE( "save_phasespace_1d", "save_phasespace() called before",
+        s.save_phasespace( em3ds::phasespace::quantity::ux, make_float2( -1, 1 ), 16 ) ),
+    ERROR_CASE( "save_phasespace_2d", "save_phasespace() called before",
+        s.save_phasespace( em3ds::phasespace::quantity::x, make_float2( 0, 1 ), 16,
+            em3ds::phasespace::quantity::ux, make_float2( -1, 1 ), 16 ) ),
+    ERROR_CASE( "dep_phasespace_1d", "dep_phasespace() called before",
+        s.dep_phasespace( nullptr, em3ds::phasespace::quantity::ux, make_float2( -1, 1 ), 16 ) ),
+    ERROR_CASE( "dep_phasespace_2d", "dep_phasespace() called before",
+        s.dep_phasespace( nullptr, em3ds::phasespace::quantity::x, make_float2( 0, 1 ), 16,
+            em3ds::phasespace::quantity::ux, make_float2( -1, 1 ), 16 ) ),
+    ERROR_CASE( "gather", "gather() called before", s.gather( part3d::quantity::ux, nullptr ) ),
+    ERROR_CASE( "deposit_charge", "deposit_charge() called before",
+        bounds_3d<unsigned int> gc;
+        gc.x = {0,1}; gc.y = {0,1}; gc.z = {0,1};
+        grid::tiled3d<float> rho( sim.global_ntiles, sim.tile_dims, gc, sim.parallel );
+        s.deposit_charge( rho ) ),
+    PERIODIC_CASES( "x", 0, 1, 1 ),
+    PERIODIC_CASES( "y", 1, 0, 1 ),
+    PERIODIC_CASES( "z", 1, 1, 0 ),
+};
+#undef PERIODIC_CASES
+#undef ERROR_CASE
+
+/**
+ * @brief Runs an error test case, which should abort the code
+ *
+ * @param name  Test case name
+ * @return      1 (failed), if the code was not aborted
+ */
+int run_error_case( std::string const & name ) {
+    for( auto const & c : error_cases ) {
+        if ( name != c.name ) continue;
+        uint3 const n = make_uint3( 4, 4, 4 );
+        em3ds::simulation sim( n, n, make_float3( 3.2, 3.2, 3.2 ), 0.05 );
+        em3ds::species s( "electrons", -1.0f, make_uint3( 1, 1, 1 ) ), s2( "other", -1.0f, make_uint3( 1, 1, 1 ) );
+        sim.add_species( s );
+        c.run( sim, s, s2 );
+        if ( mpi::root() ) std::cout << "error case " << name << ": the code did not stop\n";
+        return 1;
+    }
+    if ( mpi::root() ) std::cout << "unknown error case " << name << '\n';
+    return 1;
+}
+
 int main( int argc, char *argv[] ) {
+
+    // List of the error test cases (name|message), for the test_errors script
+    if ( argc == 2 && std::string( argv[1] ) == "-l" ) {
+        for( auto const & c : error_cases ) std::cout << c.name << '|' << c.msg << '\n';
+        return 0;
+    }
 
     // Initialize the MPI environment
     mpi::init( & argc, & argv );
@@ -3988,6 +4178,14 @@ int main( int argc, char *argv[] ) {
 
     // Initialize NVSHMEM (required by cuFFTMp)
     grid::fft::init();
+
+    // Single error test case
+    if ( argc == 3 && std::string( argv[1] ) == "-e" ) {
+        int const failed = run_error_case( argv[2] );
+        grid::fft::cleanup();
+        mpi::finalize();
+        return failed;
+    }
 
     int errors = 0;
     errors += test_swap_yz();
@@ -4018,6 +4216,7 @@ int main( int argc, char *argv[] ) {
     errors += test_plasma_osc();
     errors += test_weibel();
     errors += test_kspace_rotate();
+    errors += test_init();
     test_save();
 
     if ( mpi::root() ) {

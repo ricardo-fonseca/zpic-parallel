@@ -81,6 +81,9 @@ class emf {
     /// @brief Moving window information
     moving_window mov_window;
 
+    /// @brief Boundary conditions can no longer be changed, see lock_bc()
+    bool bc_locked = false;
+
     /**
      * @brief Process boundary conditions
      *
@@ -294,9 +297,15 @@ class emf {
     /**
      * @brief Set the boundary conditions
      * 
+     * @note Calls util::fatal() if called after simulation::init()
+     *
      * @param new_bc    New boundary condition values
      */
     void set_bc( emf::bc_type new_bc ) {
+
+        if ( bc_locked ) {
+            util::fatal( "emf::set_bc() must be called before simulation::init()" );
+        }
 
         // Validate parameters
         validate_bc( new_bc );
@@ -311,6 +320,12 @@ class emf {
         if ( ! part.on_edge( coord::cart2d::y, edge::lower ) ) local_bc.y.lower = emf::bc::none;
         if ( ! part.on_edge( coord::cart2d::y, edge::upper ) ) local_bc.y.upper = emf::bc::none;
     }
+
+    /**
+     * @brief Prevents any further changes to the boundary conditions, called
+     *        by simulation::init()
+     */
+    void lock_bc() noexcept { bc_locked = true; }
 
     /**
      * @brief Get the moving window object

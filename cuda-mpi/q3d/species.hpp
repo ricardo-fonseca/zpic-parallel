@@ -118,6 +118,37 @@ protected:
     int * np_inj;
 
     /**
+     * @brief Checks that the species was initialized (i.e. that it has
+     *        particle data), before using the particles
+     *
+     * @note Calls util::fatal() otherwise
+     *
+     * @param func      Name of the calling method, for the error message
+     */
+    void check_init( char const * const func ) const {
+        // iter is set to -1 on construction, and to 0 by initialize()
+        if ( iter < 0 ) {
+            util::fatal( "species " + name + ": " + func + "() called before the species was initialized,"
+                " call simulation::init() first" );
+        }
+    }
+
+    /**
+     * @brief Checks that the species was not initialized yet, before changing
+     *        parameters that are only used by initialize()
+     *
+     * @note Calls util::fatal() otherwise
+     *
+     * @param func      Name of the calling method, for the error message
+     */
+    void check_not_init( char const * const func ) const {
+        if ( iter >= 0 ) {
+            util::fatal( "species " + name + ": " + func + "() called after the species was initialized,"
+                " it must be called before simulation::init()" );
+        }
+    }
+
+    /**
      * @brief Process (physical) boundary conditions
      * 
      */
@@ -199,7 +230,7 @@ private:
     }
 
     /**
-     * @brief Update values of local_bc and other objects from global_bc
+     * @brief Update values of local_bc from global_bc
      *
      * @note Assumes global_bc have been validated
      */
@@ -210,12 +241,6 @@ private:
         if ( ! parallel.on_edge( coord::cart2d::x, edge::upper ) ) local_bc.x.upper = species::bc::comm;
         if ( ! parallel.on_edge( coord::cart2d::y, edge::lower ) ) local_bc.y.lower = species::bc::comm;
         if ( ! parallel.on_edge( coord::cart2d::y, edge::upper ) ) local_bc.y.upper = species::bc::comm;
-
-        // Update particles, tmp and sort objects, if initialized
-        int2 periodic = global_periodic();
-        if ( particles ) particles -> set_periodic( periodic );
-        if ( tmp )  tmp -> set_periodic( periodic );
-        if ( sort ) sort -> update_neighbors( parallel, periodic );
     };
 
     /**
@@ -468,19 +493,18 @@ public:
      * 
      * @return int 
      */
-    int get_nmodes() const { return nmodes; }
+    int get_nmodes() const { check_init( "get_nmodes" ); return nmodes; }
 
     /**
      * @brief Set the density profile object
      * 
+     * @note Calls util::fatal() if the species was already initialized
+     *
      * @param new_density   New density object to be cloned
      */
     virtual void set_density( density::profile const & new_density ) {
+        check_not_init( "set_density" );
         density = new_density.clone();
-
-        // Recompute charge normalization factor in case initialize()
-        // has already been called
-        q_ref = copysign( density->n0 , m_q ) / (ppc.x * ppc.y * ppc.z);
     }
 
     /**
@@ -504,9 +528,12 @@ public:
     /**
      * @brief Set the velocity distribution object
      * 
+     * @note Calls util::fatal() if the species was already initialized
+     *
      * @param new_udist     New udist object to be cloned
      */
     virtual void set_udist( udist::type const & new_udist ) {
+        check_not_init( "set_udist" );
         udist = new_udist.clone();
     }
 
@@ -531,19 +558,14 @@ public:
     /**
      * @brief Sets the boundary condition type
      * 
+     * @note Calls util::fatal() if the species was already initialized. The
+     *       values are validated by initialize().
+     *
      * @param new_bc 
      */
     void set_bc( species::bc_type new_bc ) {
-
-        // Store new values
+        check_not_init( "set_bc" );
         global_bc = new_bc;
-
-        // If initialized, update local_bc and other objects
-        if ( particles ) {
-            const auto & parallel = particles -> get_parallel();
-            validate_bc( new_bc, parallel );
-            update_bc( parallel );
-        }
     }
 
     /**
@@ -806,6 +828,7 @@ public:
      * @return double 
      */
     double get_energy() const {
+        check_init( "get_energy" );
         double energy;
         gpu::device::memcpy_tohost( &energy, d_energy, 1 );
         
@@ -820,6 +843,7 @@ public:
      * @return uint64_t
      */
     unsigned long long get_nmove() const {
+        check_init( "get_nmove" );
         unsigned long long nmove;
         gpu::device::memcpy_tohost( &nmove, d_nmove, 1 );
         return nmove;
@@ -840,6 +864,7 @@ public:
      * @return auto 
      */
     uint32_t tile_np_max() const {
+        check_init( "tile_np_max" );
         return particles -> tile_np_max();
     }
 
@@ -849,6 +874,7 @@ public:
      * @return uint64_t     Local number of particles
      */
     uint64_t local_np() const {
+        check_init( "local_np" );
         return particles -> local_np();
     }
 
@@ -860,6 +886,7 @@ public:
      * @return uint64_t     Global number of particles
      */
     uint64_t global_np( bool all = false ) {
+        check_init( "global_np" );
         return particles -> global_np( all );
     }
 
@@ -922,6 +949,7 @@ public:
      * @param msg   (optional) Message to print before printing particle information
      */
     void info_np( std::string msg = "" ) {
+        check_init( "info_np" );
         particles->info_np( msg );
     }
 
@@ -932,7 +960,7 @@ public:
      *
      * @return cyl_part::particles&
      */
-    cyl_part::particles & get_particles() const { return * particles; }
+    cyl_part::particles & get_particles() const { check_init( "get_particles" ); return * particles; }
 
     /**
      * @brief Upper bound of the particle charge, |q| < q_max
@@ -950,6 +978,7 @@ public:
      * @return float    q_max
      */
     float get_q_max() const {
+        check_init( "get_q_max" );
         float const q_max = std::abs( q_ref ) * dx.y *
             ( particles -> get_global_ntiles().y * particles -> get_tile_dims().y );
         return ( q_max > 0 ) ? q_max : 1.0f;
@@ -966,6 +995,7 @@ public:
      *              when checking the buffer before tile_sort(). Defaults to 0
      */
     void validate( std::string msg, int const over = 0 ) {
+        check_init( "validate" );
         particles -> validate( msg, over );
     }
 };

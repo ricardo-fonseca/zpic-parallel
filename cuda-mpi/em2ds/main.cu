@@ -173,6 +173,8 @@ void test_weibel( run_options const & opt ) {
 
     sim.add_species( positrons );
 
+    sim.init();
+
     // global_np() is a collective operation
     uint64_t const np = electrons.global_np() + positrons.global_np();
 

@@ -80,6 +80,9 @@ class simulation {
     /// @brief number of iterations
     unsigned int iter;
 
+    /// @brief Simulation was initialized, see init()
+    bool initialized = false;
+
     /// @brief Iteration of the stored energy diagnostic data (-1 if none),
     ///        see advance( energy )
     long energy_iter = -1;
@@ -151,6 +154,9 @@ class simulation {
      * Bounded axes use emf::bc::none / current::bc::none /
      * species::bc::open boundaries by default; use the set_bc() methods
      * for other boundary types.
+     *
+     * After setting all the simulation parameters and adding the species,
+     * call init() before the first advance().
      * 
      * @param global_ntiles     Global number of tiles
      * @param tile_dims         Individual tile grid size
@@ -192,13 +198,63 @@ class simulation {
     /**
      * @brief Adds particle species to the simulation
      *
-     * @param s     Particle species 
+     * @note The species is only initialized (creating its particles) by
+     *       init(), so its parameters may still be changed after this call.
+     *       The simulation stores a pointer to the species, which must exist
+     *       while the simulation is being used.
+     *
+     * @note Calls util::fatal() if the simulation was already initialized
+     *
+     * @param s     Particle species
      */
     void add_species( class species & s ) {
+        if ( initialized ) {
+            util::fatal( "simulation::add_species(): species " + s.name +
+                " must be added before calling simulation::init()" );
+        }
         species.push_back( &s );
-        s.initialize( box, global_ntiles, tile_dims, dt, species.size(), parallel,
-            axes.x == axis_type::moving_window );
     }
+
+    /**
+     * @brief Initializes the simulation: checks the boundary conditions (see
+     *        validate_bc()) and initializes all species, in the order they
+     *        were added, creating their particles
+     *
+     * @note Must be called once, after setting all the simulation parameters
+     *       and adding all species, and before the first advance(). Calls
+     *       util::fatal() if called more than once.
+     * @note The boundary conditions, and the density and momentum
+     *       distribution of the species, cannot be changed after this call.
+     *
+     * @warning Collective operation, must be called by all parallel nodes.
+     */
+    void init() {
+        if ( initialized ) util::fatal( "simulation::init() can only be called once" );
+
+        // Check all boundary conditions before creating any particles
+        validate_bc();
+
+        // The field and current boundaries can no longer be changed (species
+        // check this themselves)
+        emf.lock_bc();
+        current.lock_bc();
+
+        // Species ids (used by the RNG) start at 1
+        int id = 0;
+        for ( auto & sp : species ) {
+            sp -> initialize( box, global_ntiles, tile_dims, dt, ++id, parallel,
+                axes.x == axis_type::moving_window );
+        }
+
+        initialized = true;
+    }
+
+    /**
+     * @brief Checks if the simulation was initialized, see init()
+     *
+     * @return  `true` if init() was called
+     */
+    bool is_initialized() const { return initialized; }
 
     /**
      * @brief Gets a pointer to a specific species object
@@ -234,9 +290,8 @@ class simulation {
      * Periodic boundaries are validated against the parallel partition by
      * each object.
      * 
-     * @note Calls util::fatal() on invalid combinations. This is a cheap host
-     *       side check, that could be called at every iteration so that 
-     *.      boundary conditions may be changed at any time.
+     * @note Calls util::fatal() on invalid combinations. This is called by
+     *       init(), after which the boundary conditions cannot be changed.
      */
     void validate_bc() const {
 
@@ -314,6 +369,10 @@ class simulation {
      *                  advance. Defaults to false.
      */
     void advance( bool const energy = false ) {
+
+        if ( ! initialized ) {
+            util::fatal( "simulation::advance(): simulation::init() must be called before the first iteration" );
+        }
 
         // Field energy (time n) for the energy diagnostic
         if ( energy ) store_fld_energy();

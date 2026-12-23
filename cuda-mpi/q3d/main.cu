@@ -290,6 +290,8 @@ void test_lwfa( run_options const & opt ) {
     sim.current.set_filter( q3d::filter::compensated( q3d::filter::axis::z, 4 ) );
     sim.current.filter_mode = opt.filter;
 
+    sim.init();
+
     uint64_t const np = electrons.global_np();
     print_info( "LWFA", sim, nmodes, partition, ntiles, tile_dims, ppc, np, dt, imax, ndump, opt );
 
@@ -366,6 +368,8 @@ void test_pwfa( run_options const & opt ) {
     sim.add_species( plasma );
 
     sim.emf.yee_shift = opt.yee_shift;
+
+    sim.init();
 
     // global_np() is a collective operation
     uint64_t const np = beam.global_np() + plasma.global_np();
