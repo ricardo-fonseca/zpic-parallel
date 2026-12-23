@@ -2,16 +2,18 @@
 #
 # zpicc - build a user simulation, defined in a single C++ file
 #
-# Usage:  zpicc <code> <file> [-o name]
+# Usage:  zpicc <code> <file> [-o name] [-u]
 #
 #   code      simulation code: em3d
 #   file      simulation file (.cpp or .cu), with its own main(), see
 #             common/zpic.hpp and the examples/ folder
 #   -o name   name of the program, defaults to the name of the file without
 #             the extension, in the current folder
+#   -u        do nothing if the program is up to date (used by zpicrun). By
+#             default the simulation file is always compiled
 #
-# The simulation file is always compiled. The code itself is only compiled the
-# first time, or after it was changed, with the options set in its Makefile.
+# The code itself is only compiled the first time, or after it was changed, with
+# the options set in its Makefile.
 #
 # Optional environment overrides:
 #   JOBS=8    number of files compiled at the same time (default: number of
@@ -23,7 +25,7 @@ set -euo pipefail
 CODES="em3d"
 
 usage() {
-    echo "Usage: zpicc <code> <file.cpp|file.cu> [-o name]"
+    echo "Usage: zpicc <code> <file.cpp|file.cu> [-o name] [-u]"
     echo "Available codes: $CODES"
 }
 
@@ -33,12 +35,14 @@ error() {
 }
 
 out=
+update=0
 args=()
 while (( $# > 0 )); do
     case $1 in
         -h|--help) usage; exit 0 ;;
         -o) (( $# > 1 )) && [[ -n $2 ]] || error "option -o requires a name"
             out=$2; shift 2 ;;
+        -u) update=1; shift ;;
         -*) error "unknown option '$1', use -h for help" ;;
         *)  args+=( "$1" ); shift ;;
     esac
@@ -75,9 +79,49 @@ SIM_FILE=$(realpath "$file")
 SIM_TARGET=$(realpath "$(dirname "$out")")/$(basename "$out")
 export SIM_FILE SIM_TARGET
 
+cd "$root/$code"
+
 # Wait for any other zpicc building the same code
-exec 9>"$root/$code/.zpicc.lock"
+exec 9>.zpicc.lock
 flock 9
 
-make --no-print-directory -C "$root/$code" -j "$JOBS" sim 9>&- ||
-    error "unable to build '$file'"
+build() {
+    make --no-print-directory -j "$JOBS" "$1" 9>&- || error "unable to build '$file'"
+}
+
+# Information about the last successful build of this program:
+#   $info.d      files used by the simulation, in Makefile format
+#   $info.time   time when the build started
+info=.objs/zpicc/$(sha1sum <<< "$SIM_TARGET" | cut -d ' ' -f 1)
+export SIM_DEP=$info.d.new
+
+# Checks if the program is newer than all the files it was built from
+up_to_date() {
+    [[ -x $SIM_TARGET && -f $info.d && -f $info.time ]] || return 1
+
+    # The code (libraries and compiler options)
+    [[ ! Makefile -nt $info.time ]] || return 1
+    [[ -z $(find .objs -name '*.o' ! -path '.objs/zpicc/*' -newer "$info.time") ]] || return 1
+
+    # The simulation file and all the headers it includes ("sim.o : file ...").
+    # This read joins the lines ending with \, and accepts names with spaces
+    # (written as "\ ")
+    local deps dep found=0
+    read -a deps < "$info.d" || return 1
+    [[ ${deps[1]:-} == : ]] || return 1
+    for dep in "${deps[@]:2}"; do
+        dep=${dep//\$\$/\$}
+        [[ -f $dep && ! $dep -nt $info.time ]] || return 1
+        [[ $dep != "$SIM_FILE" ]] || found=1
+    done
+    (( found ))
+}
+
+build objs
+if (( update )) && up_to_date; then exit 0; fi
+
+mkdir -p .objs/zpicc
+touch "$info.time.new"
+build sim
+mv "$info.d.new" "$info.d"
+mv "$info.time.new" "$info.time"

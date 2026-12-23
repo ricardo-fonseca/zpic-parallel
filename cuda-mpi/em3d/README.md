@@ -56,6 +56,17 @@ the code when required, using the options in the em3d `Makefile`. The
 `cuda-mpi/runs/` folder is ignored by git, and can be used for your own
 simulations.
 
+On a workstation, `zpicrun` builds the simulation, if it (or the code) was
+changed, and runs it in a single step:
+
+```bash
+../../zpicrun em3d lwfa a0=3
+../../zpicrun em3d lwfa -n 2 a0=3    # 2 MPI processes
+```
+
+On systems with a job queue build the program with `zpicc`, and launch it from
+the job script.
+
 ## Running simulations / benchmarks
 
 `main.cu` is the simulation driver (`make` builds `zpic`), with the em3d

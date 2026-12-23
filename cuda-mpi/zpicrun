@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+#
+# zpicrun - build (if required) and run a user simulation in a single step
+#
+# Usage:  zpicrun <code> <name> [-n nproc] [arguments...]
+#
+#   code        simulation code, see zpicc
+#   name        simulation file, with or without the .cpp / .cu extension
+#   -n nproc    number of MPI processes, defaults to 1
+#   arguments   passed to the simulation, e.g. a0=3, -p 2,1,1 or -h
+#
+# Example:  zpicrun em3d lwfa -n 2 a0=3.0
+#
+# The program is built with zpicc in the current folder, only if the simulation
+# or the code were changed, and it also runs in the current folder.
+#
+# This is meant for running on a workstation. On systems with a job queue build
+# the program with zpicc, and launch it from the job script.
+#
+# Optional environment overrides:
+#   MPIRUN=mpirun   MPI launcher, used for more than 1 process
+
+set -euo pipefail
+
+usage() {
+    echo "Usage: zpicrun <code> <name> [-n nproc] [arguments...]"
+    echo "Example: zpicrun em3d lwfa -n 2 a0=3.0"
+}
+
+error() {
+    echo "zpicrun: $1" >&2
+    exit 1
+}
+
+code=
+name=
+nproc=1
+args=()
+while (( $# > 0 )); do
+    if [[ $1 == -n ]]; then
+        [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || error "option -n requires the number of processes"
+        nproc=$2
+        shift
+    elif [[ -n $name ]]; then
+        args+=( "$1" )
+    elif [[ $1 == -h || $1 == --help ]]; then
+        usage
+        exit 0
+    elif [[ $1 == -* ]]; then
+        error "unknown option '$1', use -h for help"
+    elif [[ -z $code ]]; then
+        code=$1
+    else
+        name=$1
+    fi
+    shift
+done
+[[ -n $name ]] || { usage >&2; exit 1; }
+
+# Find the simulation file
+if [[ $name == *.cpp || $name == *.cu ]]; then
+    file=$name
+elif [[ -f $name.cpp && -f $name.cu ]]; then
+    error "both '$name.cpp' and '$name.cu' exist, add the extension to choose one"
+elif [[ -f $name.cpp ]]; then
+    file=$name.cpp
+elif [[ -f $name.cu ]]; then
+    file=$name.cu
+else
+    error "file '$name.cpp' or '$name.cu' not found"
+fi
+
+"$(dirname "$(readlink -f "$0")")/zpicc" -u "$code" "$file"
+
+# (default name used by zpicc)
+program=$(basename "$file")
+program=./${program%.*}
+
+if (( nproc == 1 )); then
+    exec "$program" "${args[@]}"
+else
+    exec "${MPIRUN:-mpirun}" -np "$nproc" "$program" "${args[@]}"
+fi
