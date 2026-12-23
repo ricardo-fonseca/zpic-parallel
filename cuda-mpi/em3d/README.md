@@ -267,7 +267,9 @@ species, in the order they were added, creating their particles.
 `add_species()` only registers the species, so its parameters can still be
 changed until `init()`. The code stops with an error if `advance()` or any
 method that uses the particles (`global_np()`, `save_charge()`, etc.) is called
-before `init()`, or if a species is added after it.
+before `init()`. It also stops if a species is added after `init()`, or if any
+boundary condition (`set_bc()`), density (`set_density()`) or momentum
+distribution (`set_udist()`) is changed after it.
 
 ### Moving window
 

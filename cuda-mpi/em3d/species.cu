@@ -152,7 +152,6 @@ void species_t<P>::initialize( float3 const box_, uint3 const global_ntiles, uin
     validate_bc( global_bc, parallel );
 
     // Compute local_bc
-    // (part, tmp and sort are still null here, they get the periodic flags on construction)
     update_bc( parallel );
 
     // Create particle data structures 

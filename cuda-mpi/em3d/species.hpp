@@ -227,6 +227,21 @@ protected:
     }
 
     /**
+     * @brief Checks that the species was not initialized yet, before changing
+     *        parameters that are only used by initialize()
+     *
+     * @note Calls util::fatal() otherwise
+     *
+     * @param func      Name of the calling method, for the error message
+     */
+    void check_not_init( char const * const func ) const {
+        if ( iter >= 0 ) {
+            util::fatal( "species " + name + ": " + func + "() called after the species was initialized,"
+                " it must be called before simulation::init()" );
+        }
+    }
+
+    /**
      * @brief Periodic flags (x,y,z) corresponding to the current global_bc
      *
      * @return int3
@@ -401,14 +416,13 @@ public:
     /**
      * @brief Set the density profile object
      *
+     * @note Calls util::fatal() if the species was already initialized
+     *
      * @param new_density   New density object to be cloned
      */
     virtual void set_density( density::profile const & new_density ) {
+        check_not_init( "set_density" );
         density = new_density.clone();
-
-        // Recompute charge normalization factor in case initialize()
-        // has already been called
-        q = copysign( density->n0 , m_q ) / (ppc.x * ppc.y * ppc.z);
     }
 
     /// @brief Get the density object
@@ -420,9 +434,12 @@ public:
     /**
      * @brief Set the velocity distribution object
      *
+     * @note Calls util::fatal() if the species was already initialized
+     *
      * @param new_udist     New udist object to be cloned
      */
     virtual void set_udist( udist::type const & new_udist ) {
+        check_not_init( "set_udist" );
         udist = new_udist.clone();
     }
 
@@ -437,6 +454,8 @@ public:
      *
      * @note Virtual so that derived classes (e.g. cathode) can restrict the
      *       allowed boundary conditions
+     * @note Calls util::fatal() if the species was already initialized. The
+     *       values are validated by initialize().
      *
      * @param new_bc
      */
@@ -595,7 +614,7 @@ public:
     auto get_iter() const { return iter; }
 
     /// @brief Reference particle charge
-    float get_q() const { return q; }
+    float get_q() const { check_init( "get_q" ); return q; }
 
     /// @brief Returns the maximum number of particles per tile
     virtual uint32_t tile_np_max() const = 0;
@@ -646,7 +665,7 @@ protected:
 private:
 
     /**
-     * @brief Update values of local_bc and other objects from global_bc
+     * @brief Update values of local_bc from global_bc
      *
      * @note Assumes global_bc have been validated
      */
@@ -659,12 +678,6 @@ private:
         if ( ! parallel.on_edge( coord::cart3d::y, edge::upper ) ) local_bc.y.upper = species_base::bc::comm;
         if ( ! parallel.on_edge( coord::cart3d::z, edge::lower ) ) local_bc.z.lower = species_base::bc::comm;
         if ( ! parallel.on_edge( coord::cart3d::z, edge::upper ) ) local_bc.z.upper = species_base::bc::comm;
-
-        // Update particles, tmp and sort objects, if initialized
-        int3 periodic = global_periodic();
-        if ( particles ) particles -> set_periodic( periodic );
-        if ( tmp )  tmp -> set_periodic( periodic );
-        if ( sort ) sort -> update_neighbors( parallel, periodic );
     };
 
 public:
@@ -723,20 +736,14 @@ public:
      *
      * @note Virtual so that derived classes (e.g. cathode) can restrict the
      *       allowed boundary conditions
+     * @note Calls util::fatal() if the species was already initialized. The
+     *       values are validated by initialize().
      *
      * @param new_bc
      */
     void set_bc( species_base::bc_type new_bc ) override {
-
-        // Store new values
+        check_not_init( "set_bc" );
         global_bc = new_bc;
-
-        // If initialized, update local_bc and other objects
-        if ( particles ) {
-            const auto & parallel = particles -> get_parallel();
-            validate_bc( new_bc, parallel );
-            update_bc( parallel );
-        }
     }
 
     /**

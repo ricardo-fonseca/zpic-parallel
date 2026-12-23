@@ -219,6 +219,8 @@ class simulation {
      * @note Must be called once, after setting all the simulation parameters
      *       and adding all species, and before the first advance(). Calls
      *       util::fatal() if called more than once.
+     * @note The boundary conditions, and the density and momentum
+     *       distribution of the species, cannot be changed after this call.
      *
      * @warning Collective operation, must be called by all parallel nodes.
      */
@@ -227,6 +229,11 @@ class simulation {
 
         // Check all boundary conditions before creating any particles
         validate_bc();
+
+        // The field and current boundaries can no longer be changed (species
+        // check this themselves)
+        emf.lock_bc();
+        current.lock_bc();
 
         // Species ids (used by the RNG) start at 1
         int id = 0;
@@ -280,8 +287,7 @@ class simulation {
      * each object.
      *
      * @note Calls util::fatal() on invalid combinations. This is called by
-     *       init(), and only needs to be called again if any boundary
-     *       condition is changed after that (it is a cheap host side check).
+     *       init(), after which the boundary conditions cannot be changed.
      */
     void validate_bc() const {
 

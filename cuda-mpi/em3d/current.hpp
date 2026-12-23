@@ -95,6 +95,9 @@ class current {
     /// @brief Moving window information
     moving_window mov_window;
 
+    /// @brief Boundary conditions can no longer be changed, see lock_bc()
+    bool bc_locked = false;
+
     /// @brief Digital filter (default none)
     filter::digital filter;
 
@@ -246,10 +249,15 @@ class current {
      * @brief Set the boundary conditions
      *
      * @note Must match the field (emf) boundary conditions
+     * @note Calls util::fatal() if called after simulation::init()
      *
      * @param new_bc    New boundary condition values
      */
     void set_bc( current::bc_type new_bc ) {
+
+        if ( bc_locked ) {
+            util::fatal( "current::set_bc() must be called before simulation::init()" );
+        }
 
         // Validate parameters
         validate_bc( new_bc );
@@ -266,6 +274,12 @@ class current {
         if ( ! part.on_edge( coord::cart3d::z, edge::lower ) ) local_bc.z.lower = current::bc::none;
         if ( ! part.on_edge( coord::cart3d::z, edge::upper ) ) local_bc.z.upper = current::bc::none;
     }
+
+    /**
+     * @brief Prevents any further changes to the boundary conditions, called
+     *        by simulation::init()
+     */
+    void lock_bc() noexcept { bc_locked = true; }
 
     /**
      * @brief Get the moving window object

@@ -7593,6 +7593,13 @@ error_case const error_cases[] = {
         s2.set_udist( em3d::udist::thermal( make_float3( 0.1, 0.1, 0.1 ), make_float3( 0, 0, 0 ) ) );
         sim2.add_species( s2 );
         sim2.init() ),
+    ERROR_CASE( "set_density", "set_density() called after", sim.init(); s.set_density( em3d::density::uniform( 2.0 ) ) ),
+    ERROR_CASE( "set_udist", "set_udist() called after", sim.init(); s.set_udist( em3d::udist::none() ) ),
+    ERROR_CASE( "set_bc_species", "set_bc() called after", sim.init(); s.set_bc( s.get_bc() ) ),
+    ERROR_CASE( "set_bc_emf", "emf::set_bc() must be called before", sim.init(); sim.emf.set_bc( sim.emf.get_bc() ) ),
+    ERROR_CASE( "set_bc_current", "current::set_bc() must be called before",
+        sim.init(); sim.current.set_bc( sim.current.get_bc() ) ),
+    ERROR_CASE( "get_q", "get_q() called before", s.get_q() ),
     ERROR_CASE( "global_np", "global_np() called before", s.global_np() ),
     ERROR_CASE( "local_np", "local_np() called before", s.local_np() ),
     ERROR_CASE( "tile_np_max", "tile_np_max() called before", s.tile_np_max() ),
