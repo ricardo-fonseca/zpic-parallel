@@ -29,7 +29,6 @@
 #include "util/timer.hpp"
 
 #include "em2d.hpp"
-#include "laser.hpp"
 #include "grid/tiled2d_vec3.cuh"
 
 /**

@@ -12,6 +12,8 @@
 #include "emf.hpp"
 #include "current.hpp"
 #include "species.hpp"
+#include "cathode.hpp"
+#include "laser.hpp"
 
 namespace em2d {
 
