@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include <utility>
 
 #include "moving_window.hpp"
@@ -33,6 +34,23 @@ class current {
      */
     struct bc {
         enum type { none = 0, axial, periodic, pec, pmc };
+
+        /**
+         * @brief Return string name of boundary condition type
+         *
+         * @param t                 Boundary condition type
+         * @return std::string      Name of boundary condition type
+         */
+        static std::string name( const type t ) {
+            switch( t ) {
+                case none:     return "none";
+                case axial:    return "axial";
+                case periodic: return "periodic";
+                case pec:      return "pec";
+                case pmc:      return "pmc";
+            }
+            return "-";
+        }
     };
     using bc_type = bounds_2d<bc::type>;
 

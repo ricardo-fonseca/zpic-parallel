@@ -581,6 +581,8 @@ struct test_setup {
     {
         if ( reflecting ) {
             auto sbc = elec.get_bc(); sbc.y.upper = q3d::species::bc::reflecting; elec.set_bc( sbc );
+            auto ebc = sim.emf.get_bc(); ebc.y.upper = q3d::emf::bc::pec; sim.emf.set_bc( ebc );
+            auto cbc = sim.current.get_bc(); cbc.y.upper = q3d::current::bc::pec; sim.current.set_bc( cbc );
         }
         sim.add_species( elec );
         sim.init();
@@ -2234,6 +2236,75 @@ int test_init() {
 }
 
 /**
+ * @brief Sets the boundary conditions of one edge of a simulation
+ *
+ * @param sim   Simulation
+ * @param sp    Species
+ * @param loc   Edge: "z lower", "z upper" or "r upper"
+ * @param e     EM field boundary
+ * @param j     Current boundary
+ * @param s     Species boundary
+ */
+void set_edge( q3d::simulation & sim, q3d::species & sp, std::string const & loc,
+    q3d::emf::bc::type const e, q3d::current::bc::type const j, q3d::species::bc::type const s )
+{
+    auto edge_of = [ & loc ]( auto & bc ) -> auto & {
+        return ( loc == "z lower" ) ? bc.x.lower : ( loc == "z upper" ) ? bc.x.upper : bc.y.upper;
+    };
+    auto ebc = sim.emf.get_bc();     edge_of( ebc ) = e; sim.emf.set_bc( ebc );
+    auto jbc = sim.current.get_bc(); edge_of( jbc ) = j; sim.current.set_bc( jbc );
+    auto sbc = sp.get_bc();          edge_of( sbc ) = s; sp.set_bc( sbc );
+}
+
+/**
+ * @brief Tests that simulation::validate_bc() accepts all valid boundary
+ *        conditions
+ *
+ * @details All combinations of open, pec and pmc boundaries on the z lower,
+ *          z upper and r upper edges, and all r upper boundaries with
+ *          periodic z boundaries and with a moving window. Calls init(), that
+ *          stops the code if the boundaries are rejected. The invalid
+ *          combinations are tested separately, see error_cases.
+ */
+int test_validate_bc() {
+    test_header( __func__ );
+    using ebc = q3d::emf::bc;
+    using jbc = q3d::current::bc;
+    using sbc = q3d::species::bc;
+
+    struct { ebc::type e; jbc::type j; sbc::type s; } const valid[] = {
+        { ebc::none, jbc::none, sbc::open },
+        { ebc::pec,  jbc::pec,  sbc::reflecting },
+        { ebc::pmc,  jbc::pmc,  sbc::reflecting }
+    };
+
+    uint2 const n = make_uint2( 4, 4 );
+    int const count = for_all_partitions( n, [&]( uint2 const partition ) {
+        for ( auto const z : { axis_type::bounded, axis_type::periodic, axis_type::moving_window } ) {
+            for ( auto const & r : valid ) for ( auto const & lo : valid ) for ( auto const & up : valid ) {
+                bool const bounded = ( z == axis_type::bounded );
+                // (the z boundaries can only be set if the axis is bounded)
+                if ( ! bounded && ( & lo != valid || & up != valid ) ) continue;
+
+                q3d::simulation sim( 2, n, n, make_float2( 3.2, 3.2 ), 0.02, partition, z );
+                q3d::species a( "a", -1.0f, make_uint3( 1, 2, 3 ) ), b( "b", -1.0f, make_uint3( 1, 2, 3 ) );
+                for ( auto * sp : { & a, & b } ) {
+                    set_edge( sim, *sp, "r upper", r.e, r.j, r.s );
+                    if ( bounded ) {
+                        set_edge( sim, *sp, "z lower", lo.e, lo.j, lo.s );
+                        set_edge( sim, *sp, "z upper", up.e, up.j, up.s );
+                    }
+                    sim.add_species( *sp );
+                }
+                sim.init();
+                CHECK( sim.is_initialized(), "simulation not initialized" );
+            }
+        }
+    } );
+    return test_result( __func__, count * ( 27 + 2 * 3 ) );
+}
+
+/**
  * @brief Test case for a fatal error
  */
 struct error_case {
@@ -2256,6 +2327,10 @@ struct error_case {
     []( [[maybe_unused]] q3d::simulation & sim, [[maybe_unused]] q3d::species & s, \
         [[maybe_unused]] q3d::species & s2 ) { __VA_ARGS__; } }
 
+using ebc = q3d::emf::bc;
+using jbc = q3d::current::bc;
+using sbc = q3d::species::bc;
+
 error_case const error_cases[] = {
     ERROR_CASE( "advance", "init() must be called before the first iteration", sim.advance() ),
     ERROR_CASE( "init_twice", "can only be called once", sim.init(); sim.init() ),
@@ -2269,6 +2344,31 @@ error_case const error_cases[] = {
         sim.init(); sim.emf.set_bc( sim.emf.get_bc() ) ),
     ERROR_CASE( "set_bc_current", "current::set_bc() must be called before",
         sim.init(); sim.current.set_bc( sim.current.get_bc() ) ),
+    // Boundary conditions that do not match, see simulation::validate_bc()
+    ERROR_CASE( "bc_emf_z_lower", "emf (pec) and current (pmc) boundary types do not match on the z lower edge",
+        set_edge( sim, s, "z lower", ebc::pec, jbc::pmc, sbc::reflecting ); sim.init() ),
+    ERROR_CASE( "bc_emf_z_upper", "emf (none) and current (pec) boundary types do not match on the z upper edge",
+        set_edge( sim, s, "z upper", ebc::none, jbc::pec, sbc::reflecting ); sim.init() ),
+    ERROR_CASE( "bc_emf_r_upper", "emf (pmc) and current (none) boundary types do not match on the r upper edge",
+        set_edge( sim, s, "r upper", ebc::pmc, jbc::none, sbc::open ); sim.init() ),
+    ERROR_CASE( "bc_species_z_lower", "species electrons: the z lower edge is open, but the current boundary (pec) requires reflecting",
+        set_edge( sim, s, "z lower", ebc::pec, jbc::pec, sbc::open ); sim.init() ),
+    ERROR_CASE( "bc_species_z_upper", "species electrons: the z upper edge is open, but the current boundary (pmc) requires reflecting",
+        set_edge( sim, s, "z upper", ebc::pmc, jbc::pmc, sbc::open ); sim.init() ),
+    ERROR_CASE( "bc_species_r_upper", "species electrons: the r upper edge is reflecting, but the current boundary (none) requires open",
+        set_edge( sim, s, "r upper", ebc::none, jbc::none, sbc::reflecting ); sim.init() ),
+    ERROR_CASE( "bc_species_axial", "species electrons: the r upper edge is axial",
+        set_edge( sim, s, "r upper", ebc::none, jbc::none, sbc::axial ); sim.init() ),
+    // Only the second species is wrong, and the number of particles per cell of
+    // the first one is also not valid: the boundaries must be checked before
+    // initializing any species
+    ERROR_CASE( "bc_species_2", "species other: the r upper edge is open",
+        q3d::simulation sim2( 2, sim.global_ntiles, sim.tile_dims, sim.box, sim.dt, make_uint2( mpi::size(), 1 ) );
+        q3d::species bad( "bad", -1.0f, make_uint3( 1, 1, 3 ) );
+        set_edge( sim2, bad, "r upper", ebc::pec, jbc::pec, sbc::reflecting );
+        sim2.add_species( bad );
+        sim2.add_species( s2 );
+        sim2.init() ),
     ERROR_CASE( "get_nmodes", "get_nmodes() called before", s.get_nmodes() ),
     ERROR_CASE( "get_q_max", "get_q_max() called before", s.get_q_max() ),
     ERROR_CASE( "global_np", "global_np() called before", s.global_np() ),
@@ -2356,6 +2456,7 @@ int main( int argc, char *argv[] ) {
     errors += test_window_shift();
     errors += test_energy();
     errors += test_init();
+    errors += test_validate_bc();
 
     if ( mpi::root() ) {
         std::cout << ansi::bold << ( errors ? ansi::red + "Some tests failed" : ansi::green + "All tests passed" )

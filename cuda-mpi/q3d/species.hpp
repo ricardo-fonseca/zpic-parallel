@@ -68,9 +68,28 @@ public:
      * @note Reflecting boundaries must be used together with emf / current
      *       pec or pmc walls (the current fold assumes particle reflection),
      *       and open boundaries with emf / current `none` boundaries. This is
-     *       not checked here, the simulation class must ensure it.
+     *       checked by simulation::validate_bc().
      */
-    struct bc { enum type { open = 0, comm, axial, periodic, reflecting }; };
+    struct bc {
+        enum type { open = 0, comm, axial, periodic, reflecting };
+
+        /**
+         * @brief Return string name of boundary condition type
+         *
+         * @param t                 Boundary condition type
+         * @return std::string      Name of boundary condition type
+         */
+        static std::string name( const type t ) {
+            switch( t ) {
+                case open:       return "open";
+                case comm:       return "comm";
+                case axial:      return "axial";
+                case periodic:   return "periodic";
+                case reflecting: return "reflecting";
+            }
+            return "-";
+        }
+    };
     using bc_type = bounds_2d<bc::type>;
 
 protected:

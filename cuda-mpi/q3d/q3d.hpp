@@ -206,21 +206,23 @@ class simulation {
     }
 
     /**
-     * @brief Initializes the simulation: initializes all species, in the
-     *        order they were added, creating their particles
+     * @brief Initializes the simulation: checks the boundary conditions (see
+     *        validate_bc()) and initializes all species, in the order they
+     *        were added, creating their particles
      *
      * @note Must be called once, after setting all the simulation parameters
      *       and adding all species, and before the first advance(). Calls
      *       util::fatal() if called more than once.
      * @note The boundary conditions, and the density and momentum
      *       distribution of the species, cannot be changed after this call.
-     * @note Each species checks its own boundary conditions, but not if they
-     *       are consistent with the field and current boundaries.
      *
      * @warning Collective operation, must be called by all parallel nodes.
      */
     void init() {
         if ( initialized ) util::fatal( "simulation::init() can only be called once" );
+
+        // Check all boundary conditions before creating any particles
+        validate_bc();
 
         // The field and current boundaries can no longer be changed (species
         // check this themselves)
@@ -235,6 +237,74 @@ class simulation {
         }
 
         initialized = true;
+    }
+
+    /**
+     * @brief Validates that the emf, current and species boundary conditions
+     *        are consistent with each other
+     *
+     * On each non periodic z edge, and on the upper r edge, the emf and species
+     * boundary types must match the current boundary type:
+     *
+     * | current | emf    | species      |
+     * | ------- | ------ | ------------ |
+     * | `none`  | `none` | `open`       |
+     * | `pec`   | `pec`  | `reflecting` |
+     * | `pmc`   | `pmc`  | `reflecting` |
+     *
+     * The axis (lower r edge) and periodic boundaries are validated by each
+     * object.
+     *
+     * @note Calls util::fatal() on invalid combinations. This is called by
+     *       init(), after which the boundary conditions cannot be changed.
+     */
+    void validate_bc() const {
+
+        // Access boundary values by direction / edge
+        auto at = []( auto const & b, coord::cart2d const dir, edge::pos const pos ) {
+            auto const & bd = ( dir == coord::cart2d::x ) ? b.x : b.y;
+            return ( pos == edge::lower ) ? bd.lower : bd.upper;
+        };
+
+        auto const emf_bc = emf.get_bc();
+        auto const current_bc = current.get_bc();
+
+        for( auto dir : coord::cart2d_all ) {
+            for( auto pos : edge::all ) {
+                std::string const loc = ( dir == coord::cart2d::x ? "z " : "r " ) + edge::name( pos );
+
+                // Get required emf and species bc
+                auto const j = at( current_bc, dir, pos );
+                emf::bc::type emf_req;
+                species::bc::type sp_req;
+                switch( j ) {
+                case current::bc::none:
+                    emf_req = emf::bc::none; sp_req = species::bc::open; break;
+                case current::bc::pec:
+                    emf_req = emf::bc::pec; sp_req = species::bc::reflecting; break;
+                case current::bc::pmc:
+                    emf_req = emf::bc::pmc; sp_req = species::bc::reflecting; break;
+                default:
+                    continue;   // periodic, axial
+                }
+
+                auto const e = at( emf_bc, dir, pos );
+                if ( e != emf_req ) {
+                    util::fatal( "emf (" + emf::bc::name( e ) + ") and current (" +
+                        current::bc::name( j ) + ") boundary types do not match on the " +
+                        loc + " edge" );
+                }
+
+                for( auto const * sp : species ) {
+                    auto const s = at( sp -> get_bc(), dir, pos );
+                    if ( s != sp_req ) {
+                        util::fatal( "species " + sp -> name + ": the " + loc + " edge is " +
+                            species::bc::name( s ) + ", but the current boundary (" +
+                            current::bc::name( j ) + ") requires " + species::bc::name( sp_req ) );
+                    }
+                }
+            }
+        }
     }
 
     /**
