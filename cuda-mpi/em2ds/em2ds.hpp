@@ -7,13 +7,24 @@
 #include "parallel/mpi.hpp"
 #include "parallel/partition.hpp"
 #include "core/gpu.cuh"
+#include "grid/fft.cuh"
+#include "zpic_startup.hpp"
 
 #include "emf.hpp"
 #include "charge.hpp"
 #include "current.hpp"
 #include "species.hpp"
+#include "laser.hpp"
 
 namespace em2ds {
+
+/// @brief Startup requirements for zpic::init(): NVSHMEM is used by the FFTs,
+///        and the parallel partition is always (1, P)
+inline bool const startup_set = zpic::detail::set_startup( {
+    .init            = []() { grid::fft::init(); },
+    .finalize        = []() { grid::fft::cleanup(); },
+    .fixed_partition = true
+} );
 
 /**
  * @brief Print out system information
@@ -114,7 +125,9 @@ class simulation {
     /**
      * @brief Construct a new simulation object
      * 
-     * @note Boundaries are periodic along both directions
+     * @note Boundaries are periodic along both directions. The parallel
+     *       partition is (1, P), where P is the number of MPI processes;
+     *       global_ntiles.y must be divisible by P.
      *
      * After setting all the simulation parameters and adding the species,
      * call init() before the first advance().
@@ -123,13 +136,11 @@ class simulation {
      * @param nx                Individual tile grid size
      * @param box               Global simulation box size
      * @param dt                Time step
-     * @param partition         Parallel partition (number of parallel nodes in each direction)
      */
-    simulation( const uint2 global_ntiles, const uint2 tile_dims, const float2 box, const float dt, 
-        const uint2 partition ):
+    simulation( const uint2 global_ntiles, const uint2 tile_dims, const float2 box, const float dt ):
         iter(0), 
         global_ntiles( global_ntiles ), tile_dims( tile_dims ), box( box ), dt( dt ), 
-        parallel( partition ),
+        parallel( make_uint2( 1, mpi::size() ) ),
         emf( global_ntiles, tile_dims, box, dt, parallel ),
         current( global_ntiles, tile_dims, box, dt, parallel ),
         charge( global_ntiles, tile_dims, box, dt, parallel ) {

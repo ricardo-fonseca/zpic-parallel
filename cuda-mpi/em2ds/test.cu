@@ -35,6 +35,7 @@
 
 #include "em2ds.hpp"
 #include "laser.hpp"
+#include "zpic.hpp"
 
 /// @brief Number of failed checks on the local process
 static int nerr = 0;
@@ -799,7 +800,7 @@ int test_species_tiles() {
     float  const dt        = 0.9f * em2ds::courant( dx );
     int    const n[2]      = { (int) gdims.x, (int) gdims.y };
 
-    em2ds::simulation sim( ntiles, tile_dims, box, dt, pdims );
+    em2ds::simulation sim( ntiles, tile_dims, box, dt );
 
     em2ds::species elec( "electrons", -1.0f, make_uint2( 2, 2 ) );
     em2ds::species ions( "ions", 100.0f, make_uint2( 2, 2 ) );
@@ -895,7 +896,7 @@ int test_field_gc() {
     float2 const box       = make_float2( gdims.x * dx.x, gdims.y * dx.y );
     float  const dt        = 0.9f * em2ds::courant( dx );
 
-    em2ds::simulation sim( ntiles, tile_dims, box, dt, pdims );
+    em2ds::simulation sim( ntiles, tile_dims, box, dt );
     em2ds::species elec( "electrons", -1.0f, make_uint2( 2, 2 ) );
     elec.set_udist( em2ds::udist::thermal( make_float3( 0.3, 0.3, 0.3 ) ) );
     sim.add_species( elec );
@@ -1551,7 +1552,7 @@ int test_energy() {
     float2 const box = make_float2( dxv[0] * gdims.x, dxv[1] * gdims.y );
     float const dt = 0.05;
 
-    em2ds::simulation sim( ntiles, tile_dims, box, dt, pdims );
+    em2ds::simulation sim( ntiles, tile_dims, box, dt );
 
     em2ds::species elec( "electrons", -1.0f, make_uint2( 1, 2 ) );
     sim.add_species( elec );
@@ -1668,7 +1669,7 @@ int test_init() {
         em2ds::density::step const density( coord::cart2d::x, 0.5, 1.0 );
         em2ds::udist::thermal const udist( make_float3( 0.1, 0.2, 0.3 ), make_float3( 0, 0, 0.5 ) );
 
-        em2ds::simulation sim( ntiles, tile_dims, box, dt, pdims );
+        em2ds::simulation sim( ntiles, tile_dims, box, dt );
         em2ds::species a( "a", -1.0f, ppc ), b( "b", -1.0f, ppc );
         sim.add_species( a );
         a.set_density( density );
@@ -1804,7 +1805,7 @@ int run_error_case( std::string const & name ) {
     for( auto const & c : error_cases ) {
         if ( name != c.name ) continue;
         uint2 const n = make_uint2( 4, 4 );
-        em2ds::simulation sim( n, n, make_float2( 3.2, 3.2 ), 0.05, make_uint2( 1, mpi::size() ) );
+        em2ds::simulation sim( n, n, make_float2( 3.2, 3.2 ), 0.05 );
         em2ds::species s( "electrons", -1.0f, make_uint2( 1, 1 ) ), s2( "other", -1.0f, make_uint2( 1, 1 ) );
         sim.add_species( s );
         c.run( sim, s, s2 );
@@ -1815,33 +1816,79 @@ int run_error_case( std::string const & name ) {
     return 1;
 }
 
+/**
+ * @brief Test case for a fatal error in the startup code (zpic.hpp), for codes
+ *        that set the parallel partition. The others are tested in em3d.
+ */
+struct startup_case {
+    /// @brief Name (-e option)
+    char const * name;
+    /// @brief Text expected in the error message
+    char const * msg;
+    /// @brief Code causing the error, called before zpic::init()
+    void (*run)();
+};
+
+/// @brief Calls zpic::init() with the specified arguments
+void startup( std::vector< std::string > args ) {
+    args.insert( args.begin(), "zpic_test" );
+    std::vector< char * > argv;
+    for ( auto & a : args ) argv.push_back( a.data() );
+    argv.push_back( nullptr );
+    zpic::init( args.size(), argv.data() );
+}
+
+startup_case const startup_cases[] = {
+    { "partition_option", "option -p is not available", []() { startup( { "-p", "1,1" } ); } },
+    { "partition_call", "zpic::partition() is not available",
+        []() { startup( {} ); uint2 const p = zpic::partition(); std::cout << p; } }
+};
+
+/// @brief Checks that NVSHMEM and MPI were finalized when the program ends, see
+///        zpic::init()
+void check_finalized() {
+    int finalized = 0;
+    MPI_Finalized( & finalized );
+    bool const nvshmem = nvshmemx_init_status() >= NVSHMEM_STATUS_IS_INITIALIZED;
+    if ( ! finalized || nvshmem ) {
+        std::cerr << "FAIL: " << ( nvshmem ? "NVSHMEM" : "MPI" )
+                  << " was not finalized at the end of the program" << std::endl;
+        std::_Exit( 3 );
+    }
+}
+
 int main( int argc, char *argv[] ) {
 
     // List of the error test cases (name|message), for the test_errors script
     if ( argc == 2 && std::string( argv[1] ) == "-l" ) {
+        for( auto const & c : startup_cases ) std::cout << c.name << '|' << c.msg << '\n';
         for( auto const & c : error_cases ) std::cout << c.name << '|' << c.msg << '\n';
         return 0;
     }
 
-    // Initialize the MPI environment
-    mpi::init( & argc, & argv );
+    // Single error test case, startup code (these call zpic::init())
+    if ( argc == 3 && std::string( argv[1] ) == "-e" ) {
+        for( auto const & c : startup_cases ) {
+            if ( std::string( argv[2] ) != c.name ) continue;
+            c.run();
+            std::cout << "error case " << c.name << ": the code did not stop\n";
+            return 1;
+        }
+    }
 
-    // Initialize the gpu device
-    gpu::parallel_init( MPI_COMM_WORLD );
+    // Initialize MPI, the gpu device and NVSHMEM (required by cuFFTMp).
+    // (functions registered by atexit() run in reverse order,
+    // check_finalized() is the last one)
+    std::atexit( check_finalized );
+    startup( { "-s" } );
 
     // Report kernel launch failures where they happen (see
     // gpu::device::check_launch_if_enabled())
     gpu::device::launch_checks = true;
 
-    // Initialize the FFT library (NVSHMEM)
-    grid::fft::init();
-
     // Single error test case
     if ( argc == 3 && std::string( argv[1] ) == "-e" ) {
-        int const failed = run_error_case( argv[2] );
-        grid::fft::cleanup();
-        mpi::finalize();
-        return failed;
+        return run_error_case( argv[2] );
     }
 
     int errors = 0;
@@ -1863,10 +1910,6 @@ int main( int argc, char *argv[] ) {
                   << ansi::reset << std::endl;
     }
 
-    grid::fft::cleanup();
-
-    // Finalize the MPI environment
-    mpi::finalize();
-
+    // (NVSHMEM and MPI are finalized automatically)
     return errors != 0;
 }

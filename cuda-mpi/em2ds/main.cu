@@ -143,9 +143,7 @@ void test_weibel( run_options const & opt ) {
         mpi::abort( 1 );
     }
 
-    // The FFTs require a (1, P) partition
-    uint2 const partition = make_uint2( 1, mpi::size() );
-    em2ds::simulation sim( ntiles, tile_dims, box, dt, partition );
+    em2ds::simulation sim( ntiles, tile_dims, box, dt );
 
     uint2 const ppc = make_uint2( 8, 8 );
 
@@ -180,7 +178,7 @@ void test_weibel( run_options const & opt ) {
 
     if ( sim.parallel.root() ) {
         std::cout << ansi::bold << "Running 2D spectral Weibel test" << ansi::reset << '\n';
-        std::cout << "MPI partition    : " << partition << '\n';
+        std::cout << "MPI partition    : " << sim.parallel.dims << '\n';
         std::cout << "Global tiles     : " << ntiles << '\n';
         std::cout << "Tile size        : " << tile_dims << '\n';
         std::cout << "Global grid      : " << gnx << '\n';
