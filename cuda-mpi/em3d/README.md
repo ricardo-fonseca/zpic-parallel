@@ -33,39 +33,8 @@
 
 ## Writing a simulation
 
-A simulation is defined in a single C++ file, with its own `main()`, that can be
-in any folder. Use the `zpicc` script (in `cuda-mpi/`) to build it:
-
-```bash
-cd cuda-mpi/examples/em3d
-../../zpicc em3d lwfa.cpp       # builds ./lwfa, use -o to choose another name
-./lwfa -h                       # list the parameters
-./lwfa a0=3 tmax=40
-mpirun -np 4 ./lwfa -p 1,2,2    # parallel partition, optional
-```
-
-See `examples/em3d/lwfa.cpp` for a complete simulation. The file must include
-`em3d.hpp` and `zpic.hpp`. Parameters are added with
-`zpic::param.add( name, default, description )` before calling
-`zpic::init( argc, argv )`, and read with `zpic::param.get( name )` after it.
-The type of the default value sets the type of the parameter, so use e.g. `2.0`
-for real parameters.
-
-`zpicc` accepts `.cpp` and `.cu` files, both are compiled with nvcc. It builds
-the code when required, using the options in the em3d `Makefile`. The
-`cuda-mpi/runs/` folder is ignored by git, and can be used for your own
-simulations.
-
-On a workstation, `zpicrun` builds the simulation, if it (or the code) was
-changed, and runs it in a single step:
-
-```bash
-../../zpicrun em3d lwfa a0=3
-../../zpicrun em3d lwfa -n 2 a0=3    # 2 MPI processes
-```
-
-On systems with a job queue build the program with `zpicc`, and launch it from
-the job script.
+See the [user guide](../README.md). The LWFA example for this code is in
+`examples/em3d/lwfa.cpp`.
 
 ## Running simulations / benchmarks
 
