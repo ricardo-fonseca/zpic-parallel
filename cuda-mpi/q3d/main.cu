@@ -28,7 +28,6 @@
 #include "util/timer.hpp"
 
 #include "q3d.hpp"
-#include "laser.hpp"
 
 /**
  * @brief Simulation parameters from the command line

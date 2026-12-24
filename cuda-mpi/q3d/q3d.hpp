@@ -12,6 +12,7 @@
 #include "emf.hpp"
 #include "current.hpp"
 #include "species.hpp"
+#include "laser.hpp"
 
 namespace q3d {
 
