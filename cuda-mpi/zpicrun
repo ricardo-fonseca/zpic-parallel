@@ -14,6 +14,10 @@
 # The program is built with zpicc in the current folder, only if the simulation
 # or the code were changed, and it also runs in the current folder.
 #
+# The InfiniBand transport and NCCL are disabled in NVSHMEM (used by the spectral
+# codes), as they are not required on a single node. To use them set
+# NVSHMEM_REMOTE_TRANSPORT and NVSHMEM_DISABLE_NCCL.
+#
 # This is meant for running on a workstation. On systems with a job queue build
 # the program with zpicc, and launch it from the job script.
 #
@@ -75,6 +79,9 @@ fi
 # (default name used by zpicc)
 program=$(basename "$file")
 program=./${program%.*}
+
+export NVSHMEM_REMOTE_TRANSPORT=${NVSHMEM_REMOTE_TRANSPORT-none}
+export NVSHMEM_DISABLE_NCCL=${NVSHMEM_DISABLE_NCCL-1}
 
 if (( nproc == 1 )); then
     exec "$program" "${args[@]}"

@@ -8,16 +8,27 @@
 #include "parallel/mpi.hpp"
 #include "parallel/partition.hpp"
 #include "core/gpu.cuh"
+#include "grid/fft.cuh"
+#include "zpic_startup.hpp"
 
 #include "emf.hpp"
 #include "charge.hpp"
 #include "current.hpp"
 #include "species.hpp"
+#include "laser.hpp"
 #include "density/custom.cuh"
 #include "udist/relmax.cuh"
 #include "field.cuh"
 
 namespace em3ds {
+
+/// @brief Startup requirements for zpic::init(): NVSHMEM is used by the FFTs,
+///        and the parallel partition is always (1, 1, P)
+inline bool const startup_set = zpic::detail::set_startup( {
+    .init            = []() { grid::fft::init(); },
+    .finalize        = []() { grid::fft::cleanup(); },
+    .fixed_partition = true
+} );
 
 /**
  * @brief Print out system information
@@ -38,7 +49,8 @@ inline void sys_info() {
  *
  * @note The FFTs require NVSHMEM to be initialized (grid::fft::init())
  *       before the simulation object is created, and the simulation object
- *       must be destroyed before grid::fft::cleanup() is called.
+ *       must be destroyed before grid::fft::cleanup() is called. User
+ *       simulations don't need to call these, zpic::init() takes care of it.
  */
 class simulation {
 

@@ -7808,6 +7808,21 @@ int test_options() {
         n++;
     }
 
+    // Codes that set the parallel partition (spectral) do not have option -p
+    for ( bool const fixed : { false, true } ) {
+        zpic::detail::options opt;
+        opt.fixed_partition = fixed;
+        strings args = { "-s", "-p", "1,1,1" };
+        auto const msg = opt.parse( args, 1 );
+        CHECK( fixed ? msg.starts_with( "option -p is not available" ) : msg.empty(),
+            "fixed partition %d, wrong error message: '%s'", fixed, msg.c_str() );
+        std::ostringstream help;
+        opt.print_help( help );
+        CHECK( ( help.str().find( "-p" ) == std::string::npos ) == fixed,
+            "fixed partition %d, wrong help", fixed );
+        n++;
+    }
+
     // Conversion to the partition types
     auto const here = std::source_location::current();
     uint2 const p2 = zpic::partition_type( 6, { 1, 6 }, here );

@@ -4,7 +4,7 @@
 #
 # Usage:  zpicc <code> <file> [-o name] [-u]
 #
-#   code      simulation code: em2d, em3d or q3d
+#   code      simulation code: em2d, em3d, em3ds or q3d
 #   file      simulation file (.cpp or .cu), with its own main(), see
 #             common/zpic.hpp and the examples/ folder
 #   -o name   name of the program, defaults to the name of the file without
@@ -22,7 +22,7 @@
 set -euo pipefail
 
 # Codes that support user simulations
-CODES="em2d em3d q3d"
+CODES="em2d em3d em3ds q3d"
 
 usage() {
     echo "Usage: zpicc <code> <file.cpp|file.cu> [-o name] [-u]"

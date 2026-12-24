@@ -47,6 +47,7 @@
 #include "laser.hpp"
 #include "species.hpp"
 #include "em3ds.hpp"
+#include "zpic.hpp"
 
 #include <type_traits>
 #include <functional>
@@ -4162,29 +4163,75 @@ int run_error_case( std::string const & name ) {
     return 1;
 }
 
+/**
+ * @brief Test case for a fatal error in the startup code (zpic.hpp), for codes
+ *        that set the parallel partition. The others are tested in em3d.
+ */
+struct startup_case {
+    /// @brief Name (-e option)
+    char const * name;
+    /// @brief Text expected in the error message
+    char const * msg;
+    /// @brief Code causing the error, called before zpic::init()
+    void (*run)();
+};
+
+/// @brief Calls zpic::init() with the specified arguments
+void startup( std::vector< std::string > args ) {
+    args.insert( args.begin(), "zpic_test" );
+    std::vector< char * > argv;
+    for ( auto & a : args ) argv.push_back( a.data() );
+    argv.push_back( nullptr );
+    zpic::init( args.size(), argv.data() );
+}
+
+startup_case const startup_cases[] = {
+    { "partition_option", "option -p is not available", []() { startup( { "-p", "1,1,1" } ); } },
+    { "partition_call", "zpic::partition() is not available",
+        []() { startup( {} ); uint3 const p = zpic::partition(); std::cout << p; } }
+};
+
+/// @brief Checks that NVSHMEM and MPI were finalized when the program ends, see
+///        zpic::init()
+void check_finalized() {
+    int finalized = 0;
+    MPI_Finalized( & finalized );
+    bool const nvshmem = nvshmemx_init_status() >= NVSHMEM_STATUS_IS_INITIALIZED;
+    if ( ! finalized || nvshmem ) {
+        std::cerr << "FAIL: " << ( nvshmem ? "NVSHMEM" : "MPI" )
+                  << " was not finalized at the end of the program" << std::endl;
+        std::_Exit( 3 );
+    }
+}
+
 int main( int argc, char *argv[] ) {
 
     // List of the error test cases (name|message), for the test_errors script
     if ( argc == 2 && std::string( argv[1] ) == "-l" ) {
+        for( auto const & c : startup_cases ) std::cout << c.name << '|' << c.msg << '\n';
         for( auto const & c : error_cases ) std::cout << c.name << '|' << c.msg << '\n';
         return 0;
     }
 
-    // Initialize the MPI environment
-    mpi::init( & argc, & argv );
+    // Single error test case, startup code (these call zpic::init())
+    if ( argc == 3 && std::string( argv[1] ) == "-e" ) {
+        for( auto const & c : startup_cases ) {
+            if ( std::string( argv[2] ) != c.name ) continue;
+            c.run();
+            std::cout << "error case " << c.name << ": the code did not stop\n";
+            return 1;
+        }
+    }
 
-    // Initialize the gpu device
-    gpu::parallel_init( MPI_COMM_WORLD );
-
-    // Initialize NVSHMEM (required by cuFFTMp)
-    grid::fft::init();
+    // Initialize MPI, the gpu device and NVSHMEM (required by cuFFTMp).
+    // (functions registered by atexit() run in reverse order,
+    // check_finalized() is the last one)
+    std::atexit( check_finalized );
+    startup( { "-s" } );
 
     // Single error test case
     if ( argc == 3 && std::string( argv[1] ) == "-e" ) {
-        int const failed = run_error_case( argv[2] );
-        grid::fft::cleanup();
-        mpi::finalize();
-        return failed;
+        return run_error_case( argv[2] );
     }
 
     int errors = 0;
@@ -4226,11 +4273,6 @@ int main( int argc, char *argv[] ) {
         std::cout << ansi::reset << '\n';
     }
 
-    // All symmetric allocations (k-space grids, plans) are out of scope
-    grid::fft::cleanup();
-
-    // Finalize the MPI environment
-    mpi::finalize();
-
+    // (NVSHMEM and MPI are finalized automatically)
     return ( errors > 0 );
 }

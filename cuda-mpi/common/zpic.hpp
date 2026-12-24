@@ -45,6 +45,7 @@
 #include "core/vec_types.cuh"
 #include "parallel/mpi.hpp"
 #include "util/error.hpp"
+#include "zpic_startup.hpp"
 
 namespace zpic {
 
@@ -429,6 +430,8 @@ struct options {
     bool silent = false;
     /// @brief -p, empty if not set
     std::vector< unsigned int > partition;
+    /// @brief The code does not support -p (see startup_info)
+    bool fixed_partition = false;
 
     /**
      * @brief Processes the options, leaving the other arguments in `args`
@@ -447,6 +450,8 @@ struct options {
         for ( size_t i = 0; i < args.size(); i++ ) {
             if ( args[i] == "-s" ) {
                 silent = true;
+            } else if ( args[i] == "-p" && fixed_partition ) {
+                return "option -p is not available, this code sets the parallel partition";
             } else if ( args[i] == "-p" ) {
                 if ( i + 1 == args.size() ) return "option -p requires a value";
                 if ( auto const msg = parse_partition( args[++i], nproc ); ! msg.empty() ) return msg;
@@ -460,11 +465,12 @@ struct options {
         return "";
     }
 
-    static void print_help( std::ostream & os ) {
+    void print_help( std::ostream & os ) const {
         os << "Options:\n"
               "  -h          Display this message and exit\n"
-              "  -s          Silence information about MPI / CUDA device\n"
-              "  -p <x,y,z>  Parallel partition (x,y in 2D), must match the number of MPI\n"
+              "  -s          Silence information about MPI / CUDA device\n";
+        if ( fixed_partition ) return;
+        os << "  -p <x,y,z>  Parallel partition (x,y in 2D), must match the number of MPI\n"
               "              processes. Chosen automatically by default\n";
     }
 
@@ -500,27 +506,31 @@ inline options run_options;
 /// @brief zpic::init() was called
 inline bool initialized = false;
 
-/// @brief Finalizes MPI, called when the program ends
+/// @brief Finalizes the code (see startup_info) and MPI, called when the
+///        program ends
 inline void finalize() {
     int finalized = 0;
     MPI_Finalized( & finalized );
-    if ( ! finalized ) mpi::finalize();
+    if ( finalized ) return;
+    if ( startup.finalize ) startup.finalize();
+    mpi::finalize();
 }
 
 } // namespace detail
 
 /**
- * @brief Initializes MPI and the GPU, and sets the parameters (zpic::param)
- *        and options from the command line
+ * @brief Initializes MPI, the GPU and any libraries required by the code
+ *        (e.g. NVSHMEM), and sets the parameters (zpic::param) and options
+ *        from the command line
  *
  * @details Must be called once, after adding all parameters. With the -h
  *          option it lists the parameters and ends the program. Calls
  *          util::fatal() if any argument is not valid.
  *
- *          MPI is finalized automatically when the program ends, either when
- *          main() returns or by calling std::exit() on all processes. To stop
- *          because of an error use util::fatal(), that may be called by a
- *          single process.
+ *          Everything is finalized automatically when the program ends, either
+ *          when main() returns or by calling std::exit() on all processes. To
+ *          stop because of an error use util::fatal(), that may be called by
+ *          a single process.
  *
  * @warning Collective operation, must be called by all parallel nodes.
  *
@@ -537,12 +547,14 @@ inline void init( int argc, char * argv[],
 
     std::vector< std::string > args( argv + 1, argv + argc );
     auto & options = detail::run_options;
+    options.fixed_partition = detail::startup.fixed_partition;
 
     std::string msg = options.parse( args, mpi::size() );
     if ( options.help ) {
         if ( mpi::root() ) {
-            std::cout << "Usage: " << argv[0] << " [-h] [-s] [-p x,y,z] [name=value ...]\n\n";
-            detail::options::print_help( std::cout );
+            std::cout << "Usage: " << argv[0] << " [-h] [-s] "
+                      << ( options.fixed_partition ? "" : "[-p x,y,z] " ) << "[name=value ...]\n\n";
+            options.print_help( std::cout );
             std::cout << '\n';
             param.help( std::cout );
         }
@@ -559,6 +571,7 @@ inline void init( int argc, char * argv[],
     }
 
     gpu::parallel_init( MPI_COMM_WORLD );
+    if ( detail::startup.init ) detail::startup.init();
 
     // Functions registered with atexit() and the destructors of static
     // objects run in reverse order. finalize() must run before the MPI types
@@ -583,8 +596,9 @@ inline void init( int argc, char * argv[],
  * @brief Parallel partition, set with the -p option or chosen from the number
  *        of MPI processes (MPI_Dims_create())
  *
- * @note Calls util::fatal() if called before zpic::init(), or if the number of
- *       values given with -p does not match the dimensions of the simulation
+ * @note Calls util::fatal() if called before zpic::init(), if the number of
+ *       values given with -p does not match the dimensions of the simulation,
+ *       or if the code sets the partition itself (spectral codes)
  *
  * @param location  (optional) Set automatically
  * @return          Object that converts to uint2 (2D codes) or uint3 (3D)
@@ -594,6 +608,9 @@ inline partition_type partition(
 {
     if ( ! detail::initialized ) {
         detail::error( "zpic::partition() can only be used after calling zpic::init()", location );
+    }
+    if ( detail::run_options.fixed_partition ) {
+        detail::error( "zpic::partition() is not available, this code sets the parallel partition", location );
     }
     return partition_type( mpi::size(), detail::run_options.partition, location );
 }
