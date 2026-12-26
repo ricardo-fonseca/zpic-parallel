@@ -43,6 +43,8 @@ template<> struct comp< coord::cyl::r > {
  * Fold (particle reflection, same for pec and pmc): the current deposited
  * beyond the wall is mirrored into the domain, with the normal component
  * reversed. The deposit on the wall node is its own mirror and is unchanged.
+ * pec_absorbing walls skip the fold: the current deposited beyond the wall
+ * is overwritten by the image values below.
  *
  * Images (wall type dependent):
  *  pec - opposite sign image charges: normal J even, tangential J odd, so
@@ -54,19 +56,23 @@ template<> struct comp< coord::cyl::r > {
  *
  * @param p     Pointer to the wall node
  * @param s     Stride along the line normal to the wall (1 or ystride)
- * @param type  Wall type (pec or pmc)
+ * @param type  Wall type (pec, pmc or pec_absorbing)
  * @param fold  Fold guard cell current and correct wall node (once per step)
  */
 template< coord::cyl dir, typename T >
 __device__ 
 void lower_conducting( cyl3<T> * const p, int const s, current::bc::type const type, bool const fold ) {
     using C = comp<dir>;
-    const bool pec = ( type == current::bc::pec );
+    // pec_absorbing walls use pec images, but particles are not reflected
+    const bool pec     = ( type != current::bc::pmc );
+    const bool reflect = ( type != current::bc::pec_absorbing );
 
     if ( fold ) {
-        C::n ( p[ 0 ] ) -= C::n ( p[ -s ] );
-        C::t1( p[ s ] ) += C::t1( p[ -s ] );
-        C::t2( p[ s ] ) += C::t2( p[ -s ] );
+        if ( reflect ) {
+            C::n ( p[ 0 ] ) -= C::n ( p[ -s ] );
+            C::t1( p[ s ] ) += C::t1( p[ -s ] );
+            C::t2( p[ s ] ) += C::t2( p[ -s ] );
+        }
 
         if ( ! pec ) {
             C::t1( p[ 0 ] ) *= 2.0f;
@@ -102,20 +108,24 @@ void lower_conducting( cyl3<T> * const p, int const s, current::bc::type const t
  *
  * @param p     Pointer to the wall node
  * @param s     Stride along the line normal to the wall (1 or ystride)
- * @param type  Wall type (pec or pmc)
+ * @param type  Wall type (pec, pmc or pec_absorbing)
  * @param fold  Fold guard cell current and correct wall node (once per step)
  */
 template< coord::cyl dir, typename T >
 __device__ 
 void upper_conducting( cyl3<T> * const p, int const s, current::bc::type const type, bool const fold ) {
     using C = comp<dir>;
-    const bool pec = ( type == current::bc::pec );
+    // pec_absorbing walls use pec images, but particles are not reflected
+    const bool pec     = ( type != current::bc::pmc );
+    const bool reflect = ( type != current::bc::pec_absorbing );
 
     if ( fold ) {
-        C::n ( p[  -s ] ) -= C::n ( p[ 0 ] );
-        C::n ( p[ -2*s] ) -= C::n ( p[ s ] );
-        C::t1( p[  -s ] ) += C::t1( p[ s ] );
-        C::t2( p[  -s ] ) += C::t2( p[ s ] );
+        if ( reflect ) {
+            C::n ( p[  -s ] ) -= C::n ( p[ 0 ] );
+            C::n ( p[ -2*s] ) -= C::n ( p[ s ] );
+            C::t1( p[  -s ] ) += C::t1( p[ s ] );
+            C::t2( p[  -s ] ) += C::t2( p[ s ] );
+        }
 
         if ( ! pec ) {
             C::t1( p[ 0 ] ) *= 2.0f;
@@ -186,10 +196,10 @@ void axial( cyl3<T> * const p, int const s, int const m, bool const fold ) {
 }
 
 /**
- * @brief True if t is a conducting wall (pec / pmc)
+ * @brief True if t is a conducting wall (pec, pmc or pec_absorbing)
  */
 __device__ inline bool conducting( const current::bc::type t ) {
-    return t == current::bc::pec || t == current::bc::pmc;
+    return t == current::bc::pec || t == current::bc::pmc || t == current::bc::pec_absorbing;
 }
 
 /**

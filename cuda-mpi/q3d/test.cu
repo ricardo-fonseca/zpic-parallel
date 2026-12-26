@@ -1825,6 +1825,403 @@ int test_tile_exit() {
 }
 
 /**
+ * @brief Sets the boundary conditions of one edge of a simulation
+ *
+ * @param sim   Simulation
+ * @param sp    Species
+ * @param loc   Edge: "z lower", "z upper" or "r upper"
+ * @param e     EM field boundary
+ * @param j     Current boundary
+ * @param s     Species boundary
+ */
+void set_edge( q3d::simulation & sim, q3d::species & sp, std::string const & loc,
+    q3d::emf::bc::type const e, q3d::current::bc::type const j, q3d::species::bc::type const s )
+{
+    auto edge_of = [ & loc ]( auto & bc ) -> auto & {
+        return ( loc == "z lower" ) ? bc.x.lower : ( loc == "z upper" ) ? bc.x.upper : bc.y.upper;
+    };
+    auto ebc = sim.emf.get_bc();     edge_of( ebc ) = e; sim.emf.set_bc( ebc );
+    auto jbc = sim.current.get_bc(); edge_of( jbc ) = j; sim.current.set_bc( jbc );
+    auto sbc = sp.get_bc();          edge_of( sbc ) = s; sp.set_bc( sbc );
+}
+
+/**
+ * @brief Wall configurations (z lower, z upper, r upper) for the current
+ *        boundary tests, periodic z when z_lo is periodic
+ */
+struct wall_config {
+    q3d::current::bc::type z_lo, z_up, r_up;
+
+    bool periodic() const { return z_lo == q3d::current::bc::periodic; }
+    std::string name() const {
+        using cbc = q3d::current::bc;
+        return "z " + cbc::name( z_lo ) + " / " + cbc::name( z_up ) + ", r " + cbc::name( r_up );
+    }
+};
+
+std::vector< wall_config > const wall_configs = [] {
+    using cbc = q3d::current::bc;
+    return std::vector< wall_config >{
+        { cbc::none         , cbc::none         , cbc::none          },
+        { cbc::pec          , cbc::pec          , cbc::pec           },
+        { cbc::pmc          , cbc::pmc          , cbc::pmc           },
+        { cbc::pec_absorbing, cbc::pec_absorbing, cbc::pec_absorbing },
+        { cbc::pec          , cbc::pec_absorbing, cbc::pmc           },
+        { cbc::pec_absorbing, cbc::pmc          , cbc::none          },
+        { cbc::periodic     , cbc::periodic     , cbc::pec_absorbing },
+    };
+}();
+
+/**
+ * @brief Host reference of the wall / axis boundary conditions and of the
+ *        normalization of the current, mode m
+ *
+ * @details Node positions (cell units): Jz at ( i + 1/2, j - 1/2 ), Jr at
+ *          ( i, j ), Jθ at ( i, j - 1/2 ). The walls sit at z = 0, z = N_z and
+ *          r = N_r - 1/2, and the axis at r = 0.
+ *          1. The raw current beyond a pec / pmc wall is mirrored into the
+ *             domain (normal component reversed), and dropped beyond a
+ *             pec_absorbing wall; the current at r < 0 is mirrored with the
+ *             parity of the mode
+ *          2. The tangential current on the wall is doubled for pmc, and 0
+ *             for pec and pec_absorbing
+ *          3. Normalization for ring particles
+ *          4. The values beyond walls / axis are the images of the domain
+ *
+ * @param raw   Raw global deposit (including guard cells). The z size of the
+ *              grid must be larger than N_z if z is not periodic, so that the
+ *              nodes beyond the walls are not wrapped into the domain.
+ * @return      Reference values
+ */
+hgrid host_current_bc( hgrid const & raw, wall_config const & w, int const m,
+    uint2 const gdims, float2 const dx, double const dt ) {
+
+    using cbc = q3d::current::bc;
+    int const nz = gdims.x, nr = gdims.y;
+    int const i0 = w.periodic() ? 0 : -1, i1 = w.periodic() ? nz - 1 : nz + 1;
+    double const sz = ( m & 1 ) ? -1 : 1;       // Axis parity of Jz (-sz for Jr, Jθ)
+
+    std::vector<hcomplex> hgrid::* const comp[3] = { &hgrid::z, &hgrid::r, &hgrid::th };
+
+    // Finds the mirror of a node beyond a wall / axis, returns the wall type
+    // (periodic if inside the domain)
+    auto mirror_z = [&]( int const c, int & i ) {
+        if ( w.periodic() ) return cbc::periodic;
+        bool const normal = ( c == 0 );
+        if ( i < 0 ) { i = normal ? -1 - i : -i; return w.z_lo; }
+        if ( normal ? i >= nz : i > nz ) { i = normal ? 2 * nz - 1 - i : 2 * nz - i; return w.z_up; }
+        return cbc::periodic;
+    };
+    auto mirror_r = [&]( int const c, int & j ) {
+        bool const normal = ( c == 1 );
+        if ( normal ? j < 0 : j < 1 ) { j = normal ? -j : 1 - j; return cbc::axial; }
+        if ( normal ? j >= nr : j > nr ) { j = normal ? 2 * nr - 1 - j : 2 * nr - j; return w.r_up; }
+        return cbc::periodic;
+    };
+
+    // Factor of a mirrored value, for the fold and for the images
+    auto fold = [&]( int const c, cbc::type const t, bool const normal ) -> double {
+        switch( t ) {
+            case cbc::axial:         return ( c == 0 ) ? sz : -sz;
+            case cbc::pec_absorbing: return 0;
+            case cbc::pec:
+            case cbc::pmc:           return normal ? -1 : 1;
+            default:                 return 1;
+        }
+    };
+    auto image = [&]( int const c, cbc::type const t, bool const normal ) -> double {
+        switch( t ) {
+            case cbc::axial:         return ( c == 0 ) ? sz : -sz;
+            case cbc::pec:
+            case cbc::pec_absorbing: return normal ? 1 : -1;
+            case cbc::pmc:           return normal ? -1 : 1;
+            default:                 return 1;
+        }
+    };
+    // Tangential current on the wall
+    auto on_wall = []( cbc::type const t ) -> double {
+        switch( t ) {
+            case cbc::pmc:           return 2;
+            case cbc::pec:
+            case cbc::pec_absorbing: return 0;
+            default:                 return 1;
+        }
+    };
+
+    hgrid A( raw.nx, raw.y0, raw.y0 + raw.ny - 1 ), R = A;
+    for( int c = 0; c < 3; c++ ) {
+        auto const & src = raw.*comp[c];
+        auto & a = A.*comp[c];
+        auto & r = R.*comp[c];
+
+        // Fold (open boundaries: values beyond the boundary are not changed)
+        for( int j = -1; j <= nr + 1; j++ ) for( int i = i0; i <= i1; i++ ) {
+            int k = i, l = j;
+            auto const tz = mirror_z( c, k ); if ( tz == cbc::none ) k = i;
+            auto const tr = mirror_r( c, l ); if ( tr == cbc::none ) l = j;
+            a[ A.idx( k, l ) ] += fold( c, tz, c == 0 ) * fold( c, tr, c == 1 ) * src[ raw.idx( i, j ) ];
+        }
+
+        // Wall nodes and normalization
+        double const fm = ( m == 0 ) ? 1 : 2;
+        for( int j = -1; j <= nr + 1; j++ ) for( int i = i0; i <= i1; i++ ) {
+            hcomplex f = 1;
+            if ( c != 0 && ! w.periodic() ) {
+                if ( i == 0  ) f *= on_wall( w.z_lo );
+                if ( i == nz ) f *= on_wall( w.z_up );
+            }
+            if ( c != 1 && j == nr ) f *= on_wall( w.r_up );
+
+            double const rl = std::abs( j - 0.5 ) * dx.y;
+            if ( c == 0 ) f *= fm * dx.x / dt / rl;
+            if ( c == 1 ) f *= ( j == 0 ) ? 0.0 : fm * dx.y / dt / ( std::abs( j ) * dx.y );
+            if ( c == 2 ) f *= ( m == 0 ) ? hcomplex( dx.y / dt / rl ) : hcomplex( 0, 2 / ( m * dt ) );
+            a[ A.idx( i, j ) ] *= f;
+        }
+
+        // Images
+        for( int j = -1; j <= nr + 1; j++ ) for( int i = i0; i <= i1; i++ ) {
+            int k = i, l = j;
+            auto const tz = mirror_z( c, k ); if ( tz == cbc::none ) k = i;
+            auto const tr = mirror_r( c, l ); if ( tr == cbc::none ) l = j;
+            r[ R.idx( i, j ) ] = image( c, tz, c == 0 ) * image( c, tr, c == 1 ) * a[ A.idx( k, l ) ];
+        }
+    }
+    return R;
+}
+
+/**
+ * @brief Tests the wall / axis boundary conditions of current::advance()
+ *
+ * @details A random raw deposit (all tile values, including guard cells) is
+ *          advanced with current::advance() (no filter), and all tile values,
+ *          including guard cells, are compared with a host reference, see
+ *          host_current_bc(). 1, 2 and 3 modes, all wall types on the z lower,
+ *          z upper and r upper boundaries (see wall_configs).
+ */
+int test_current_walls() {
+    test_header( __func__ );
+
+    uint2 const tile_dims = make_uint2( 8, 8 );
+    uint2 const ntiles    = make_uint2( 4, 4 );
+    uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const dx       = make_float2( 0.25f, 0.2f );
+    float2 const box      = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+    float const dt        = 0.95f * q3d::simulation::courant( 3, dx );
+
+    // Maximum relative difference between the tile values of J and the reference
+    auto compare = []( auto & g, hgrid const & ref ) {
+        auto v = g.view();
+        uint2 const nt = v.local_ntiles, ext = v.tile_ext_dims;
+        size_t const n = v.tile_vol * nt.x * nt.y;
+        using T = std::remove_cv_t< std::remove_reference_t< decltype( v.d_buffer[0] ) > >;
+        std::vector<T> buf( n );
+        gpu::device::memcpy_tohost( buf.data(), v.d_buffer, n );
+        double d = 0;
+        for( unsigned t = 0; t < nt.x * nt.y; t++ ) {
+            int const gx0 = ( v.local_tile_start.x + t % nt.x ) * v.tile_dims.x - v.gc.x.lower;
+            int const gy0 = ( v.local_tile_start.y + t / nt.x ) * v.tile_dims.y - v.gc.y.lower;
+            for( unsigned j = 0; j < ext.y; j++ ) for( unsigned i = 0; i < ext.x; i++ ) {
+                auto const & c = buf[ t * v.tile_vol + j * ext.x + i ];
+                int const k = ref.idx( gx0 + i, gy0 + j );
+                d = std::max( { d, std::abs( to_hc( c.z ) - ref.z[k] ), std::abs( to_hc( c.r ) - ref.r[k] ),
+                    std::abs( to_hc( c.th ) - ref.th[k] ) } );
+            }
+        }
+        MPI_Allreduce( MPI_IN_PLACE, &d, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+        return d / std::max( { max_abs( ref.z ), max_abs( ref.r ), max_abs( ref.th ) } );
+    };
+
+    int nconfig = 0;
+    for( auto const & w : wall_configs ) {
+        double max_err = 0;
+        for( int nmodes = 1; nmodes <= 3; nmodes++ ) {
+            nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
+                q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition,
+                    w.periodic() ? axis_type::periodic : axis_type::bounded );
+                auto b = sim.current.get_bc();
+                b.x.lower = w.z_lo; b.x.upper = w.z_up; b.y.upper = w.r_up;
+                sim.current.set_bc( b );
+
+                std::mt19937 gen( 5678 + mpi::rank() );
+                auto & J = * sim.current.J;
+                fill_random( J.mode0(), gen, 1.0f );
+                for( int m = 1; m < nmodes; m++ ) fill_random( J.mode(m), gen, 1.0f );
+
+                // Non periodic z: 1 / 2 more nodes below / above
+                std::vector< hgrid > ref;
+                for( int m = 0; m < nmodes; m++ ) {
+                    hgrid raw( gdims.x + ( w.periodic() ? 0 : 3 ), -1, gdims.y + 1 );
+                    if ( m == 0 ) add_tiles( J.mode0(), raw ); else add_tiles( J.mode(m), raw );
+                    raw.allreduce();
+                    ref.push_back( host_current_bc( raw, w, m, gdims, dx, dt ) );
+                }
+
+                sim.current.advance();
+
+                for( int m = 0; m < nmodes; m++ ) {
+                    double const err = ( m == 0 ) ? compare( J.mode0(), ref[0] ) : compare( J.mode(m), ref[m] );
+                    max_err = std::max( max_err, err );
+                    CHECK( err < 1e-6, "%s, nmodes %d, mode %d, partition %u,%u: difference from reference %g",
+                        w.name().c_str(), nmodes, m, partition.x, partition.y, err );
+                }
+            });
+        }
+        if ( mpi::root() ) printf( "  %s: max. difference %.2g\n", w.name().c_str(), max_err );
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
+ * @brief Tests that particles are removed on open / pec_absorbing walls, and
+ *        that the current next to every wall type conserves charge
+ *
+ * @details Electrons with random positions and velocities are advanced (free
+ *          streaming, species::advance( current )), followed by
+ *          current::advance() (no filter), for a few iterations. On every
+ *          iteration checks:
+ *          - the number of particles, which must drop by the number of
+ *            particles that cross an open / pec_absorbing wall
+ *          - the discrete continuity equation (see continuity()) for the
+ *            final current, with the normalization removed, and the charge
+ *            of the particles before / after the advance, on all the nodes
+ *            that are not on a wall or next to the axis. The particles that
+ *            were absorbed must not leave any charge / current behind.
+ */
+int test_absorption() {
+    test_header( __func__ );
+
+    uint2 const tile_dims = make_uint2( 8, 8 );
+    uint2 const ntiles    = make_uint2( 4, 2 );
+    uint2 const gdims     = make_uint2( ntiles.x * tile_dims.x, ntiles.y * tile_dims.y );
+    float2 const dx       = make_float2( 0.25f, 0.2f );
+    float2 const box      = make_float2( dx.x * gdims.x, dx.y * gdims.y );
+    float const dt        = 0.95f * q3d::simulation::courant( 3, dx );
+    int const nz = gdims.x, nr = gdims.y;
+
+    using cbc = q3d::current::bc;
+    auto absorbs = []( cbc::type const t ) { return t == cbc::none || t == cbc::pec_absorbing; };
+    auto emf_bc = []( cbc::type const t ) {
+        return ( t == cbc::none ) ? q3d::emf::bc::none : ( t == cbc::pmc ) ? q3d::emf::bc::pmc :
+            ( t == cbc::periodic ) ? q3d::emf::bc::periodic : q3d::emf::bc::pec;
+    };
+    auto sp_bc = [&]( cbc::type const t ) {
+        return absorbs( t ) ? q3d::species::bc::open :
+            ( t == cbc::periodic ) ? q3d::species::bc::periodic : q3d::species::bc::reflecting;
+    };
+
+    int nconfig = 0;
+    for( auto const & w : wall_configs ) {
+        double max_res = 0;
+        long absorbed = 0;
+        for( int nmodes = 1; nmodes <= 3; nmodes++ ) {
+            nconfig += for_all_partitions( ntiles, [&]( uint2 const partition ) {
+                q3d::simulation sim( nmodes, ntiles, tile_dims, box, dt, partition,
+                    w.periodic() ? axis_type::periodic : axis_type::bounded );
+                q3d::species elec( "electrons", -1.0f, make_uint3( 2, 2, 2 * nmodes - 1 ) );
+                if ( ! w.periodic() ) {
+                    set_edge( sim, elec, "z lower", emf_bc( w.z_lo ), w.z_lo, sp_bc( w.z_lo ) );
+                    set_edge( sim, elec, "z upper", emf_bc( w.z_up ), w.z_up, sp_bc( w.z_up ) );
+                }
+                set_edge( sim, elec, "r upper", emf_bc( w.r_up ), w.r_up, sp_bc( w.r_up ) );
+                sim.add_species( elec );
+                sim.init();
+
+                auto & part = elec.get_particles();
+                std::vector<int> np, off;
+
+                // Raw charge of all modes
+                int const nzg = nz + ( w.periodic() ? 0 : 3 );
+                auto charge = [&]( std::vector<host_part> const & hp ) {
+                    std::vector<hgrid> rho;
+                    for( int m = 0; m < nmodes; m++ ) {
+                        rho.emplace_back( nzg, -1, nr + 1 );
+                        host_charge( hp, m, rho.back(), true );
+                        rho.back().allreduce();
+                    }
+                    return rho;
+                };
+
+                for( int iter = 0; iter < 4; iter++ ) {
+                    set_u( part, [&]( host_part const & p ) {
+                        auto U = [&]( int const k ) { return float( 2 * ( 2 * part_rand( p, 31 + iter, k ) - 1 ) ); };
+                        return make_float3( U(0), U(1), U(2) );
+                    });
+
+                    auto const p0 = host_particles( part, np, off );
+                    long count[3] = { (long) p0.size(), 0, 0 };
+                    for( auto const & p : p0 ) {
+                        hseg seg[3];
+                        auto const & l = seg[ host_split( p, dt / dx.x, dt / dx.y, seg ) - 1 ];
+                        if ( ( ! w.periodic() && ( ( l.i < 0 && absorbs( w.z_lo ) ) || ( l.i >= nz && absorbs( w.z_up ) ) ) ) ||
+                             ( l.j >= nr && absorbs( w.r_up ) ) ) count[1]++;
+                    }
+
+                    sim.current.zero();
+                    elec.advance( sim.current );
+                    sim.current.advance();
+
+                    auto const p1 = host_particles( part, np, off );
+                    count[2] = p1.size();
+                    MPI_Allreduce( MPI_IN_PLACE, count, 3, MPI_LONG, MPI_SUM, MPI_COMM_WORLD );
+                    CHECK( count[2] == count[0] - count[1], "%s, nmodes %d, partition %u,%u: %ld particles, expected %ld - %ld",
+                        w.name().c_str(), nmodes, partition.x, partition.y, count[2], count[0], count[1] );
+                    absorbed += count[1];
+
+                    auto const rho0 = charge( p0 ), rho1 = charge( p1 );
+                    for( int m = 0; m < nmodes; m++ ) {
+                        // Global current (interior values), normalization removed
+                        hgrid J( nzg, -1, nr + 1 );
+                        auto add = [&]( auto & g ) {
+                            auto v = g.view();
+                            using T = std::remove_cv_t< std::remove_reference_t< decltype( v.d_buffer[0] ) > >;
+                            uint2 const nt = v.local_ntiles;
+                            std::vector<T> buf( v.tile_vol * nt.x * nt.y );
+                            gpu::device::memcpy_tohost( buf.data(), v.d_buffer, buf.size() );
+                            double const fm = ( m == 0 ) ? 1 : 2;
+                            for( unsigned t = 0; t < nt.x * nt.y; t++ )
+                                for( unsigned jj = 0; jj < tile_dims.y; jj++ ) for( unsigned ii = 0; ii < tile_dims.x; ii++ ) {
+                                    int const i = ( v.local_tile_start.x + t % nt.x ) * tile_dims.x + ii;
+                                    int const j = ( v.local_tile_start.y + t / nt.x ) * tile_dims.y + jj;
+                                    auto const & c = buf[ t * v.tile_vol + ( jj + v.gc.y.lower ) * v.tile_ext_dims.x + ii + v.gc.x.lower ];
+                                    int const k = J.idx( i, j );
+                                    double const rl = std::abs( j - 0.5 ) * dx.y;
+                                    J.z[k]  = to_hc( c.z ) * rl * (double) dt / ( fm * dx.x );
+                                    J.r[k]  = to_hc( c.r ) * ( j * (double) dt / fm );
+                                    J.th[k] = ( m == 0 ) ? to_hc( c.th ) : to_hc( c.th ) / hcomplex( 0, 2 / ( m * (double) dt ) );
+                                }
+                        };
+                        if ( m == 0 ) add( sim.current.J -> mode0() ); else add( sim.current.J -> mode(m) );
+                        J.allreduce();
+
+                        double res = 0;
+                        for( int j = 2; j < nr; j++ ) for( int i = w.periodic() ? 0 : 1; i < nz; i++ ) {
+                            int const k = J.idx( i, j );
+                            hcomplex d = rho1[m].z[k] - rho0[m].z[k] + J.z[k] - J.z[ J.idx( i-1, j ) ] +
+                                J.r[k] - J.r[ J.idx( i, j-1 ) ];
+                            if ( m > 0 ) d -= J.th[k];
+                            res = std::max( res, std::abs( d ) );
+                        }
+                        // The charge of the modes m > 0 is initially 0 (uniform θ)
+                        res /= max_abs( rho0[0].z );
+                        max_res = std::max( max_res, res );
+                        CHECK( res < 1e-5, "%s, nmodes %d, mode %d, partition %u,%u: continuity residual %g",
+                            w.name().c_str(), nmodes, m, partition.x, partition.y, res );
+                    }
+                }
+            });
+        }
+        if ( mpi::root() )
+            printf( "  %s: %ld particles absorbed, continuity %.2g\n", w.name().c_str(), absorbed, max_res );
+        bool const open = absorbs( w.z_lo ) || absorbs( w.z_up ) || absorbs( w.r_up );
+        CHECK( ( absorbed > 100 ) == open, "%s: %ld particles absorbed", w.name().c_str(), absorbed );
+    }
+
+    return test_result( __func__, nconfig );
+}
+
+/**
  * @brief Tests the implementations of the filter along z
  *        (current::filter_mode)
  *
@@ -1833,8 +2230,9 @@ int test_tile_exit() {
  *          cell sums, fold / normalization, guard cells / images, filter),
  *          with filter_mode pass (reference), z_gc and z_fused, must give
  *          identical results (all tile values, including guard cells). 1, 2
- *          and 3 modes, periodic z, open z, and pec / pmc z walls, open /
- *          pec / pmc upper r boundary, and the geometries / filters:
+ *          and 3 modes, periodic z, open z, and pec / pmc / pec_absorbing z
+ *          walls, open / pec / pmc / pec_absorbing upper r boundary, and the
+ *          geometries / filters:
  *          - 4 x 4 tiles of 16 x 8: compensated order 4 (5 passes),
  *            binomial order 1 (1 pass)
  *          - 3 x 4 tiles of 8 x 8: compensated order 6 (7 passes, the
@@ -1855,6 +2253,7 @@ int test_filter_z() {
         { false, bc::none    , bc::pmc , "open z, pmc r" },
         { false, bc::pec     , bc::pmc , "pec z, pmc r" },
         { false, bc::pmc     , bc::pec , "pmc z, pec r" },
+        { false, bc::pec_absorbing, bc::pec_absorbing, "pec_absorbing z, pec_absorbing r" },
     };
 
     struct flt_config { q3d::filter::digital f; char const * name; };
@@ -2236,32 +2635,11 @@ int test_init() {
 }
 
 /**
- * @brief Sets the boundary conditions of one edge of a simulation
- *
- * @param sim   Simulation
- * @param sp    Species
- * @param loc   Edge: "z lower", "z upper" or "r upper"
- * @param e     EM field boundary
- * @param j     Current boundary
- * @param s     Species boundary
- */
-void set_edge( q3d::simulation & sim, q3d::species & sp, std::string const & loc,
-    q3d::emf::bc::type const e, q3d::current::bc::type const j, q3d::species::bc::type const s )
-{
-    auto edge_of = [ & loc ]( auto & bc ) -> auto & {
-        return ( loc == "z lower" ) ? bc.x.lower : ( loc == "z upper" ) ? bc.x.upper : bc.y.upper;
-    };
-    auto ebc = sim.emf.get_bc();     edge_of( ebc ) = e; sim.emf.set_bc( ebc );
-    auto jbc = sim.current.get_bc(); edge_of( jbc ) = j; sim.current.set_bc( jbc );
-    auto sbc = sp.get_bc();          edge_of( sbc ) = s; sp.set_bc( sbc );
-}
-
-/**
  * @brief Tests that simulation::validate_bc() accepts all valid boundary
  *        conditions
  *
- * @details All combinations of open, pec and pmc boundaries on the z lower,
- *          z upper and r upper edges, and all r upper boundaries with
+ * @details All combinations of open, pec, pmc and pec_absorbing boundaries on
+ *          the z lower, z upper and r upper edges, and all r upper boundaries with
  *          periodic z boundaries and with a moving window. Calls init(), that
  *          stops the code if the boundaries are rejected. The invalid
  *          combinations are tested separately, see error_cases.
@@ -2275,7 +2653,8 @@ int test_validate_bc() {
     struct { ebc::type e; jbc::type j; sbc::type s; } const valid[] = {
         { ebc::none, jbc::none, sbc::open },
         { ebc::pec,  jbc::pec,  sbc::reflecting },
-        { ebc::pmc,  jbc::pmc,  sbc::reflecting }
+        { ebc::pmc,  jbc::pmc,  sbc::reflecting },
+        { ebc::pec,  jbc::pec_absorbing, sbc::open }
     };
 
     uint2 const n = make_uint2( 4, 4 );
@@ -2301,7 +2680,7 @@ int test_validate_bc() {
             }
         }
     } );
-    return test_result( __func__, count * ( 27 + 2 * 3 ) );
+    return test_result( __func__, count * ( 64 + 2 * 4 ) );
 }
 
 /**
@@ -2357,6 +2736,14 @@ error_case const error_cases[] = {
         set_edge( sim, s, "z upper", ebc::pmc, jbc::pmc, sbc::open ); sim.init() ),
     ERROR_CASE( "bc_species_r_upper", "species electrons: the r upper edge is reflecting, but the current boundary (none) requires open",
         set_edge( sim, s, "r upper", ebc::none, jbc::none, sbc::reflecting ); sim.init() ),
+    ERROR_CASE( "bc_emf_absorbing", "emf (none) and current (pec_absorbing) boundary types do not match on the z lower edge",
+        set_edge( sim, s, "z lower", ebc::none, jbc::pec_absorbing, sbc::open ); sim.init() ),
+    ERROR_CASE( "bc_emf_absorbing_pmc", "emf (pmc) and current (pec_absorbing) boundary types do not match on the r upper edge",
+        set_edge( sim, s, "r upper", ebc::pmc, jbc::pec_absorbing, sbc::open ); sim.init() ),
+    ERROR_CASE( "bc_species_absorbing_z", "species electrons: the z upper edge is reflecting, but the current boundary (pec_absorbing) requires open",
+        set_edge( sim, s, "z upper", ebc::pec, jbc::pec_absorbing, sbc::reflecting ); sim.init() ),
+    ERROR_CASE( "bc_species_absorbing_r", "species electrons: the r upper edge is reflecting, but the current boundary (pec_absorbing) requires open",
+        set_edge( sim, s, "r upper", ebc::pec, jbc::pec_absorbing, sbc::reflecting ); sim.init() ),
     ERROR_CASE( "bc_species_axial", "species electrons: the r upper edge is axial",
         set_edge( sim, s, "r upper", ebc::none, jbc::none, sbc::axial ); sim.init() ),
     // Only the second species is wrong, and the number of particles per cell of
@@ -2452,6 +2839,8 @@ int main( int argc, char *argv[] ) {
     errors += test_push_move();
     errors += test_moving_window();
     errors += test_tile_exit();
+    errors += test_current_walls();
+    errors += test_absorption();
     errors += test_filter_z();
     errors += test_window_shift();
     errors += test_energy();

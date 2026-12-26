@@ -259,7 +259,7 @@ error if they don't match:
 |-------------------------------|-----------|-----------------|---------------|
 | Open                          | `none`    | `none`          | `open`        |
 | Conducting wall, reflecting   | `pec`     | `pec`           | `reflecting`  |
-| Conducting wall, absorbing (`em2d`, `em3d`) | `pec` | `pec_absorbing` | `open` |
+| Conducting wall, absorbing    | `pec`     | `pec_absorbing` | `open`        |
 | Magnetic wall, reflecting     | `pmc`     | `pmc`           | `reflecting`  |
 
 **Current filter.** Reduces the noise at short wavelengths:

@@ -67,8 +67,9 @@ public:
      * 
      * @note Reflecting boundaries must be used together with emf / current
      *       pec or pmc walls (the current fold assumes particle reflection),
-     *       and open boundaries with emf / current `none` boundaries. This is
-     *       checked by simulation::validate_bc().
+     *       and open boundaries with emf / current `none` boundaries or
+     *       emf pec / current pec_absorbing walls. This is checked by
+     *       simulation::validate_bc().
      */
     struct bc {
         enum type { open = 0, comm, axial, periodic, reflecting };

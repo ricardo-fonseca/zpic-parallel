@@ -247,11 +247,12 @@ class simulation {
      * On each non periodic z edge, and on the upper r edge, the emf and species
      * boundary types must match the current boundary type:
      *
-     * | current | emf    | species      |
-     * | ------- | ------ | ------------ |
-     * | `none`  | `none` | `open`       |
-     * | `pec`   | `pec`  | `reflecting` |
-     * | `pmc`   | `pmc`  | `reflecting` |
+     * | current         | emf    | species      |
+     * | --------------- | ------ | ------------ |
+     * | `none`          | `none` | `open`       |
+     * | `pec`           | `pec`  | `reflecting` |
+     * | `pmc`           | `pmc`  | `reflecting` |
+     * | `pec_absorbing` | `pec`  | `open`       |
      *
      * The axis (lower r edge) and periodic boundaries are validated by each
      * object.
@@ -285,6 +286,8 @@ class simulation {
                     emf_req = emf::bc::pec; sp_req = species::bc::reflecting; break;
                 case current::bc::pmc:
                     emf_req = emf::bc::pmc; sp_req = species::bc::reflecting; break;
+                case current::bc::pec_absorbing:
+                    emf_req = emf::bc::pec; sp_req = species::bc::open; break;
                 default:
                     continue;   // periodic, axial
                 }

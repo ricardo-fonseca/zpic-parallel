@@ -20,7 +20,8 @@ class current {
      * @brief Boundary condition types
      * 
      * @note Values match emf::bc, and the current boundary conditions must
-     *       match the field boundary conditions.
+     *       match the field boundary conditions; current::bc::pec_absorbing
+     *       must be used with emf::bc::pec.
      * 
      * - none:      open boundary, no processing
      * - axial:     axial boundary
@@ -31,9 +32,13 @@ class current {
      *              set from the image currents of the wall type:
      *              pec - normal J even, tangential J odd, tangential J = 0 on the wall node
      *              pmc - normal J odd, tangential J even, tangential J doubled on the wall node
+     * - pec_absorbing: conducting (pec) wall with absorbing particles, must be
+     *              used with open species boundaries. Uses the pec image
+     *              currents, but the current deposited beyond the wall is
+     *              discarded (not folded back into the domain).
      */
     struct bc {
-        enum type { none = 0, axial, periodic, pec, pmc };
+        enum type { none = 0, axial, periodic, pec, pmc, pec_absorbing };
 
         /**
          * @brief Return string name of boundary condition type
@@ -43,11 +48,12 @@ class current {
          */
         static std::string name( const type t ) {
             switch( t ) {
-                case none:     return "none";
-                case axial:    return "axial";
-                case periodic: return "periodic";
-                case pec:      return "pec";
-                case pmc:      return "pmc";
+                case none:          return "none";
+                case axial:         return "axial";
+                case periodic:      return "periodic";
+                case pec:           return "pec";
+                case pmc:           return "pmc";
+                case pec_absorbing: return "pec_absorbing";
             }
             return "-";
         }
@@ -87,13 +93,14 @@ class current {
     filter::digital filter;
 
     /**
-     * @brief Check if boundary condition is PEC / PMC
+     * @brief Check if boundary condition is a conducting wall (pec, pmc or
+     *        pec_absorbing)
      * 
      * @param t     Boundary condition tyoe
-     * @return      True if t is PEC or PMC, false otherwise
+     * @return      True if t is a conducting wall, false otherwise
      */
     static bool is_conducting( current::bc::type t ) noexcept {
-        return t == current::bc::pec || t == current::bc::pmc;
+        return t == current::bc::pec || t == current::bc::pmc || t == current::bc::pec_absorbing;
     }
 
     /**
