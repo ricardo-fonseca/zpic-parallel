@@ -328,11 +328,6 @@ class emf {
     void lock_bc() noexcept { bc_locked = true; }
 
     /**
-     * @brief Get the moving window object
-     *
-     * @return moving_window const&
-     */
-    /**
      * @brief Do the moving window shift in the Yee kernels (default)
      *
      * Each tile writes its new values shifted left by one cell when the
@@ -343,6 +338,11 @@ class emf {
      */
     bool yee_shift = true;
 
+    /**
+     * @brief Get the moving window object
+     *
+     * @return moving_window const&
+     */
     moving_window const & get_moving_window() const noexcept { return mov_window; }
 
     /**
